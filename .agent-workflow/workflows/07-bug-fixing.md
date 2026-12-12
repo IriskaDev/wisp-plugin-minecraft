@@ -1,8 +1,3 @@
-<!-- MODULE: bug-fixing -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 20:15 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # Bug 排查修复
 
 > 日志、调试、本仓特有的故障类型、修复 SOP。
@@ -10,8 +5,6 @@
 ---
 
 ## 概述
-
-<!-- CONTENT_START: overview -->
 
 本仓的 Bug 分四类，排查路径完全不同：
 
@@ -37,13 +30,9 @@
 
 **注意顺序**：先查边界和类型，因为违规引用或 `as never` 强转会掩盖真实行为问题。
 
-<!-- CONTENT_END: overview -->
-
 ---
 
 ## 日志系统
-
-<!-- CONTENT_START: logging -->
 
 ### 现状
 
@@ -75,13 +64,9 @@
 | 急停 | 触发源、haltId、影响范围 |
 | 断连 | 原因、未完成的活动、待协调的动作 |
 
-<!-- CONTENT_END: logging -->
-
 ---
 
 ## 调试工具配置
-
-<!-- CONTENT_START: debug_config -->
 
 ### 调试连接与故障排查
 
@@ -101,13 +86,9 @@ node scripts/run-tests.mjs --filter=MC4
 
 **这是唯一能发现"行为看起来对但其实错"的方法**——比如 bot "跟着玩家"但实际是走直线撞墙。
 
-<!-- CONTENT_END: debug_config -->
-
 ---
 
 ## 错误追踪平台
-
-<!-- CONTENT_START: error_tracking -->
 
 **无。** 本地进程，无 Sentry 类接入。
 
@@ -119,13 +100,9 @@ node scripts/run-tests.mjs --filter=MC4
 
 一期使用者就是开发者本人，不需要错误上报。
 
-<!-- CONTENT_END: error_tracking -->
-
 ---
 
 ## Bug 修复 SOP
-
-<!-- CONTENT_START: fix_workflow -->
 
 ### Step 1 · 分类
 
@@ -202,10 +179,6 @@ fix: <现象>
 影响：<是否影响 SPI / 其他原语>
 ```
 
-<!-- CONTENT_END: fix_workflow -->
-
-<!-- CONTENT_START: branch_for_fix -->
-
 ```bash
 git checkout main && git pull
 git checkout -b fix/<slug>
@@ -218,39 +191,19 @@ git checkout -b fix/<slug>
 | `fix/chat-treated-as-confirmed` | `fix/change-return` |
 | `fix/ore-visible-through-walls` | `fix/filter-fix` |
 
-<!-- CONTENT_END: branch_for_fix -->
-
-<!-- CONTENT_START: build_cmd_for_fix -->
-
 ```bash
 npm run build
 ```
-
-<!-- CONTENT_END: build_cmd_for_fix -->
-
-<!-- CONTENT_START: unit_test_cmd -->
 
 ```bash
 node scripts/run-tests.mjs --filter=MC1
 ```
 
-<!-- CONTENT_END: unit_test_cmd -->
-
-<!-- CONTENT_START: full_test_cmd -->
-
 ```bash
 npm test
 ```
 
-<!-- CONTENT_END: full_test_cmd -->
-
-<!-- CONTENT_START: full_platform_build_cmd -->
-
 **不适用。** 单平台（Node）。
-
-<!-- CONTENT_END: full_platform_build_cmd -->
-
-<!-- CONTENT_START: git_commit_cmd -->
 
 ```bash
 git add <改动文件>
@@ -258,23 +211,15 @@ git commit -m "fix: <现象描述>"
 git push -u origin fix/<slug>
 ```
 
-<!-- CONTENT_END: git_commit_cmd -->
-
 ---
 
 ## Hotfix 流程
 
-<!-- CONTENT_START: hotfix_workflow -->
-
 **不适用。** 走正常流程。
-
-<!-- CONTENT_END: hotfix_workflow -->
 
 ---
 
 ## 本仓常见问题速查
-
-<!-- CONTENT_START: common_bugs -->
 
 | 现象 | 可能原因 | 先查什么 |
 |---|---|---|
@@ -285,13 +230,9 @@ git push -u origin fix/<slug>
 | 说话/行动假确认 | 仅发包未等状态或未处理 `outcomeUnknown` | 查原语返回契约 |
 | 反射从不触发 | `sourceClass` 判成了 `unknown` | 查事件与可见性分类 |
 
-<!-- CONTENT_END: common_bugs -->
-
 ---
 
 ## 相关文件
-
-<!-- CONTENT_START: related_files -->
 
 | 文件 | 作用 |
 |---|---|
@@ -300,13 +241,9 @@ git push -u origin fix/<slug>
 | `scripts/run-tests.mjs` | 离线/实服测试编排 |
 | `.agent-workflow/modules/plugin-sdk.md` | 单包 Cordis 插件模块参考 |
 
-<!-- CONTENT_END: related_files -->
-
 ---
 
 ## 备注
-
-<!-- CONTENT_START: notes -->
 
 ### 最难查的两类
 
@@ -359,16 +296,3 @@ SDK 测试用的是 mock，MC 单元测试用的是 mock-bot。真实 mineflayer
 - 错误是抛异常还是触发 `error` 事件
 
 **所以涉及原语的改动，必须跑 `npm run e2e:live`。**
-
-<!-- CONTENT_END: notes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts
-  - 检查文件: scripts/check-boundaries.mjs
-  - 检查: 是否有日志框架（本仓无）
-  - 检查: 是否有错误上报（本仓无）
-  - 提取: 调试命令、故障注入、常见故障
--->

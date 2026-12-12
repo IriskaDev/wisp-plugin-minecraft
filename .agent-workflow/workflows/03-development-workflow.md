@@ -1,8 +1,3 @@
-<!-- MODULE: development-workflow -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:27 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 开发流程
 
 > 本地开发环境、workspaces 使用、调试方式。
@@ -10,8 +5,6 @@
 ---
 
 ## 环境准备
-
-<!-- CONTENT_START: environment -->
 
 ### 前置要求
 
@@ -39,13 +32,9 @@ npm install
 
 > `package.json` 的 `devDependencies` 通过 `file:../wisp/packages/{play-api,plugin-api}` 引用内核公开契约包，因此需先构建 `../wisp`。
 
-<!-- CONTENT_END: environment -->
-
 ---
 
 ## 日常开发循环
-
-<!-- CONTENT_START: dev_cycle -->
 
 ### 常用命令
 
@@ -69,13 +58,9 @@ npm install
 6. 提交并提 PR
 ```
 
-<!-- CONTENT_END: dev_cycle -->
-
 ---
 
 ## 调试方式
-
-<!-- CONTENT_START: debugging -->
 
 ### 不需要 MC 的调试
 
@@ -104,13 +89,9 @@ npm run test:live
 | bot 连上但立即掉线 | 用户名重复或 `online-mode` 不匹配 | 更换用户名或确认服务端 `online-mode=false` |
 | `check:boundaries` 失败 | 使用 `as never`、越权外部包、或内置行为静态校验未过 | 按脚本报错行号修复 |
 
-<!-- CONTENT_END: debugging -->
-
 ---
 
 ## 代码组织要求
-
-<!-- CONTENT_START: code_organization -->
 
 ### 新增或修改原语的纪律
 
@@ -129,14 +110,3 @@ npm run test:live
 1. 在 `src/builtin-behaviors/<name>.js` 编写（仅用沙箱受控 `api.*`）
 2. 在 `src/builtin-behaviors/index.ts` 与 `scripts/check-boundaries.mjs` 清单同步登记
 3. 跑通 `npm run build && npm run check:boundaries` 校验静态安全规则
-
-<!-- CONTENT_END: code_organization -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts 与 devDependencies
-  - 检查文件: tsconfig.json
-  - 提取: 构建/测试/边界检查命令、跨仓前置条件
--->

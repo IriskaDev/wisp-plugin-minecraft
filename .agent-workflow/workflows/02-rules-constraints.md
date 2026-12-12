@@ -1,8 +1,3 @@
-<!-- MODULE: rules-constraints -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:24 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 规则限制
 
 > 代码规范、边界约束、命名约定和禁止事项。
@@ -10,8 +5,6 @@
 ---
 
 ## 代码规范
-
-<!-- CONTENT_START: code_style -->
 
 ### 格式约定
 
@@ -43,13 +36,9 @@
  */
 ```
 
-<!-- CONTENT_END: code_style -->
-
 ---
 
 ## 边界约束（本仓最重要的一条）
-
-<!-- CONTENT_START: boundaries -->
 
 ### 单包 Cordis 边界
 
@@ -70,13 +59,9 @@
 - 通过 `package.json` 的 `devDependencies`（`file:../wisp/packages/*`）与 `peerDependencies` 对接
 - 禁止跨仓直接引入 `../wisp/src/`
 
-<!-- CONTENT_END: boundaries -->
-
 ---
 
 ## 命名约定
-
-<!-- CONTENT_START: naming -->
 
 ### 测试文件命名
 
@@ -94,13 +79,9 @@ src/builtin-behaviors/<action_name>.js
 
 同步登记于 `src/builtin-behaviors/index.ts` 与 `scripts/check-boundaries.mjs`。
 
-<!-- CONTENT_END: naming -->
-
 ---
 
 ## 禁止事项
-
-<!-- CONTENT_START: forbidden -->
 
 ### 架构级禁止
 
@@ -132,13 +113,9 @@ src/builtin-behaviors/<action_name>.js
 | 2 | 把缓存对象当作"当前可见" |
 | 3 | 在反射里推断攻击者身份（无证据时一律 `unknown`） |
 
-<!-- CONTENT_END: forbidden -->
-
 ---
 
 ## 安全底线
-
-<!-- CONTENT_START: safety -->
 
 ### 插件侧安全底线
 
@@ -164,16 +141,3 @@ src/builtin-behaviors/<action_name>.js
 | 当前可见的聊天 | 服务器日志 |
 
 **由 `perception/visibility.ts` 统一过滤，primitive 不能绕过。**
-
-<!-- CONTENT_END: safety -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: tsconfig.base.json（严格选项）
-  - 检查目录: packages/（三包结构）
-  - 检查文件: scripts/check-boundaries.mjs
-  - 检查: src/ 边界与 as never（`npm run check:boundaries`）
-  - 提取: 缩进、引号、命名约定
--->

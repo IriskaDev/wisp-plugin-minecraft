@@ -1,8 +1,3 @@
-<!-- MODULE: branch-commit -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:30 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 分支提交
 
 > 分支命名规范、Commit message 规范、提交前检查。
@@ -12,8 +7,6 @@
 ---
 
 ## 分支命名
-
-<!-- CONTENT_START: branch_naming -->
 
 ### 格式
 
@@ -48,13 +41,9 @@ cf47231 chore: 补 LICENSE，建开发任务单
 0666705 初始化工程：职责边界与插件契约已定稿
 ```
 
-<!-- CONTENT_END: branch_naming -->
-
 ---
 
 ## Commit Message
-
-<!-- CONTENT_START: commit_message -->
 
 ### 格式
 
@@ -99,13 +88,9 @@ EOF
 )"
 ```
 
-<!-- CONTENT_END: commit_message -->
-
 ---
 
 ## 提交前检查
-
-<!-- CONTENT_START: pre_commit -->
 
 ### 必跑清单
 
@@ -133,13 +118,9 @@ npm run test:offline
 
 `scripts/check-boundaries.mjs` 会强制检查：`src/` 零内核内部直引、仅白名单依赖、`src/primitives/` 与 `src/cerebellum/` 零 `as never`、沙箱 `worker_threads + vm.Context` 加固、清单契约以及 32 个内置行为脚本静态安全校验。
 
-<!-- CONTENT_END: pre_commit -->
-
 ---
 
 ## 提交与推送
-
-<!-- CONTENT_START: commit_push -->
 
 ```bash
 # 1. 看改了什么
@@ -167,13 +148,9 @@ gh pr create --base main
 
 `main` 通过 GitHub Pull Request 合入，合入前需通过本地检查与 GitHub Actions CI。
 
-<!-- CONTENT_END: commit_push -->
-
 ---
 
 ## 常见错误
-
-<!-- CONTENT_START: common_mistakes -->
 
 | 错误 | 后果 | 正确做法 |
 |---|---|---|
@@ -182,15 +159,3 @@ gh pr create --base main
 | 提交前不跑 `check:boundaries` 与 `test:offline` | 问题到 CI 才发现 | 必跑四条预检 |
 | 先 build 本仓而未构建同级 `wisp` workspace 包 | 找不到 `@wisp/*` 类型导出 | 先在 `../wisp` 跑 `npm run build` |
 | 把 `dist/` 或 `.local-data/` 提交 | 仓库污染 | 确认 `.gitignore` 生效 |
-
-<!-- CONTENT_END: common_mistakes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 执行: git log --oneline -20（观察 commit 风格）
-  - 执行: git branch -a
-  - 检查: package.json 的 scripts（找提交前检查命令）
-  - 检查: .gitignore 是否含 node_modules/、dist/
--->

@@ -1,8 +1,3 @@
-<!-- MODULE: build-process -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-12-12 17:00 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 编译流程
 
 > 构建命令、产物路径、跨仓依赖安装与边界检查机制。
@@ -10,8 +5,6 @@
 ---
 
 ## 编译命令
-
-<!-- CONTENT_START: build_commands -->
 
 | 命令 | 作用 |
 |---|---|
@@ -27,13 +20,9 @@ npm run build
   └─ node scripts/copy-plugin-assets.mjs  # 复制 builtin-behaviors/*.js 并导出 config-schema.json
 ```
 
-<!-- CONTENT_END: build_commands -->
-
 ---
 
 ## 产物路径
-
-<!-- CONTENT_START: artifacts -->
 
 ```text
 wisp-plugin-minecraft/
@@ -47,13 +36,9 @@ wisp-plugin-minecraft/
     └── builtin-behaviors/*.js
 ```
 
-<!-- CONTENT_END: artifacts -->
-
 ---
 
 ## 依赖安装
-
-<!-- CONTENT_START: dependencies_install -->
 
 ```powershell
 # 先在同级 wisp 仓构建工作区公开包
@@ -70,13 +55,9 @@ npm install
 
 `devDependencies` 通过 `file:../wisp/packages/{play-api,plugin-api}` 引用同级仓库，因此构建前须保证 `../wisp` 已完成安装与工作区包编译。
 
-<!-- CONTENT_END: dependencies_install -->
-
 ---
 
 ## 边界检查
-
-<!-- CONTENT_START: boundary_check -->
 
 `scripts/check-boundaries.mjs` 校验以下 6 项契约：
 
@@ -93,14 +74,3 @@ npm install
 |---|---|
 | 每次构建后与提交前 | ✅ |
 | GitHub Actions CI | ✅ |
-
-<!-- CONTENT_END: boundary_check -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts 与 devDependencies
-  - 检查文件: tsconfig.json
-  - 提取: 编译命令、构建步骤、边界检查规则
--->

@@ -1,8 +1,3 @@
-<!-- MODULE: testing-process -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-12-04 21:16 -->
-<!-- ANALYZER_VERSION: 1.1 -->
-
 # 测试流程
 
 > 测试组织方式、运行命令、分层策略。
@@ -10,8 +5,6 @@
 ---
 
 ## 测试框架
-
-<!-- CONTENT_START: framework -->
 
 **沿用 wisp 内核的做法：不用测试框架，纯 Node 脚本。**
 
@@ -29,13 +22,9 @@
 - 需要毫秒级时序断言（<20ms 硬中断、反射抢占），框架的钩子与超时模型会干扰计时
 - 零依赖
 
-<!-- CONTENT_END: framework -->
-
 ---
 
 ## 运行方式
-
-<!-- CONTENT_START: how_to_run -->
 
 ### 日常回归（默认只跑离线层）
 
@@ -105,13 +94,9 @@ node scripts/e2e-live-mc.mjs
 | `npm run check:boundaries` | ❌ | 单独跑 `B0` 的边界检查 |
 | `npm run e2e:live` | ✅ | 单独跑 `L1`（实服联调） |
 
-<!-- CONTENT_END: how_to_run -->
-
 ---
 
 ## 测试分层
-
-<!-- CONTENT_START: test_layers -->
 
 套件分两层，由 `scripts/run-tests.mjs` 的 `SUITES` 里每条的 `layer` 字段标注，共 34 个：
 
@@ -203,13 +188,10 @@ node scripts/e2e-live-mc.mjs
 
 用它验证感知过滤、可见性判断、原语可达性，不需要真服务器。
 
-<!-- CONTENT_END: test_layers -->
-
 ---
 
 ## 何时必须跑实服
 
-<!-- CONTENT_START: when_live -->
 默认回归不跑实服，所以下面这些改动**合并前必须补跑 `npm run test:live`**：
 
 | 改动范围 | 涉及的实服套件 |
@@ -223,13 +205,9 @@ node scripts/e2e-live-mc.mjs
 
 实服环境：Fabric 1.21.1，`127.0.0.1:25565`，可用 `WISP_MC_PORT` 覆盖端口。服务器没起时这些套件会如实失败（不会假绿）。
 
-<!-- CONTENT_END: when_live -->
-
 ---
 
 ## 测试内容要求
-
-<!-- CONTENT_START: what_to_test -->
 
 ### SDK 必测项
 
@@ -271,13 +249,9 @@ node scripts/e2e-live-mc.mjs
 - **全称断言（所有 X 都不得 Y）不要提前返回**，否则会漏掉后到的事件。
 - 只有「等条件成立才能继续」的等待才能改成轮询早返（保留原时长作上限）。
 
-<!-- CONTENT_END: what_to_test -->
-
 ---
 
 ## 证据留存
-
-<!-- CONTENT_START: evidence -->
 
 失败时 `scripts/run-tests.mjs` 把完整输出落盘：
 
@@ -308,13 +282,9 @@ tmp/verification/latency-<时间戳>.json
 
 含：连入、区块就绪、观察、读方块、转视角、移动各阶段耗时。**注意：这是单次实测，不是统计分布**——没有这份文件，不能宣称"1–2 tick 响应"。
 
-<!-- CONTENT_END: evidence -->
-
 ---
 
 ## 故障注入
-
-<!-- CONTENT_START: fault_injection -->
 
 本仓**没有** `WISP_SDK_FAULT` 环境变量这一层故障注入开关（旧的 `wisp` 内核机制已退场，全仓零引用）。当前的故障/异常路径靠**测试内直接构造假对象**，而不是给生产代码插桩：
 
@@ -327,15 +297,3 @@ tmp/verification/latency-<时间戳>.json
 | 阻塞式死循环 | Worker 内 `while(true)`，验证 <20ms 硬中断 | `MC1`、`L3` |
 
 理由是这套项目里「异常」多为运行时输入（玩家脚本、世界状态、协议字段），用假对象可以做到确定性、零真实等待。
-
-<!-- CONTENT_END: fault_injection -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts.test / scripts.test:live / scripts.test:all / scripts.e2e:*
-  - 检查文件: scripts/run-tests.mjs 的 SUITES（含 layer 字段）
-  - 检查目录: tests/（离线套件）与 scripts/（编排器 + 实服脚本）
-  - 提取: 测试命令、测试分层、超时规则、失败输出位置
--->

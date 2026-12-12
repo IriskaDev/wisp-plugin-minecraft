@@ -1,8 +1,3 @@
-<!-- MODULE: code-review -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:39 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 代码 Review
 
 > 评审规则、自查清单、关注点。
@@ -10,8 +5,6 @@
 ---
 
 ## 本仓的评审规则
-
-<!-- CONTENT_START: review_policy -->
 
 与 `IriskaDev/wisp` 一致（两个仓同为个人开源维护模式）：
 
@@ -25,13 +18,9 @@
 
 涉及 `package.json` 依赖声明、沙箱隔离（`src/sandbox/`）或 `@wisp/plugin-api` / `@wisp/play-api` 契约适配时，必须在 PR 描述中写明影响面，并确保 `npm run check:boundaries` 6 项全过。
 
-<!-- CONTENT_END: review_policy -->
-
 ---
 
 ## 自查清单
-
-<!-- CONTENT_START: self_check -->
 
 ### 边界（本仓第一优先）
 
@@ -59,13 +48,9 @@
 | 2 | 断线清理逐条 `removeListener` 摘除自有监听器，严禁 `removeAllListeners()` |
 | 3 | `npm run test:offline` 全部离线套件通过 |
 
-<!-- CONTENT_END: self_check -->
-
 ---
 
 ## 关注点清单
-
-<!-- CONTENT_START: focus_points -->
 
 ### 第一类：假确认（最容易犯）
 
@@ -140,13 +125,9 @@ bot.on('entityHurt', (e) => {
 });
 ```
 
-<!-- CONTENT_END: focus_points -->
-
 ---
 
 ## PR 描述要求
-
-<!-- CONTENT_START: mr_description -->
 
 ```markdown
 ## 改了什么
@@ -170,14 +151,3 @@ bot.on('entityHurt', (e) => {
 - 是否影响 `@wisp/plugin-api` / `@wisp/play-api` 兼容版本：
 - 是否修改内置行为脚本或沙箱安全策略：
 ```
-
-<!-- CONTENT_END: mr_description -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: AGENTS.md 的「GitHub 工作流」交付约定
-  - 检查文件: .github/PULL_REQUEST_TEMPLATE.md 与 .github/workflows/ci.yml
-  - 提取: 评审规则、安全边界自查清单、PR 模板
--->

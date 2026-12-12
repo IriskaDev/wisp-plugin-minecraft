@@ -1,8 +1,3 @@
-<!-- MODULE: project-overview -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:20 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 项目说明
 
 > 项目基本信息、技术栈、架构概览和核心依赖说明。
@@ -10,8 +5,6 @@
 ---
 
 ## 概述
-
-<!-- CONTENT_START: overview -->
 
 **项目名称**：`wisp-plugin-minecraft`
 
@@ -38,13 +31,9 @@ wisp 内核通过插件机制接入外部世界。本插件是**第一个游戏�
 
 **设计依据**：`wisp` Cordis 微内核架构（`../wisp/docs/arch-final.md`）与单包插件契约（`@wisp/plugin-api`、`@wisp/play-api`）。
 
-<!-- CONTENT_END: overview -->
-
 ---
 
 ## 技术栈
-
-<!-- CONTENT_START: tech_stack -->
 
 | 项 | 值 | 说明 |
 |---|---|---|
@@ -82,13 +71,9 @@ wisp 内核通过插件机制接入外部世界。本插件是**第一个游戏�
 
 **硬性边界**：由 `scripts/check-boundaries.mjs` 强制校验 6 项边界与安全契约。
 
-<!-- CONTENT_END: tech_stack -->
-
 ---
 
 ## 架构概览
-
-<!-- CONTENT_START: architecture -->
 
 **架构模式**：同进程 Cordis 插件 + 多实体运行时 + 沙箱隔离。
 
@@ -119,13 +104,9 @@ wisp 内核通过插件机制接入外部世界。本插件是**第一个游戏�
 | 3 | 多实体隔离 | 每实体独立 `CharacterRuntime`、脚本仓库与 `worker_threads` 沙箱 |
 | 4 | 强类型安全 | `src/primitives/` 与 `src/cerebellum/` 严格零 `as never` |
 
-<!-- CONTENT_END: architecture -->
-
 ---
 
 ## 目录结构说明
-
-<!-- CONTENT_START: directory_structure -->
 
 ```
 wisp-plugin-minecraft/
@@ -155,13 +136,9 @@ wisp-plugin-minecraft/
 └── tests/                       离线与实服测试套件
 ```
 
-<!-- CONTENT_END: directory_structure -->
-
 ---
 
 ## 核心依赖
-
-<!-- CONTENT_START: dependencies -->
 
 | 依赖名称 | 版本 | 用途 |
 |---|---|---|
@@ -178,13 +155,9 @@ wisp-plugin-minecraft/
 - 零 `../wisp/src/` 内核内部源码引用
 - 零第三方重型测试框架（纯 Node 测试脚本 + `scripts/run-tests.mjs`）
 
-<!-- CONTENT_END: dependencies -->
-
 ---
 
 ## 主要开发者
-
-<!-- CONTENT_START: main_developers -->
 
 | 姓名/工号 | 负责模块 | 说明 |
 |---------|---------|------|
@@ -192,13 +165,9 @@ wisp-plugin-minecraft/
 
 > 依据：`git remote` 指向 `github.com/IriskaDev/wisp-plugin-minecraft.git`。
 
-<!-- CONTENT_END: main_developers -->
-
 ---
 
 ## 相关文件
-
-<!-- CONTENT_START: related_files -->
 
 | 文件 | 作用 |
 |---|---|
@@ -208,13 +177,9 @@ wisp-plugin-minecraft/
 | `.agent-workflow/modules/plugin-sdk.md` | 单包 Cordis 插件模块参考 |
 | `.agent-workflow/modules/cerebellum.md` | Cerebellum v2 五层小脑模块参考 |
 
-<!-- CONTENT_END: related_files -->
-
 ---
 
 ## 备注
-
-<!-- CONTENT_START: notes -->
 
 ### 已验证的技术前提
 
@@ -241,16 +206,3 @@ wisp-plugin-minecraft/
 | gamemode | `survival` |
 
 启动命令：`java -Xmx2G -jar server.jar nogui`
-
-<!-- CONTENT_END: notes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: README.md, package.json, tsconfig.json
-  - 检查目录: scripts/, src/, tests/
-  - 提取信息: 项目名称、dependencies/peerDependencies、engines.node
-  - 主要开发者分析: git remote 指向 IriskaDev/wisp-plugin-minecraft.git
-  - 边界检查: node scripts/check-boundaries.mjs
--->
