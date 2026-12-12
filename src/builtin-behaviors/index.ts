@@ -1,0 +1,1315 @@
+/**
+ * 内置行动脚本加载器与沙箱 API 契约文档（经 `/minecraft` 挂载的 `docs/behavior-api.md` 提供给 LLM）。
+ */
+
+import { readFileSync } from 'node:fs';
+import type { BehaviorMeta, BuiltinBehaviorEntry } from '../sandbox/types.js';
+
+export const BUILTIN_MODE_NAMES = [] as const;
+
+export type BuiltinModeName = (typeof BUILTIN_MODE_NAMES)[number];
+
+export const BUILTIN_MODE_NAME_SET: ReadonlySet<string> = new Set(BUILTIN_MODE_NAMES);
+
+export const BUILTIN_TASK_NAMES = [
+  'follow_player',
+  'approach_player',
+  'mine_visible_block',
+  'look_around',
+  'accompany',
+  'gather',
+  'guard',
+  'forage',
+  'scout',
+  'place_utility',
+  'equip_item',
+  'craft_item',
+  'ensure_tools',
+  'collect_drops',
+  'goto_position',
+  'drop_to_player',
+  'sleep_in_bed',
+  'place_torches',
+  'store_or_fetch_chest',
+  'smelt_item',
+  'eat_food',
+  'build_temp_shelter',
+  'place_blocks',
+  'dig_blocks',
+  'interact_block',
+  'use_item_on_block',
+  'hunt_animal',
+  'fight_hostile',
+  'harvest_crops',
+  'move_direction',
+  'run_sequence',
+  'build_blueprint',
+] as const;
+
+export type BuiltinTaskName = (typeof BUILTIN_TASK_NAMES)[number];
+
+export const BUILTIN_TASK_NAME_SET: ReadonlySet<string> = new Set(BUILTIN_TASK_NAMES);
+
+export const BUILTIN_BEHAVIOR_NAMES = [
+  'follow_player',
+  'approach_player',
+  'mine_visible_block',
+  'look_around',
+  'accompany',
+  'gather',
+  'guard',
+  'forage',
+  'scout',
+  'place_utility',
+  'equip_item',
+  'craft_item',
+  'ensure_tools',
+  'collect_drops',
+  'goto_position',
+  'drop_to_player',
+  'sleep_in_bed',
+  'place_torches',
+  'store_or_fetch_chest',
+  'smelt_item',
+  'eat_food',
+  'build_temp_shelter',
+  'place_blocks',
+  'dig_blocks',
+  'interact_block',
+  'use_item_on_block',
+  'hunt_animal',
+  'fight_hostile',
+  'harvest_crops',
+  'move_direction',
+  'run_sequence',
+  'build_blueprint',
+] as const;
+
+export type BuiltinBehaviorName = (typeof BUILTIN_BEHAVIOR_NAMES)[number];
+
+/** 内置脚本的权威元信息声明（与对应 `.js` 文件的 `export const meta` 保持一致）。 */
+export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, BehaviorMeta>> = {
+  accompany: {
+    name: 'accompany',
+    description: '10 格舒适区内自主伴随互动（安全漫步、门前通行、安全顺手拾取与轻蹲致意），超出范围平滑追赶。',
+    params: {
+      targetName: {
+        type: 'string',
+        default: '',
+        description: '要陪伴的玩家名称；留空则自动寻找视野内最近玩家',
+      },
+      leashRadius: {
+        type: 'number',
+        default: 10,
+        description: '舒适区半径（格）；玩家在此范围内不追赶，自由活动并互动',
+      },
+      distance: {
+        type: 'number',
+        default: 4,
+        description: '玩家超出舒适区触发追赶时，期望追回到的水平距离（格）',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 600,
+        description: '伴随状态轮询间隔（毫秒）',
+      },
+      pickUpNearbyDrops: {
+        type: 'boolean',
+        default: true,
+        description: '舒适区内周边安全时是否顺手拾取附近地面掉落物（递物后 15 秒内自动抑制）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '追赶玩家遇无路时是否允许受控开启挡路木门或栅栏门',
+      },
+    },
+  },
+  gather: {
+    name: 'gather',
+    description: '在自主活动半径内持续采集自然资源（优先原木与常见矿石、自动工具切换与升级、采后拾取掉落物、无路脱坑）。',
+    params: {
+      blockName: {
+        type: 'string',
+        default: '',
+        description: '目标方块名（如 oak_log；留空表示自动优先采集原木与矿石等天然资源）',
+      },
+      blockNames: {
+        type: 'array',
+        description: '可选：候选方块名数组',
+      },
+      targetCount: {
+        type: 'number',
+        default: 0,
+        description: '目标采集数量；0 表示持续采集模式直至停下或背包空位不足',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '单次搜索半径（格，4–32，默认 24）',
+      },
+      reachDistance: {
+        type: 'number',
+        default: 2.5,
+        description: '挖掘前靠近距离（格，1–4.5，默认 2.5）',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 250,
+        description: '两次采集循环之间的等待间隔（毫秒）',
+      },
+      autoCollectDrops: {
+        type: 'boolean',
+        default: true,
+        description: '默认 true：每轮挖掘后顺手拾取附近掉落物',
+      },
+      autoUpgradeTools: {
+        type: 'boolean',
+        default: true,
+        description: '默认 true：材料与工作台条件满足时自动尝试合成或升级工具',
+      },
+      minEmptySlots: {
+        type: 'number',
+        default: 2,
+        description: '背包空位低于该值时自动停止采集（默认 2）',
+      },
+      finishTree: {
+        type: 'boolean',
+        default: true,
+        description: '默认 true：已开始采集的自然树即便到达目标数也尽量砍完防浮空',
+      },
+    },
+  },
+  follow_player: {
+    name: 'follow_player',
+    description: '持续跟随指定玩家并保持目标距离，目标消失后诚实回报 target_lost。',
+    params: {
+      targetName: {
+        type: 'string',
+        required: true,
+        description: '要跟随的玩家名称',
+      },
+      distance: {
+        type: 'number',
+        default: 3,
+        description: '期望保持的水平距离（格）',
+      },
+      durationMs: {
+        type: 'number',
+        default: 20000,
+        description: '持续跟随总时长上限（毫秒）',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 300,
+        description: '跟随循环的轮询间隔（毫秒）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '跟随途中遇无路时是否允许受控开启挡路木门或栅栏门',
+      },
+    },
+  },
+  approach_player: {
+    name: 'approach_player',
+    description: '移动到指定玩家附近后停止并转向对方，途经闭锁可开门支持受控开启。',
+    params: {
+      targetName: {
+        type: 'string',
+        required: false,
+        default: '',
+        description: '要靠近的玩家名称；留空且视野内仅有 1 名玩家时自动锁定',
+      },
+      distance: {
+        type: 'number',
+        default: 2.5,
+        description: '停靠距离（格）',
+      },
+      timeoutMs: {
+        type: 'number',
+        default: 12000,
+        description: '移动超时上限（毫秒）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '靠近途中遇闭锁非铁门或栅栏门时是否允许受控开启',
+      },
+    },
+  },
+  mine_visible_block: {
+    name: 'mine_visible_block',
+    description: '寻找视野内指定类型方块、靠近、转向并挖掘；支持 count 一次连续采多块。',
+    params: {
+      blockName: {
+        type: 'string',
+        default: '',
+        description: '目标方块名（留空表示任意可挖方块）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '期望连续挖掘的数量（1–16，默认 1）',
+      },
+      pickUpDrops: {
+        type: 'boolean',
+        default: true,
+        description: '挖掘多块时是否顺路靠近拾取附近刚掉落的物品（默认 true）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 16,
+        description: '搜索半径（格）',
+      },
+      reachDistance: {
+        type: 'number',
+        default: 3,
+        description: '挖掘前需要靠近的距离（格）',
+      },
+      toolName: {
+        type: 'string',
+        default: '',
+        description: '可选：挖掘前尝试装备的背包物品名',
+      },
+    },
+  },
+  look_around: {
+    name: 'look_around',
+    description: '原地环顾四周并汇总视野观察结果。',
+    params: {
+      radius: {
+        type: 'number',
+        default: 16,
+        description: '观察半径（格）',
+      },
+      pauseMs: {
+        type: 'number',
+        default: 150,
+        description: '每个方向转向后的停顿间隔（毫秒）',
+      },
+      includeBlocks: {
+        type: 'boolean',
+        default: true,
+        description: '是否采集附近方块摘要',
+      },
+    },
+  },
+  place_utility: {
+    name: 'place_utility',
+    description: '在指定位置或安全落脚点放置工作台、熔炉、箱子、火把等功能方块。',
+    params: {
+      itemName: {
+        type: 'string',
+        description: '待放置的功能方块物品名（默认 crafting_table；兼容 item / type / kind / utility / block 别名）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：目标放置方块坐标 { x, y, z }；缺省时自动寻找附近安全位置',
+      },
+      facing: {
+        type: 'string',
+        description: '可选：显式指定朝向 north|south|east|west|up|down；省缺时方向性功能块默认朝向开放站位侧',
+      },
+      maxWalkDistance: {
+        type: 'number',
+        default: 16,
+        description: '最大允许走近距离（格）',
+      },
+      reuseExisting: {
+        type: 'boolean',
+        default: true,
+        description: '默认 true：未指定坐标且近邻或固定基地已有同类可用设施时直接复用',
+      },
+      forcePlace: {
+        type: 'boolean',
+        default: false,
+        description: '设为 true 时跳过复用检查，强制新放设施',
+      },
+      recordBaseWorkshop: {
+        type: 'boolean',
+        default: false,
+        description: '设为 true 时将该设施登记到当前世界 L2 固定基地工坊',
+      },
+      baseName: {
+        type: 'string',
+        description: '可选：固定基地工坊名称（如 primary）',
+      },
+      center: {
+        type: 'object',
+        description: '可选：基地工坊中心坐标 { x, y, z }',
+      },
+      utilities: {
+        type: 'array',
+        description: '可选：额外并入基地工坊锚点的 { kind, position } 列表',
+      },
+      pinned: {
+        type: 'boolean',
+        description: '可选：是否置顶主基地工坊记录',
+      },
+    },
+  },
+  equip_item: {
+    name: 'equip_item',
+    description: '装备背包中的指定物品到目标槽位，或自动穿戴背包内最高阶护甲。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '要装备的物品名；当 autoArmor 为 true 时可留空',
+      },
+      destination: {
+        type: 'string',
+        default: 'hand',
+        description: '装备槽位：hand | off-hand | head | torso | legs | feet',
+      },
+      autoArmor: {
+        type: 'boolean',
+        default: false,
+        description: '为 true 时自动扫描背包装备各部位最高阶护甲',
+      },
+    },
+  },
+  craft_item: {
+    name: 'craft_item',
+    description: '在背包或工作台合成指定物品（支持原木自动展开与工作台自动靠近或临时放置）。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '目标物品 ID（兼容 item / name / target 别名），例如 crafting_table / stone_pickaxe / torch / chest',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '目标产出份数（1–64，默认 1）',
+      },
+      autoExpandBase: {
+        type: 'boolean',
+        default: true,
+        description: '材料不足时是否自动将原木展开为木板、木板展开为木棍',
+      },
+      autoPlaceTable: {
+        type: 'boolean',
+        default: true,
+        description: '需要工作台且附近无工作台时，是否自动合成或放置背包中的工作台',
+      },
+      tableSearchRadius: {
+        type: 'number',
+        default: 48,
+        description: '查找附近已有或固定基地工作台的半径（格，4–48）',
+      },
+    },
+  },
+  ensure_tools: {
+    name: 'ensure_tools',
+    description: '按熟练玩家阶梯自动合成并升级基础工具武器（木镐 -> 石镐 -> 石剑 -> 石斧 -> 石铲 -> 铁镐与盾牌），并在完成后手持最佳镐及副手装备盾牌。',
+    params: {
+      maxUpgrades: {
+        type: 'number',
+        default: 8,
+        description: '单次最多连续合成或升级的工具/装备件数（1–8，默认 8）',
+      },
+      equipBestPickaxe: {
+        type: 'boolean',
+        default: true,
+        description: '完成后是否自动将最高阶可用镐装备到主手',
+      },
+      tableSearchRadius: {
+        type: 'number',
+        default: 48,
+        description: '查找附近已有或固定基地工作台的半径（格，4–48）',
+      },
+    },
+  },
+  collect_drops: {
+    name: 'collect_drops',
+    description: '拾取附近指定或全部地面掉落物，遇敌对生物近身则安全中止并避开不可达目标。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '仅拾取指定物品名；留空则拾取最近掉落物',
+      },
+      maxItems: {
+        type: 'number',
+        default: 8,
+        description: '单次最多拾取掉落物堆数（1–32，默认 8）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 16,
+        description: '掉落物搜索半径（格，2–32，默认 16）',
+      },
+      safeHostileRadius: {
+        type: 'number',
+        default: 0,
+        description: '可选：敌对生物安全避让半径（格，默认 0 不阻拦，传正数则避开近距敌怪）',
+      },
+    },
+  },
+  goto_position: {
+    name: 'goto_position',
+    description: '分段路点移动前往指定坐标或地标（长距离自动按约 36 格切片行进），途经关闭的可开门可受控开启，遇无路支持受控脱坑。',
+    params: {
+      x: {
+        type: 'number',
+        description: '目标 X 坐标（亦可直接传 position 对象）',
+      },
+      y: {
+        type: 'number',
+        description: '目标 Y 坐标',
+      },
+      z: {
+        type: 'number',
+        description: '目标 Z 坐标',
+      },
+      position: {
+        type: 'object',
+        description: '可选目标坐标对象 { x, y, z }（优先于独立 x/y/z 字段）',
+      },
+      distance: {
+        type: 'number',
+        description: '到达判定水平/空间容差（格，0.5–8，默认 2；支持 tolerance 别名，优先尝试最高精度）',
+      },
+      timeoutMs: {
+        type: 'number',
+        default: 45000,
+        description: '总行进超时预算（毫秒，1000–55000，默认 45000）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '遇无路时是否允许受控开启前方挡路木门或栅栏门',
+      },
+      allowEscapePit: {
+        type: 'boolean',
+        default: true,
+        description: '遇无路时是否允许调用受控脱坑',
+      },
+      allowDig: {
+        type: 'boolean',
+        description: '是否允许在寻路遇阻时受控挖开障碍方块',
+      },
+      allowPlace: {
+        type: 'boolean',
+        description: '是否允许在遇断层/沟壑时使用廉价方块搭桥或垫脚通行（兼容 allowPillar）',
+      },
+      allowParkour: {
+        type: 'boolean',
+        default: true,
+        description: '是否允许跨 1–2 格窄沟/断层助跑起跳',
+      },
+      maxDropDown: {
+        type: 'number',
+        description: '最大允许受控往下跳落的格数（1–8；健康 >=14 时默认 5，否则 3；遇高台无路时可设 5–7 安全下撤）',
+      },
+    },
+  },
+  drop_to_player: {
+    name: 'drop_to_player',
+    description: '核对背包库存并走到玩家身边，转向对方安全递出指定数量物品。',
+    params: {
+      itemName: {
+        type: 'string',
+        required: true,
+        description: '要递交的物品名称（如 oak_log / iron_pickaxe / bread）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '期望递出的数量（1–64，默认 1）',
+      },
+      targetName: {
+        type: 'string',
+        default: '',
+        description: '目标玩家名；留空则自动选择最近可见玩家',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '搜寻目标玩家的最大距离（格，2–32，默认 24）',
+      },
+      reachDistance: {
+        type: 'number',
+        default: 2.5,
+        description: '递物前需靠近玩家的水平/空间距离（格，1.5–4，默认 2.5）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '走近玩家途中遇挡路关门时是否允许受控开门',
+      },
+    },
+  },
+  sleep_in_bed: {
+    name: 'sleep_in_bed',
+    description: '寻找附近可用床铺并上床睡觉；主世界默认等待夜晚/雷暴与周边安全，非主世界交由游戏原生逻辑处理。',
+    params: {
+      maxDistance: {
+        type: 'number',
+        default: 16,
+        description: '搜寻附近可用床铺的半径（格，2–32，默认 16）',
+      },
+      waitUntilMorning: {
+        type: 'boolean',
+        default: true,
+        description: '躺下后是否持续守望到自然醒/天亮（默认 true）',
+      },
+      maxWaitMs: {
+        type: 'number',
+        default: 45000,
+        description: '多人服等待他人一同入睡的最长守望时间（毫秒，2000–55000，默认 45000）',
+      },
+      safeHostileRadius: {
+        type: 'number',
+        default: 0,
+        description: '可选：周边敌对生物警界半径（格，默认 0 不前置拦睡，传正数则避开近距敌怪）',
+      },
+      allowOpenDoors: {
+        type: 'boolean',
+        default: true,
+        description: '寻床进屋途中遇关门时是否允许受控开门',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定目标床位坐标 { x, y, z }；留空则自动寻找附近最近可用床铺',
+      },
+    },
+  },
+  guard: {
+    name: 'guard',
+    description: '围绕玩家或守卫点警戒防卫：可自动装盾格挡并仅驱逐非苦力怕敌对怪物，低血量或遇苦力怕自动避让回撤。',
+    params: {
+      targetName: {
+        type: 'string',
+        default: '',
+        description: '优先守护的玩家名称；留空则自动守护最近在线玩家或固定守卫点',
+      },
+      postPosition: {
+        type: 'object',
+        description: '可选：固定守卫坐标 { x, y, z }；留空则以在线玩家位置为守卫中心',
+      },
+      guardRadius: {
+        type: 'number',
+        default: 12,
+        description: '主动警戒接战半径（格，4–24）',
+      },
+      minHp: {
+        type: 'number',
+        default: 6,
+        description: '保命撤退血量下限（<= minHp 时停止追击并后撤举盾，4–16）',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 400,
+        description: '警戒巡查间隔（毫秒）',
+      },
+    },
+  },
+  forage: {
+    name: 'forage',
+    description:
+      '采收现有耕地成熟作物并自动补种、安全采摘甜浆果、拾取周边掉落物，并在缺粮且安全时受控狩猎野外食用动物并烧炼生肉（不破坏耕地、不伤害圈养家畜；如需开荒种地可用 use_item_on_block）。',
+    params: {
+      targetCount: {
+        type: 'number',
+        default: 0,
+        description: '期望收获或烹制次数；0 表示持续觅食直到停下',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 12,
+        description: '搜寻成熟作物与掉落物的水平半径（格，3–20）',
+      },
+      huntMaxDistance: {
+        type: 'number',
+        default: 0,
+        description: '可选：野外狩猎扫描半径上限（格，0 表示按可见范围，显式传入 4–64）',
+      },
+      replant: {
+        type: 'boolean',
+        default: true,
+        description: '收割耕地作物后是否用背包种子/块茎自动补种',
+      },
+      pickUpDrops: {
+        type: 'boolean',
+        default: true,
+        description: '是否顺手拾取周边地面掉落物',
+      },
+      allowHunting: {
+        type: 'boolean',
+        default: true,
+        description: '缺粮且周围安全时是否允许受控狩猎野外动物并生火烧炼生肉',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 600,
+        description: '无待收目标时的轮询间隔（毫秒）',
+      },
+    },
+  },
+  scout: {
+    name: 'scout',
+    description: '在安全半径内多方位侦察周边地形、遮蔽庇护、光源、作物、设施与敌对威胁；支持连续巡查或有限轮次回报。',
+    params: {
+      around: {
+        type: 'object',
+        description: '可选：侦察中心坐标 { x, y, z }；留空则以主玩家或当前位置为中心',
+      },
+      radius: {
+        type: 'number',
+        default: 14,
+        description: '单轮侦察扇区外探半径（格，5–28）',
+      },
+      waypointsPerCycle: {
+        type: 'number',
+        default: 4,
+        description: '每轮踩点方位数（2–8）',
+      },
+      maxCycles: {
+        type: 'number',
+        default: 0,
+        description: '侦察轮数；0 表示持续巡查模式，>0 表示完成指定轮数后返回简报',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 600,
+        description: '扇区之间停顿采样间隔（毫秒）',
+      },
+      direction: {
+        type: 'string',
+        description:
+          '可选：定向远征方向（north/south/east/west/northeast/northwest/southeast/southwest 或 北/南/东/西/东北/东南/西北/西南）；传入后沿该方向单调推进不再绕圈',
+      },
+      seek: {
+        type: 'string',
+        description:
+          "可选：搜索目标类型（'land'/'dry_land'/'trees'/'stone'/'structure'/'village'），命中即停下回报 targetFound",
+      },
+      stepBlocks: {
+        type: 'number',
+        default: 28,
+        description: '定向远征单步推进距离（格，16–40，默认 28）',
+      },
+    },
+  },
+  place_torches: {
+    name: 'place_torches',
+    description: '使用背包现有火把在自身或指定位置周围昏暗地面/墙面插火把照明（自动跳过亮处并登记自放方块）。',
+    params: {
+      count: {
+        type: 'number',
+        default: 4,
+        description: '期望插放火把数量（1–16，默认 4）',
+      },
+      radius: {
+        type: 'number',
+        default: 12,
+        description: '寻找照明落点的水平半径（格，3–24，默认 12）',
+      },
+      spacing: {
+        type: 'number',
+        default: 6,
+        description: '相邻火把最小水平间距（格，3–12，默认 6）',
+      },
+      lightThreshold: {
+        type: 'number',
+        default: 7,
+        description: '亮度 <= lightThreshold 时判定为需要补火把（0–14，默认 7）',
+      },
+      torchType: {
+        type: 'string',
+        default: 'torch',
+        description: '优先使用的火把物品名（torch 或 soul_torch）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：照明中心坐标 { x, y, z }；留空则以当前站位为中心',
+      },
+      positions: {
+        type: 'array',
+        description: '可选：显式指定要插火把的坐标列表 [{ x, y, z }, ...]，最多 16 个',
+      },
+    },
+  },
+  store_or_fetch_chest: {
+    name: 'store_or_fetch_chest',
+    description: '查看、存入或取出附近或指定箱子/木桶中的物品（批量存箱默认保留必需工具、武器、护甲与随身食物）。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'store',
+        description: '操作模式：inspect（查看）/ store（存入）/ fetch（取出）',
+      },
+      itemName: {
+        type: 'string',
+        description: '单个物品 ID（如 cobblestone / iron_ingot）；store 模式留空时批量存放多余物资并保留随身必需装备与食物',
+      },
+      count: {
+        type: 'number',
+        description: '存取数量（正整数；缺省时转移全部匹配数量）',
+      },
+      items: {
+        type: 'array',
+        description: '可选：批量物品列表 [{ itemName, count? }]，优先于 itemName/count',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定箱子/木桶坐标 { x, y, z }；留空则自动查找附近可用容器',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 16,
+        description: '未指定坐标时查找附近容器的半径（格，4–32）',
+      },
+      keepEssentialGear: {
+        type: 'boolean',
+        default: true,
+        description: '批量 store 时是否保留工具、武器、护甲、盾牌、弓箭、少量火把与随身食物（默认 true）',
+      },
+    },
+  },
+  smelt_item: {
+    name: 'smelt_item',
+    description: '使用附近或指定熔炉/高炉/烟熏炉查看、装料烧炼并可中断地回收成品（默认保护工具/武器/护甲/食物/贵重物品不被误作燃料或原料）。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'smelt',
+        description: '操作模式：smelt（装料烧炼并收取成品）/ inspect（查看槽位与进度）/ take_output（仅收集现有成品）/ take_all（清空并取回炉内成品、原料与燃料）',
+      },
+      inputItem: {
+        type: 'string',
+        description: '待烧炼原料 ID（如 raw_iron / cobblestone / beef），也支持直接填期望成品（如 iron_ingot）',
+      },
+      itemName: {
+        type: 'string',
+        description: 'inputItem 别名（如 raw_iron / iron_ingot）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '期望烧炼件数（1–64，默认 1）',
+      },
+      fuelItem: {
+        type: 'string',
+        description: '可选：指定安全燃料（coal / charcoal / oak_planks 等）；缺省自动选择安全燃料',
+      },
+      fuelCount: {
+        type: 'number',
+        description: '可选：指定放入燃料数量（正整数）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定熔炉坐标 { x, y, z }；留空则自动寻找附近可用熔炉',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 16,
+        description: '自动搜索熔炉半径（格，4–32）',
+      },
+      maxWaitMs: {
+        type: 'number',
+        default: 20000,
+        description: '装料后最长轮询等待烧炼成品时间（毫秒，0–120000；0 表示装好即返回）',
+      },
+      pollSliceMs: {
+        type: 'number',
+        default: 800,
+        description: '等待成品之间的分段休眠检查间隔（毫秒，150–3000）',
+      },
+    },
+  },
+  eat_food: {
+    name: 'eat_food',
+    description: '主动进食补充饱食度或回血：未指定 itemName 时优先熟食/果蔬（food<=6 自动用生肉/生鱼垫肚子，food<=2 可吃腐肉救急）；传 itemName 可直接吃任意食物（含生肉、生鱼、腐肉等）。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '可选：指定要吃的食物英文物品名（如 cooked_beef / mutton / rotten_flesh）；留空按熟食→极饿生肉/应急食物顺序自动选择',
+      },
+    },
+  },
+  build_temp_shelter: {
+    name: 'build_temp_shelter',
+    description:
+      '黄昏/夜晚临时庇护所备援：优先进已有掩体或床，其次合床入睡，纯野外挖山洞（2x2x3/1x2x2）或搭封闭火把小屋。',
+    params: {
+      searchRadius: { type: 'number', default: 14, description: '搜索掩体/建址半径（格，4–24）' },
+      trySleep: { type: 'boolean', default: true, description: '夜晚或雷暴有床时是否入睡' },
+      placeTorches: { type: 'boolean', default: true, description: '搭好庇护所后是否插火把' },
+      preferBurrow: { type: 'boolean', default: true, description: '纯野外是否优先山体挖洞' },
+      allowExistingCover: { type: 'boolean', default: true, description: '是否优先进已有掩体或床；设 false/forceBuild=true 则强制新建' },
+      forceBuild: { type: 'boolean', default: false, description: '设 true 时直接新建山洞或小屋' },
+    },
+  },
+  place_blocks: {
+    name: 'place_blocks',
+    description: '方块放置、垫脚、搭桥、筑墙/地面/屋顶与局部修补工具：支持 blocks/positions 坐标列表及 wall/floor/roof/pillar/stairs/bridge/line 辅助原语（复杂成套房屋也可配合 mc_blueprint(op="design") + build_blueprint）。',
+    params: {
+      blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?}] 或 {dx,dy,dz}；兼容 blocks="dirt"+positions' },
+      positions: { type: 'array', description: '坐标列表（blocks 别名）' },
+      pattern: { type: 'string', default: '', description: '辅助原语: wall/floor/roof/pillar/stairs/bridge/line' },
+      origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
+      size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
+      itemName: { type: 'string', default: '', description: '方块 ID' },
+      material: { type: 'string', default: '', description: '方块 ID（itemName 别名）' },
+      direction: { type: 'string', default: '', description: 'wall/stairs/bridge 方向: north|south|east|west' },
+      length: { type: 'number', description: 'wall/stairs/bridge/line 长度' },
+      width: { type: 'number', description: 'stairs/bridge/floor/wall 宽度' },
+      height: { type: 'number', description: 'wall/pillar 高度' },
+      ascending: { type: 'boolean', default: true, description: 'stairs 向上搭阶(false 向下)' },
+      railings: { type: 'boolean', default: false, description: 'bridge 宽>=3 时加两侧护边' },
+      doorway: { type: 'boolean', default: false, description: 'wall 中央留 1x2 门洞' },
+      window: { type: 'boolean', default: false, description: 'wall 中央留 1x1 窗洞' },
+      allowPartial: { type: 'boolean', default: true, description: '缺料或部分受阻时继续完成可放部分(default true，传 false 时若开启 checkMaterials 先拦截)' },
+      checkMaterials: { type: 'boolean', default: false, description: '是否前置整批校验材料齐备(默认 false)' },
+      skipExisting: { type: 'boolean', default: true, description: '目标格已有同种方块幂等跳过(默认 true；不同方块则传 skipAnySolid:true 才会跳过)' },
+      skipAnySolid: { type: 'boolean', default: false, description: '目标格已被任意其它实心方块占用时是否也跳过而非报错(默认 false)' },
+      maxDistance: { type: 'number', default: 4.2, description: '手部距离上限(2.5-4.8)' },
+      signText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到正面的文字（最多 4 行、每行最多 45 字符，多行用 \\n 分隔）' },
+      backText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到背面的文字（最多 4 行、每行最多 45 字符）' },
+    },
+  },
+  dig_blocks: {
+    name: 'dig_blocks',
+    description:
+      '精准挖掘指定坐标/小区域/方向矿道（"stairs_down" 45°斜下、"stairs_up"/"stairs" 45°斜上、"tunnel" 水平1×2矿道，须传 direction；"straight_down"/"straight_up" 垂直直挖为高危操作，须顶层传 ignoreDanger:true 放行）或近距可见目标方块，自动跳过空气格，可选拾掉落。',
+    params: {
+      positions: {
+        type: 'array',
+        description: '显式坐标列表 [{ x, y, z }, ...]，最多 48 块',
+      },
+      pattern: {
+        type: 'string',
+        description:
+          '特殊挖掘模式："stairs_down"（45°斜下矿道，清3格净空）、"stairs_up"/"stairs"（45°斜上台阶）、"tunnel"（水平1×2平推矿道）、"straight_down"（1×1脚底直挖，高危需 ignoreDanger:true）、"straight_up"（1×1头顶直挖，高危需 ignoreDanger:true）',
+      },
+      direction: {
+        type: 'string',
+        description: 'pattern="stairs_down" / "stairs_up" / "stairs" / "tunnel" 时的必填掘进方向（north/south/east/west/ne/nw/se/sw 等；straight_down/straight_up 无需）',
+      },
+      steps: {
+        type: 'number',
+        description: '掘进级数/深度：stairs_down / tunnel / straight_down 为 1–16（默认 6）；stairs_up 1–10 / straight_up 1–12（默认 4）',
+      },
+      placeTorches: {
+        type: 'boolean',
+        default: true,
+        description: 'pattern="stairs_down" 或 "tunnel" 时是否每隔 6 格顺手插火把照明（背包无火把时静默跳过）',
+      },
+      pillarUp: {
+        type: 'boolean',
+        default: true,
+        description: 'pattern="straight_up" 时是否每挖一格顺手垫脚手架上升（无垫脚材料时仍可继续挖触及范围内的头顶格）',
+      },
+      from: {
+        type: 'object',
+        description: '与 to 配合指定小长方体清理范围起点 { x, y, z }',
+      },
+      to: {
+        type: 'object',
+        description: '与 from 配合指定小长方体清理范围终点 { x, y, z }',
+      },
+      blockName: {
+        type: 'string',
+        default: '',
+        description: '目标方块名（如 oak_log / stone / dirt，兼容 tree / log / cobble 等常用词）',
+      },
+      count: {
+        type: 'number',
+        default: 4,
+        description: '按 blockName 检索时的期望挖掘数量（1–32，默认 4）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '按 blockName 检索时的最大水平距离（格，2–40，默认 24）',
+      },
+      collectDrops: {
+        type: 'boolean',
+        default: true,
+        description: '挖掘完成后是否顺手拾取附近地面掉落物',
+      },
+      followVein: {
+        type: 'boolean',
+        default: true,
+        description: '显式挖到矿石后是否自动顺着 26 邻域暴露同种矿脉连挖（默认 true）',
+      },
+      maxVeinBlocks: {
+        type: 'number',
+        default: 16,
+        description: '单次矿脉连挖最大扩展格数（1–32，默认 16）',
+      },
+      stopOnOre: {
+        type: 'boolean',
+        default: true,
+        description: 'stairs_down / tunnel / straight_down / straight_up 掘进途中发现新暴露矿脉时是否立即停步并汇报（默认 true）',
+      },
+    },
+  },
+  interact_block: {
+    name: 'interact_block',
+    description: '开关指定位置的木门/铜门/栅栏门/活板门/按钮/拉杆，或向告示牌（*_sign/*_hanging_sign）写入正面/背面文字；若未指定坐标则自动查找 8 格内最近的门并操作。',
+    params: {
+      position: {
+        type: 'object',
+        description: '目标方块坐标 { x, y, z }',
+      },
+      x: {
+        type: 'number',
+        description: '目标 X 坐标（可选替代 position）',
+      },
+      y: {
+        type: 'number',
+        description: '目标 Y 坐标（可选替代 position）',
+      },
+      z: {
+        type: 'number',
+        description: '目标 Z 坐标（可选替代 position）',
+      },
+      desiredState: {
+        type: 'string',
+        description: '期望门状态：open | closed | toggle（默认 toggle；兼容 state/action 别名及 close）',
+      },
+      text: {
+        type: 'string',
+        description: '可选：写入告示牌的文字（最多 4 行、每行最多 45 字符，多行用 \\n 分隔；兼容 signText 别名）',
+      },
+      backText: {
+        type: 'string',
+        description: '可选：写入告示牌背面的文字（最多 4 行、每行最多 45 字符）',
+      },
+      back: {
+        type: 'boolean',
+        default: false,
+        description: '可选：传入 text/signText 时是否写到告示牌背面（默认 false 写正面）',
+      },
+    },
+  },
+  use_item_on_block: {
+    name: 'use_item_on_block',
+    description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒或单格微调，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lava_bucket）',
+      },
+      position: {
+        type: 'object',
+        description: '单个目标方块坐标 { x, y, z }',
+      },
+      positions: {
+        type: 'array',
+        description: '批量目标方块坐标列表 [{ x, y, z }, ...]，最多 24 个',
+      },
+      face: {
+        type: 'string',
+        default: 'top',
+        description: '交互朝向面：top | bottom | north | south | east | west（默认 top）',
+      },
+    },
+  },
+  hunt_animal: {
+    name: 'hunt_animal',
+    description: '单意图受控追猎附近安全的野外可食动物并可选顺手拾取掉落物（自动跳过深水不可触及的鱼，不自动造熔炉或盲巡）。',
+    params: {
+      species: {
+        type: 'string',
+        default: '',
+        description: '可选：限定目标物种（如 pig / cow / sheep / chicken / rabbit），留空自动选择最近合规野生动物',
+      },
+      speciesList: {
+        type: 'array',
+        description: '可选：允许物种数组',
+      },
+      maxKills: {
+        type: 'number',
+        default: 1,
+        description: '本次最多猎杀数量（1–64，默认 1）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 40,
+        description: '扫描与追猎半径（格，4–64，默认 40）',
+      },
+      collectDrops: {
+        type: 'boolean',
+        default: true,
+        description: '击杀后是否顺手拾取地面掉落肉类与战利品',
+      },
+      minHp: {
+        type: 'number',
+        description: '可选：允许开猎或继续追猎的最低生命值阈值（0–20）',
+      },
+      creeperSafeDistance: {
+        type: 'number',
+        description: '可选：与苦力怕保持的安全避让距离（0–24，0 表示忽略避让）',
+      },
+      hostileSafeDistance: {
+        type: 'number',
+        description: '可选：与其他敌对生物保持的避让距离（0–24，0 表示忽略避让）',
+      },
+    },
+  },
+  fight_hostile: {
+    name: 'fight_hostile',
+    description: '主动迎击附近敌对生物（支持动态接敌战术演化；默认基线为换武器直接迎战或空手拉距）。',
+    params: {
+      targetName: {
+        type: 'string',
+        default: '',
+        description: '可选：限定目标敌对生物名称（如 zombie / skeleton / spider / creeper）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '索敌与追击最大半径（格，4–32，默认 24）',
+      },
+      minHp: {
+        type: 'number',
+        default: 0,
+        description: '可选：低于等于该血量则自动撤退（默认 0 表示不限制）',
+      },
+      collectDrops: {
+        type: 'boolean',
+        default: true,
+        description: '击杀后是否顺手拾取地面战利品',
+      },
+      mode: {
+        type: 'string',
+        default: '',
+        description: '可选：传入 flee 时执行脱离拉距基线',
+      },
+      tacticId: {
+        type: 'string',
+        default: '',
+        description: '可选：显式指定本次迎敌要用的自定义战术 ID',
+      },
+    },
+  },
+  harvest_crops: {
+    name: 'harvest_crops',
+    description: '单意图采收附近成熟耕地作物与甜浆果丛（可选自动补种并顺手拾取掉落物）；如需开垦新耕地或播种可用 use_item_on_block。',
+    params: {
+      maxDistance: {
+        type: 'number',
+        default: 12,
+        description: '搜索成熟作物的水平半径（格，3–24，默认 12）',
+      },
+      maxCount: {
+        type: 'number',
+        default: 16,
+        description: '单次最多采收植株数（1–32，默认 16）',
+      },
+      replant: {
+        type: 'boolean',
+        default: true,
+        description: '收割耕地作物后是否用背包同种种子自动补种',
+      },
+      collectDrops: {
+        type: 'boolean',
+        default: true,
+        description: '采收完成后是否顺手拾取周边地面掉落物',
+      },
+    },
+  },
+  move_direction: {
+    name: 'move_direction',
+    description: '按指定罗盘方位朝直线方向移动定长步数（支持分段推进与优先找干燥地面），纯粹移动不混采集与建造。',
+    params: {
+      direction: {
+        type: 'string',
+        default: 'forward',
+        description: '行进方向：north/south/east/west/northeast/northwest/southeast/southwest 或中文方位，forward 为当前朝向，down/下 为安全下高台/下树',
+      },
+      steps: {
+        type: 'number',
+        description: '期望前进格数（1–64，默认 24；兼容 blocks/distance 或 duration 秒数别名）',
+      },
+      preferDryLand: {
+        type: 'boolean',
+        default: true,
+        description: '是否尽量向干燥可站立地面落点推进',
+      },
+      maxDropDown: {
+        type: 'number',
+        description: '可选：最大允许受控往下跳落格数（1–8）',
+      },
+      allowParkour: {
+        type: 'boolean',
+        default: true,
+        description: '可选：是否允许跨 1–2 格窄沟起跳',
+      },
+    },
+  },
+  run_sequence: {
+    name: 'run_sequence',
+    description: '在单次 Worker 中连续顺序执行 1–8 个原子动作（避免连招之间原地停顿思考）；任一步失败默认立即停步并精确回报已完成步数与卡点原因。',
+    params: {
+      steps: {
+        type: 'array',
+        description: '有序步骤列表 [{ action, params }, ...]（兼容 name / behavior / type），支持 goto / move_direction / dig_blocks / place_blocks / place_utility / interact_block / use_item_on_block / collect_drops / craft / smelt / equip / eat / hunt_animal / harvest_crops / sleep_in_bed / look_around / wait',
+      },
+      stopOnFailure: {
+        type: 'boolean',
+        default: true,
+        description: '某一步失败时是否立即中止序列（默认 true）',
+      },
+    },
+  },
+  build_blueprint: {
+    name: 'build_blueprint',
+    description: '按持久化蓝图 ID 执行实景 Diff 建造/续建/受损修补：支持房屋与农田基建（自动跳过完好格、清理杂草与阻挡物、按地基→地板/水源→补土开垦耕地→墙/围栏→外到内屋顶→家具火把→门/栅栏门施工，不碰已种作物），并在多轮回填后重新体检完整率。',
+    params: {
+      id: {
+        type: 'string',
+        required: true,
+        description: '蓝图 ID（通过 mc_blueprint design/list 规划或查询）',
+      },
+      maxPasses: {
+        type: 'number',
+        default: 3,
+        description: '缺格多轮回填最大轮数（1–5，默认 3）',
+      },
+      autoCraftDoor: {
+        type: 'boolean',
+        default: true,
+        description: '缺木门且背包有足够木板时是否自动合成木门（默认 true）',
+      },
+      allowSubstituteMaterials: {
+        type: 'boolean',
+        default: true,
+        description: '主材不足时是否允许同类建材替代，如其他木板或石料（默认 true）',
+      },
+      allowAnyWoodTone: {
+        type: 'boolean',
+        default: false,
+        description: '是否允许跨木料色系自由混拼替代（默认 false）',
+      },
+      allowPartial: {
+        type: 'boolean',
+        default: true,
+        description: '材料不足以一次完工时是否先尽量建造并保存进度（默认 true）',
+      },
+      clearObstacles: {
+        type: 'boolean',
+        default: true,
+        description: '施工前是否自动清理占住门洞或设计格的非保护杂物（默认 true）',
+      },
+    },
+  },
+};
+
+/** 通过 `fs_read`（挂载路径 `minecraft/docs/behavior-api.md`）阅读的沙箱契约文档。 */
+export const BEHAVIOR_API_REFERENCE = `# Minecraft Behavior Script Sandbox API Reference
+
+## Module Contract
+Each behavior script must be a standalone UTF-8 JavaScript module exporting:
+\`\`\`js
+export const meta = {
+  name: 'my_behavior',          // /^[a-z][a-z0-9_-]{0,63}$/
+  description: 'What it does',  // non-empty string
+  params: {
+    targetName: { type: 'string', required: true, description: '...' },
+    distance: { type: 'number', default: 3, description: '...' }
+  }
+};
+
+export async function run(api, params) {
+  // Return a JSON-serializable result object.
+  return { ok: true };
+}
+\`\`\`
+
+## Available Frozen \`api\` Surface
+- \`api.sense.observe({ radius?, includeBlocks? })\`: returns current observation snapshot including inventory summary & entities (\`itemName\`/\`itemCount\` on drops).
+- \`api.sense.findPlayer({ name?, maxDistance? })\`: returns \`{ found, handle?, name?, position?, distance?, crouching?, lookingAtSelf?, gazeDot?, lineOfSight?, sheltered? }\`.
+- \`api.sense.findEntity({ name?, kind?, category?, maxDistance? })\`: searches visible entities (pass \`kind: 'item'\` or \`category: 'hostileMob'\`).
+- \`api.sense.findBlock({ blockName?, blockNames?, minDy?, maxDy?, excludePositions?, naturalResourceOnly?, maxDistance? })\`: searches visible diggable blocks (\`maxDistance\` 1..32, default 16).
+- \`api.sense.findUtilityBlock({ kind?, maxDistance?, includeBaseAnchor?, onlyClosed?, onlyInteractable?, onlyUnoccupied?, preferNear?, excludePositions? })\`: finds nearby utility block (\`'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door'\`, \`maxDistance\` 1..48, default 12, consults WorldLedger fixed-base anchors when \`includeBaseAnchor !== false\`); returns \`{ found, kind?, name?, position?, distance?, selfPlaced?, isFixedBase?, source?, open?, interactable?, occupied? }\`.
+- \`api.sense.findSafeSpot({ around?, minRadius?, maxRadius?, avoidSelfRadius?, maxYDelta?, requireLineOfSight?, requireAirFeet?, requireSheltered?, requireEnclosedShelter?, preferSheltered?, seed? })\`: finds a safe walkable stroll or sheltered spot within radius.
+- \`api.sense.inspectShelterArea({ searchRadius?, allowStoneBurrow?, pickaxeTier? })\`: returns \`{ playerStructureNearby: { blocked, reason, structureName?, position? }, burrow: { found, burrowStyle?, clearPositions?, alternatives?, ... }, flatHut: { found, clearPositions?, alternatives?, ... } }\` after checking player structure protection, hillside burrow (\`2x2x3\` / \`1x2x2\`), and flat \`3x3\` hut candidates.
+- \`api.sense.lightAt({ position? })\`: returns \`{ known, position, blockLight, skyLight, combined }\` light levels at target or self feet.
+- \`api.sense.nearbyHostiles({ maxDistance?, includeCreepers? })\`: lists visible \`hostileMob\` entities sorted by distance with \`isCreeper\`, \`isRanged\`, \`withinRadius\`.
+- \`api.sense.scanCrops({ maxDistance?, includeImmature?, excludePositions? })\`: scans mature farmland crops & safe adjacent sweet_berry_bush targets.
+- \`api.sense.scanWildFoodAnimals({ maxDistance?, species? })\`: scans edible wild food animals (\`pig/cow/sheep/chicken/rabbit/salmon/cod\`; default physical sight horizon \`64\` blocks, explicit \`1..64\`), automatically filtering named, leashed, tamed, baby, enclosed/sheltered livestock, and non-whitelist entities, returning \`blocked.outOfSight\` and \`blocked.nearOutOfSight\`.
+- \`api.sense.scanNaturalTree({ position?, species?, maxDistance?, maxDy? })\`: inspects a natural tree trunk & 26-neighbor same-species log cluster (rejecting adjacent player cabins/protected structures with \`{ found: false, isNatural: false, rejectedReason: 'player_building_protected' }\`) and computes strategy (\`'ground' | 'leave_bottom_1' | 'scaffold_pillar' | 'spiral_2x2'\`) with ordered \`logs\`, \`basePositions\`, \`trunkWidth\`, \`height\`.
+- \`api.sense.socialContext({ maxDistance?, targetName? })\`: returns nearby social boundaries plus host clock \`nowMs\`: \`activePlayerMiningBlocks\` (blocks other players are actively mining), \`deathDropExclusionZones\` (temporary drop-exclusion bubbles near downed players), \`lastKnownPlayer\`, and \`nowMs\`.
+- \`api.sense.worldLedger({ action?: 'fingerprint' | 'find_base_utility' | 'list_containers', kind?, maxDistance?, excludePositions?, limit? })\`: read-only query of isolated per-world \`WorldLedger\` fingerprint, fixed-base utility anchors, & honest chest container snapshots (no chest locks or missing-item alerts).
+- \`api.sense.combatReadiness({ ownerName?, targetName?, targetHandle?, maxDistance?, ownerCombat? })\`: deterministic readonly combat readiness evaluation returning \`{ action: 'engage' | 'skirmish_assist' | 'retreat', reason, hardRedline, hardRedlines, weaponTier, bestWeapon, hasShield, shieldEquipped, powerScore, rawThreatScore, effectiveThreatScore, creeperWithinRedline, nearestCreeperPosition, nearestThreatPosition, ownerInCombat, suppressed, recentAttacker, recommendedTarget, shouldInterject }\`.
+- \`api.sense.inventory({ tableSearchRadius? })\`: returns \`{ readable, emptySlots, totalSlots, usedSlots, items, partialSlotRooms, tools, keyMaterials, heldItemName, offHandItemName, recommendedToolUpgrade }\`.
+- \`api.sense.vitals()\`: returns \`{ health, food, airborne, onGround, position, heldItem, timeOfDay, day, isRaining, thunderState, isSleeping, dimension, msSinceLastDrop, sheltered, enclosedSheltered, inWater, onDryLand, oxygenLevel }\`.
+- \`api.sense.blueprintStore({ action?: 'list' | 'get' | 'verify', id? })\`: reads persisted per-world architectural blueprints and live anti-x-ray integrity reports (\`missing\`, \`wrongBlocks\`, \`blockedAir\`, \`materialShortfall\`).
+- \`api.actions.moveNear({ position, finalPosition?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: pathfinds near target position (optional \`finalPosition\` is only pre-checked against autonomy radius before multi-hop movement; \`optional: true\` prevents transient path/timeout failures from tripping stuck watchdog).
+- \`api.actions.moveTo({ position, x?, y?, z?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: harmlessly walks near a target coordinate (in Idle Slot, strictly read-only movement without digging or placing).
+- \`api.actions.moveDirection({ direction?, yaw?, distance?, blocks?, timeoutMs?, optional? })\`: walks a short step in a cardinal direction (\`north|south|east|west|forward|back|left|right\`) without digging or placing.
+- \`api.actions.follow({ targetName?, handle?, position?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: tracks target.
+- \`api.actions.lookAt({ position?, handle? })\`: turns view toward target.
+- \`api.actions.lookAround({ directions?, dwellMs? })\`: gently glances around nearby directions.
+- \`api.actions.emote({ kind?: 'crouch_nod' | 'crouch' | 'nod' | 'jump_cheer', ysmEmote?, durationMs?, position?, handle? })\`: performs companion greeting/emote toward target (automatically uses matching verified YSM emote when available, otherwise falls back cleanly to vanilla crouch/nod/jump_cheer).
+- \`api.actions.wait({ ms? })\`: waits up to \`ms\` ms; resolves early with \`{ ok: false, aborted: true }\` when preempted.
+- \`api.actions.escapePit({ targetPosition?, maxPillars?, allowHarvest?, timeoutMs? })\`: escapes an enclosed pit with bounded cheap blocks (or nearby harvest); returns \`outcome\`, \`reason\`, and output \`{ action, escaped, pillarsPlaced, harvestedBlocks, placedItems }\`.
+- \`api.actions.pillarScaffold({ count?, maxHeightDelta?, allowCheapFromInventory? })\`: stacks 1..3 cheap scaffold blocks beneath/near bot (capped by \`maxHeightDelta <= 3\`) while recording them for top-down cleanup; returns \`{ ok, placedPositions, heightGained, itemName?, reason? }\`.
+- \`api.actions.reclaimScaffolds({ positions? })\`: reclaims active or provided scaffold blocks strictly top-down with \`explicit_dig\` guard; returns \`{ ok, reclaimedCount, remainingPositions }\`.
+- \`api.actions.reclaimUtility({ position, kind? })\`: reclaims a self-placed wilderness \`crafting_table\` or empty \`furnace\`/\`blast_furnace\`/\`smoker\`, strictly refusing fixed-base/protected utilities and enforcing pickaxe-held + furnace-empty inspection lock.
+- \`api.actions.recordBaseWorkshop({ position?, kind?, center?, utilities?, baseName?, label?, pinned? })\`: registers verified loaded utility blocks within autonomy radius into the per-world \`WorldLedger\` fixed-base workshop record.
+- \`api.actions.useItemOnBlock({ position, itemName?, face?, faceVector? })\`: right-clicks a reachable target block with any held/specified item (hoeing dirt/grass -> farmland, planting seeds/saplings, bone_meal, water/lava_bucket, flint_and_steel, etc.); respects non-self-placed protected containers/beds/doors.
+- \`api.actions.manageBlueprint({ action: 'sync_verify' | 'delete', id? })\`: syncs post-build integrity verification or removes persisted architectural blueprints.
+- \`api.actions.noteProgress({ label? })\`: throttled (>=1000ms) progress heart-beat requiring genuine position shift (>=2 blocks) or newly visited sector before refreshing supervisor progress.
+- \`api.actions.stepBack({ distance?, awayFrom? })\`: steps away from a position/threat.
+- \`api.actions.fleeCreeper({ handle?, creeperPos?, targetDistance?, timeoutMs? })\`: sector-probed sprint escape from a creeper (prefers dry ground, falls back to safe water when boxed in).
+- \`api.actions.dig({ position, blockName?, autoEquipTool? })\`: digs block at position with automatic tool selection & tier gate (check \`outcome === 'outcomeUnknown'\` or \`reason === 'insufficient_tool_tier'\`).
+- \`api.actions.place({ position, itemName?, facing?, half?, axis?, face? })\`: places block at position with optional MC 1.21.1 orientation (\`north|south|east|west|up|down\`, \`top|bottom\`, \`x|y|z\`, \`floor|wall|ceiling\`); returns \`{ ok, outcome, handle?, placed?, position?, actualProperties? }\`.
+- \`api.actions.equip({ itemName, destination? })\`: equips item from inventory to \`hand | off-hand | head | torso | legs | feet\`.
+- \`api.actions.craft({ itemName, count?, autoExpandBase?, tablePos? })\`: crafts item in inventory (2x2) or near crafting_table (3x3); returns \`{ ok, outcome, itemName, craftedCount, usedTable, reason?, needsTable?, missing? }\`.
+- \`api.actions.eat({ itemName? })\`: eats edible food from inventory (prefers cooked/safe foods; auto-falls back to raw meat/fish at \`food <= 6\` and emergency foods like \`rotten_flesh\` at \`food <= 2\`; explicit \`itemName\` accepts any edible food) and restores previously held tool; returns \`{ ok, outcome, itemName?, foodBefore?, foodAfter? }\`.
+- \`api.actions.drop({ itemName, count?, targetPosition? })\`: tosses \`count\` items from inventory toward optional \`targetPosition\`; returns \`{ ok, outcome, itemName, requestedCount, droppedCount, remainingCount, verifiedDelta }\`.
+- \`api.actions.activateBlock({ position, desiredState?: 'open' | 'closed' | 'toggle' })\`: interacts with wooden/copper doors, fence gates, non-iron trapdoors, levers, or buttons (rejects iron doors & containers); returns \`{ ok, outcome, position, blockName, open, changed }\`.
+- \`api.actions.updateSignBlock({ position, text, back? })\`: writes up to 4 lines (max 45 chars per line) to the front or back of a \`*_sign\` / \`*_hanging_sign\` block within reach; returns \`{ ok, outcome, position, blockName, back, lineCount, lines, signUpdated }\`.
+- \`api.actions.sleep({ position })\`: sleeps in a bed (checks Overworld night/storm & nearby monsters only in Overworld; passes straight through in other dimensions); returns \`{ ok, outcome, alreadySleeping, isSleeping, position?, blockName?, reason? }\`.
+- \`api.actions.wake()\`: wakes from a bed safely; returns \`{ ok, outcome, alreadyAwake, isSleeping, reason? }\`.
+- \`api.actions.attackHostile({ handle, minHp?, allowCreeperKite?, sprintKnockback? })\`: engine-gated melee attack against verified \`hostileMob\` within 4 blocks (defaults \`minHp = 0\` with optional retreat gate when \`minHp > 0\`; hard-blocks players, allies, unknowns, passives; creepers can be attacked directly with automatic sprint knockback unless disabled).
+- \`api.actions.defendWithShield({ holdMs?, aimPosition?, handle?, autoEquip? })\`: equips off-hand shield if needed and holds guarded right-click slice with guaranteed \`deactivateItem()\` cleanup.
+- \`api.actions.combatAssist({ maxDurationMs?, ownerName? })\`: bounded (~10s max) deterministic P2 self-defense & owner-assist counterattack/retreat loop using \`evaluateCombatReadiness\`, auto-equipping best weapon + off-hand shield, enforcing all \`attackHostile\` guardrails & player tell-off/low-HP/creeper aborts; returns \`{ ok, outcome: 'engaged' | 'retreat' | 'noop' | 'interrupted', attacksIssued, shieldBlocks?, retreats, reason? }\`.
+- \`api.actions.harvestMatureCrop({ position, replant? })\`: harvests mature farmland crops (auto-replanting seeds without breaking farmland) or right-clicks mature sweet_berry_bush from adjacent non-bush tile.
+- \`api.actions.huntPassiveFood({ handle?, species?, maxKills?, maxDistance?, minHp?, creeperSafeDistance?, hostileSafeDistance? })\`: engine-gated hunting of edible wildlife (max 64 kills per run; blocks players, allies, hostiles/creepers, villagers, golems, tameables, named/leashed/tamed/enclosed livestock).
+- \`api.actions.useChest({ position, action?: 'inspect' | 'deposit' | 'withdraw', itemName?, count?, items? })\`: inspects, deposits to, or withdraws from reachable chests, trapped chests, or barrels with shared 1.21.1 window lock & ActionLog audit.
+- \`api.actions.useFurnace({ position, action?: 'inspect' | 'load' | 'take_output' | 'take_all', inputItem?, inputCount?, fuelItem?, fuelCount?, collectExistingOutputFirst? })\`: inspects, auto-picks standard fuel (or accepts non-standard \`fuelItem\` only when \`mc_run_behavior\` sets \`ignoreDanger: true\`), or takes output from reachable furnaces, blast furnaces, or smokers with shared 1.21.1 window lock & ActionLog audit.
+- \`api.actions.stopMove()\` / \`api.actions.stopMovement()\`: clears movement goals and control states.
+- \`api.sleep(ms)\`: sleeps up to \`ms\` ms; resolves early with \`false\` when aborted.
+- \`api.log(msg)\`: appends a diagnostic log line.
+- \`api.aborted\`: read-only boolean; becomes \`true\` immediately on stop / halt / preemption.
+
+## Idle Slot (\`mc_set_idle\`) Sandbox Restriction
+- Scripts mounted on \`mc_set_idle\` receive ONLY read-only \`api.sense.*\` plus harmless actions: \`moveTo\` / \`moveNear\`, \`moveDirection\`, \`lookAt\`, \`lookAround\`, \`emote\`, \`wait\`, \`stopMovement\` / \`stopMove\`.
+- All world-mutation, container, building, and combat primitives (\`dig\`, \`place\`, \`attackHostile\`, \`useItemOnBlock\`, \`activateBlock\`, \`craft\`, \`useFurnace\`, \`useChest\`, \`drop\`, \`eat\`, \`sleep\`, etc.) are omitted from \`api.actions\` in Idle Slot and immediately aborted at 0ms on \`mc_run_behavior\` or P1 reflex preemption.
+
+## Security & Rollback Guarantees
+- Forbidden: \`import\`, \`require()\`, \`process\`, \`child_process\`, \`worker_threads\`, \`Worker\`, \`SharedArrayBuffer\`, \`eval\`, \`Function\`, \`__proto__\`, \`constructor.constructor\`.
+- Scripts execute inside an isolated \`node:worker_threads\` + \`vm.Context\` sandbox with string code generation disabled.
+- Halt or P1 reflex preemption blocks primitive calls immediately and hard-terminates the worker.
+- 2 consecutive runtime crashes or timeouts on a custom script automatically roll back to \`builtin\`.
+`;
+
+/**
+ * 从磁盘读取指定内置行为脚本的原始 JS 源码。
+ */
+export function loadBuiltinBehaviorCode(name: BuiltinBehaviorName): string {
+  const fileUrl = new URL(`./${name}.js`, import.meta.url);
+  return readFileSync(fileUrl, 'utf8');
+}
+
+/**
+ * 加载全部内置行为脚本（源码 + 元信息）。
+ */
+export function loadBuiltinBehaviors(): readonly BuiltinBehaviorEntry[] {
+  return BUILTIN_BEHAVIOR_NAMES.map((name) => ({
+    name,
+    code: loadBuiltinBehaviorCode(name),
+    meta: BUILTIN_BEHAVIOR_METAS[name],
+  }));
+}

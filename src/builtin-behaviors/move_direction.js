@@ -1,0 +1,469 @@
+export const meta = {
+  name: 'move_direction',
+  description: '按指定罗盘方位朝直线方向移动定长步数（支持分段推进与优先找干燥地面），纯粹移动不混采集与建造。',
+  params: {
+    direction: {
+      type: 'string',
+      default: 'forward',
+      description: '行进方向：north/south/east/west/northeast/northwest/southeast/southwest 或中文方位，forward 为当前朝向，down/下 为安全下高台/下树',
+    },
+    steps: {
+      type: 'number',
+      description: '期望前进格数（1–64，默认 24；兼容 blocks/distance 或 duration 秒数别名）',
+    },
+    preferDryLand: {
+      type: 'boolean',
+      default: true,
+      description: '是否尽量向干燥可站立地面落点推进',
+    },
+    maxDropDown: {
+      type: 'number',
+      description: '可选：最大允许受控往下跳落格数（1–8）',
+    },
+    allowParkour: {
+      type: 'boolean',
+      default: true,
+      description: '可选：是否允许跨 1–2 格窄沟起跳',
+    },
+  },
+};
+
+const DIR_MAP = {
+  n: [0, -1], north: [0, -1], 北: [0, -1],
+  s: [0, 1], south: [0, 1], 南: [0, 1],
+  e: [1, 0], east: [1, 0], 东: [1, 0],
+  w: [-1, 0], west: [-1, 0], 西: [-1, 0],
+  ne: [0.707, -0.707], northeast: [0.707, -0.707], 东北: [0.707, -0.707],
+  nw: [-0.707, -0.707], northwest: [-0.707, -0.707], 西北: [-0.707, -0.707],
+  se: [0.707, 0.707], southeast: [0.707, 0.707], 东南: [0.707, 0.707],
+  sw: [-0.707, 0.707], southwest: [-0.707, 0.707], 西南: [-0.707, 0.707],
+};
+const isOk = (r) => Boolean(r) && r.ok !== false && (!r.outcome || r.outcome === 'success');
+const fl = (p) => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+
+export async function run(api, params) {
+  const p = params && typeof params === 'object' ? params : {};
+  if (typeof api.actions.moveNear !== 'function') {
+    return { ok: false, outcome: 'failure', reason: 'move_primitive_unavailable' };
+  }
+  const vStart = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+  if (api.aborted || !vStart?.position) {
+    return { ok: false, outcome: api.aborted ? 'aborted' : 'failure', reason: api.aborted ? 'aborted' : 'self_position_missing' };
+  }
+
+  const rawDir = String(p.direction ?? 'forward').trim().toLowerCase();
+  let vec = DIR_MAP[rawDir] || null;
+  if (!vec) {
+    const yaw = typeof vStart.yaw === 'number' && Number.isFinite(vStart.yaw) ? vStart.yaw : 0;
+    vec = [-Math.sin(yaw), -Math.cos(yaw)];
+  }
+  const hasStepParam =
+    p.steps !== undefined ||
+    p.blocks !== undefined ||
+    p.distance !== undefined;
+  const durationSteps =
+    !hasStepParam && typeof p.duration === 'number' && Number.isFinite(p.duration) && p.duration > 0
+      ? Math.max(1, Math.min(24, Math.round(p.duration * 4)))
+      : null;
+  const totalSteps = Math.max(
+    1,
+    Math.min(
+      64,
+      Math.floor(Number(p.steps ?? p.blocks ?? p.distance ?? durationSteps ?? 24) || 24),
+    ),
+  );
+  const explicitPreferDryLand = p.preferDryLand === true;
+  const preferDryLand = explicitPreferDryLand;
+  const allowOpenDoors = p.allowOpenDoors !== false;
+  const explicitAllowParkour =
+    typeof p.allowParkour === 'boolean' ? p.allowParkour : null;
+  const explicitMaxDropDown =
+    p.maxDropDown !== undefined && p.maxDropDown !== null && Number.isFinite(Number(p.maxDropDown))
+      ? Math.max(1, Math.min(8, Math.floor(Number(p.maxDropDown))))
+      : null;
+  const explicitAllowDig = typeof p.allowDig === 'boolean' ? p.allowDig : null;
+  const explicitAllowPlace = typeof p.allowPlace === 'boolean' ? p.allowPlace : null;
+  const startPos = vStart.position;
+  const knownHp =
+    typeof vStart.health === 'number' && Number.isFinite(vStart.health) ? vStart.health : null;
+
+  if (rawDir === 'down' || rawDir === '下' || rawDir === '下来' || rawDir === 'descend') {
+    const dropCap =
+      explicitMaxDropDown ?? (knownHp !== null ? (knownHp >= 16 ? 7 : knownHp >= 12 ? 5 : 3) : 3);
+    let lowerPos = null;
+    if (typeof api.sense.findSafeSpot === 'function') {
+      for (const dropBias of [4, 7]) {
+        for (const maxR of [3, 6, 8]) {
+          const sp = await api.sense.findSafeSpot({
+            around: { x: startPos.x, y: startPos.y - dropBias, z: startPos.z },
+            minRadius: 1,
+            maxRadius: maxR,
+            maxYDelta: 4,
+            requireAirFeet: true,
+            requireLineOfSight: false,
+          });
+          if (api.aborted) break;
+          if (sp?.found && sp.position && sp.position.y <= startPos.y - 2) {
+            lowerPos = sp.position;
+            break;
+          }
+        }
+        if (lowerPos || api.aborted) break;
+      }
+    }
+    if (api.aborted) {
+      return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: 0, position: fl(startPos) };
+    }
+    if (!lowerPos) {
+      return {
+        ok: false,
+        outcome: 'failure',
+        reason: 'no_safe_lower_ground',
+        detail: '脚下附近未找到安全低处落脚点，可先用 place_blocks(pattern="stairs") 搭下行梯',
+        direction: 'down',
+        position: fl(startPos),
+      };
+    }
+    const downMv = await api.actions.moveNear({
+      position: lowerPos,
+      distance: 1.5,
+      verticalTolerance: 2,
+      allowOpenDoors,
+      allowDig: explicitAllowDig ?? true,
+      allowPlace: explicitAllowPlace ?? true,
+      maxDropDown: dropCap,
+      ...(explicitAllowParkour !== null ? { allowParkour: explicitAllowParkour } : {}),
+      bypassBlacklist: true,
+      timeoutMs: 12000,
+    });
+    const vAfter = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+    const endPos = vAfter?.position ?? startPos;
+    const dropped = startPos.y - endPos.y;
+    const downOk = dropped >= 1.5 || isOk(downMv);
+    return {
+      ok: downOk,
+      outcome: downOk ? 'success' : 'failure',
+      status: downOk ? 'moved' : 'move_failed',
+      ...(downOk
+        ? {}
+        : {
+            reason: downMv?.reason || 'no_path',
+            detail: '当前血量或周围落差限制下暂无法直接跳下，可用 place_blocks(pattern="stairs") 搭下行梯或提高 maxDropDown',
+          }),
+      direction: 'down',
+      movedBlocks: Number(Math.max(0, dropped).toFixed(1)),
+      position: fl(endPos),
+    };
+  }
+
+  let movedSteps = 0;
+  let curPos = startPos;
+  let lastReason = '';
+
+  const hops = Math.max(1, Math.ceil(totalSteps / 18));
+  for (let h = 0; h < hops && movedSteps < totalSteps && !api.aborted; h++) {
+    const remain = totalSteps - movedSteps;
+    const step = Math.min(18, remain);
+    let cand = {
+      x: Number((curPos.x + vec[0] * step).toFixed(2)),
+      y: curPos.y,
+      z: Number((curPos.z + vec[1] * step).toFixed(2)),
+    };
+    // 防止水域/河岸旁 findSafeSpot 把前方目标吸回脚边或身后岸边造成过河回弹
+    const isForwardEnough = (pt, minFwd) =>
+      (pt.x - curPos.x) * vec[0] + (pt.z - curPos.z) * vec[1] >= minFwd;
+    if (step >= 4 && typeof api.sense.findSafeSpot === 'function') {
+      const sp = await api.sense.findSafeSpot({
+        around: cand,
+        minRadius: 0,
+        maxRadius: Math.min(4, Math.floor(step / 2)),
+        maxYDelta: 8,
+        avoidSelfRadius: 1.5,
+        requireAirFeet: true,
+        requireLineOfSight: false,
+      });
+      if (api.aborted) break;
+      if (
+        sp?.found &&
+        sp.position &&
+        Math.abs(sp.position.y - curPos.y) <= 8 &&
+        isForwardEnough(sp.position, Math.max(1.5, step * 0.35))
+      ) {
+        cand = sp.position;
+      }
+    }
+    const moveDist = step <= 1 ? 0.6 : step <= 2 ? 1.75 : step <= 3 ? 1.8 : 2.2;
+    const minProgress = Math.min(2, step * 0.5);
+    const defaultDropDown =
+      !(vStart?.inWater === true && vStart?.onGround !== true)
+        ? knownHp !== null && knownHp >= 14
+          ? 5
+          : 3
+        : null;
+    const baseMaxDropDown = explicitMaxDropDown ?? defaultDropDown;
+    const baseMoveArgs = {
+      position: cand,
+      distance: moveDist,
+      verticalTolerance: 3,
+      precisionFirst: true,
+      allowOpenDoors,
+      bypassBlacklist: true,
+      ...(explicitAllowDig === true ? { allowDig: true } : {}),
+      ...(explicitAllowPlace === true ? { allowPlace: true } : {}),
+      ...(baseMaxDropDown !== null ? { maxDropDown: baseMaxDropDown } : {}),
+      allowParkour: explicitAllowParkour ?? true,
+      timeoutMs: 11000,
+      ...(preferDryLand ? { requireDryLand: true } : {}),
+    };
+    let mv = await api.actions.moveNear(baseMoveArgs);
+    if (api.aborted) break;
+    let vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+    let hopMoved = vNow?.position ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z) : 0;
+
+    if (
+      preferDryLand &&
+      !isOk(mv) &&
+      (mv?.reason === 'target_not_dry_land' || mv?.reason === 'require_dry_land_not_met') &&
+      (!vNow?.position || hopMoved < minProgress)
+    ) {
+      let nearCreeper = null;
+      if (typeof api.sense?.nearbyHostiles === 'function') {
+        const hRes = await api.sense.nearbyHostiles({ maxDistance: 10, includeCreepers: true });
+        if (api.aborted) break;
+        const list = Array.isArray(hRes?.hostiles) ? hRes.hostiles : [];
+        nearCreeper =
+          list.find((h) => h && (h.isCreeper || String(h.name ?? '').toLowerCase() === 'creeper')) ??
+          null;
+      }
+
+      // Stage A: shorten along requested heading to reach dry shoreline
+      if (step > 4) {
+        for (const frac of [0.6, 0.35]) {
+          const subStep = Math.round(step * frac);
+          if (subStep < 3 || subStep >= step) continue;
+          let subCand = {
+            x: Number((curPos.x + vec[0] * subStep).toFixed(2)),
+            y: curPos.y,
+            z: Number((curPos.z + vec[1] * subStep).toFixed(2)),
+          };
+          if (typeof api.sense.findSafeSpot === 'function') {
+            const sp = await api.sense.findSafeSpot({
+              around: subCand,
+              minRadius: 0,
+              maxRadius: Math.min(3, Math.floor(subStep / 2)),
+              maxYDelta: 8,
+              avoidSelfRadius: 1.5,
+              requireAirFeet: true,
+              requireLineOfSight: false,
+            });
+            if (api.aborted) break;
+            if (
+              sp?.found &&
+              sp.position &&
+              Math.abs(sp.position.y - curPos.y) <= 8 &&
+              isForwardEnough(sp.position, Math.max(1.5, subStep * 0.35))
+            ) {
+              subCand = sp.position;
+            }
+          }
+          mv = await api.actions.moveNear({
+            ...baseMoveArgs,
+            position: subCand,
+            distance: Math.min(moveDist, 1.8),
+            requireDryLand: true,
+          });
+          if (api.aborted) break;
+          vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+          hopMoved = vNow?.position
+            ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z)
+            : 0;
+          if (isOk(mv) || hopMoved >= minProgress) break;
+        }
+        if (api.aborted) break;
+      }
+
+      // Stage B: try +/-45 degree lateral dry sidesteps when water blocks the straight line
+      if (!isOk(mv) && (!vNow?.position || hopMoved < minProgress)) {
+        const latStep = Math.min(step, 10);
+        const curCreeperDist2d = nearCreeper?.position
+          ? Math.hypot(curPos.x - nearCreeper.position.x, curPos.z - nearCreeper.position.z)
+          : null;
+        const lateralDirs = [Math.PI / 4, -Math.PI / 4].map((ang) => {
+          const cos = Math.cos(ang);
+          const sin = Math.sin(ang);
+          const rx = vec[0] * cos - vec[1] * sin;
+          const rz = vec[0] * sin + vec[1] * cos;
+          const pt = {
+            x: Number((curPos.x + rx * latStep).toFixed(2)),
+            y: curPos.y,
+            z: Number((curPos.z + rz * latStep).toFixed(2)),
+          };
+          const distFromCreeper = nearCreeper?.position
+            ? Math.hypot(pt.x - nearCreeper.position.x, pt.z - nearCreeper.position.z)
+            : 0;
+          return { pt, distFromCreeper };
+        });
+        if (nearCreeper?.position) {
+          lateralDirs.sort((a, b) => b.distFromCreeper - a.distFromCreeper);
+        }
+        for (const lat of lateralDirs) {
+          if (curCreeperDist2d !== null && lat.distFromCreeper <= curCreeperDist2d) {
+            continue;
+          }
+          let latCand = lat.pt;
+          if (typeof api.sense.findSafeSpot === 'function') {
+            const sp = await api.sense.findSafeSpot({
+              around: latCand,
+              minRadius: 0,
+              maxRadius: 3,
+              maxYDelta: 8,
+              avoidSelfRadius: 1.5,
+              requireAirFeet: true,
+              requireLineOfSight: false,
+            });
+            if (api.aborted) break;
+            if (
+              sp?.found &&
+              sp.position &&
+              Math.abs(sp.position.y - curPos.y) <= 8 &&
+              isForwardEnough(sp.position, 0.5)
+            ) {
+              latCand = sp.position;
+            }
+          }
+          mv = await api.actions.moveNear({
+            ...baseMoveArgs,
+            position: latCand,
+            distance: Math.min(moveDist, 2.0),
+            requireDryLand: true,
+          });
+          if (api.aborted) break;
+          vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+          hopMoved = vNow?.position
+            ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z)
+            : 0;
+          if (isOk(mv) || hopMoved >= minProgress) break;
+        }
+        if (api.aborted) break;
+      }
+
+      // Stage C: jump into water when creeper threatens or preferDryLand wasn't strict
+      if (
+        !isOk(mv) &&
+        (!vNow?.position || hopMoved < minProgress) &&
+        (nearCreeper !== null || !explicitPreferDryLand)
+      ) {
+        const { requireDryLand: _dropDry, ...waterArgs } = baseMoveArgs;
+        mv = await api.actions.moveNear(waterArgs);
+        if (api.aborted) break;
+        vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+        hopMoved = vNow?.position
+          ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z)
+          : 0;
+      }
+    }
+
+    const retryableBlock =
+      !isOk(mv) &&
+      (mv?.reason === 'no_path' || mv?.reason === 'path_timeout' || mv?.reason === 'timeout' || mv?.outcome === 'timeout');
+    if (retryableBlock && (!vNow?.position || hopMoved < minProgress)) {
+      const floatingWater = vNow?.inWater === true && vNow?.onGround !== true;
+      const assistedArgs = {
+        ...baseMoveArgs,
+        verticalTolerance: 4,
+        ...(explicitAllowPlace === true || !floatingWater
+          ? { allowPlace: explicitAllowPlace !== false }
+          : {}),
+      };
+      if (!floatingWater || explicitAllowPlace === true) {
+        mv = await api.actions.moveNear(assistedArgs);
+        if (api.aborted) break;
+        vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+        hopMoved = vNow?.position ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z) : 0;
+      }
+
+      const floatingWaterAfterAssist = vNow?.inWater === true && vNow?.onGround !== true;
+      if (
+        !isOk(mv) &&
+        mv?.reason === 'no_path' &&
+        (!floatingWaterAfterAssist || explicitAllowDig === true) &&
+        explicitAllowDig !== false &&
+        (!vNow?.position || hopMoved < minProgress)
+      ) {
+        const digRetryArgs = {
+          ...assistedArgs,
+          allowDig: true,
+        };
+        if (floatingWaterAfterAssist && explicitAllowPlace !== true) {
+          delete digRetryArgs.allowPlace;
+        }
+        mv = await api.actions.moveNear(digRetryArgs);
+        if (api.aborted) break;
+        vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+        hopMoved = vNow?.position ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z) : 0;
+      }
+
+      const curHp =
+        typeof vNow?.health === 'number' && Number.isFinite(vNow.health) ? vNow.health : knownHp;
+      if (
+        !isOk(mv) &&
+        mv?.reason === 'no_path' &&
+        (!vNow?.position || hopMoved < minProgress) &&
+        !floatingWater &&
+        explicitMaxDropDown === null &&
+        curHp !== null &&
+        curHp >= 14
+      ) {
+        mv = await api.actions.moveNear({
+          ...assistedArgs,
+          allowDig: explicitAllowDig !== false,
+          maxDropDown: curHp >= 16 ? 7 : 5,
+        });
+        if (api.aborted) break;
+        vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+        hopMoved = vNow?.position ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z) : 0;
+      }
+
+      if (!isOk(mv) && mv?.reason === 'no_path' && (!vNow?.position || hopMoved < minProgress) && typeof api.actions.escapePit === 'function') {
+        const escRes = await api.actions.escapePit({
+          targetPosition: cand,
+          maxPillars: 6,
+          allowHarvest: true,
+        });
+        if (api.aborted) break;
+        if (isOk(escRes)) {
+          mv = await api.actions.moveNear(assistedArgs);
+          if (api.aborted) break;
+          vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+          hopMoved = vNow?.position ? Math.hypot(vNow.position.x - curPos.x, vNow.position.z - curPos.z) : 0;
+        }
+      }
+    }
+
+    if (vNow?.position) {
+      curPos = vNow.position;
+      movedSteps = Math.hypot(curPos.x - startPos.x, curPos.z - startPos.z);
+      if (!isOk(mv) && hopMoved < minProgress) {
+        lastReason = mv?.reason || 'move_failed';
+        break;
+      }
+    } else if (!isOk(mv)) {
+      lastReason = mv?.reason || 'move_failed';
+      break;
+    } else {
+      movedSteps += step;
+    }
+  }
+
+  if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: Number(movedSteps.toFixed(1)), position: fl(curPos) };
+  const ok = movedSteps >= Math.min(4, totalSteps * 0.4);
+  return {
+    ok,
+    outcome: ok ? 'success' : 'failure',
+    status: ok ? 'moved' : 'move_failed',
+    direction: rawDir || 'forward',
+    movedBlocks: Number(movedSteps.toFixed(1)),
+    position: fl(curPos),
+    ...(ok ? {} : { reason: lastReason || 'move_failed' }),
+  };
+}

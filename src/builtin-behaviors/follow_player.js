@@ -1,0 +1,331 @@
+/**
+ * 内置行动脚本：持续跟随指定玩家并保持目标距离。
+ * 目标消失后立即停止移动并诚实回报 `target_lost`。
+ */
+
+export const meta = {
+  name: 'follow_player',
+  description: '持续跟随指定玩家并保持目标距离，目标消失后诚实回报 target_lost。',
+  params: {
+    targetName: {
+      type: 'string',
+      required: true,
+      description: '要跟随的玩家名称',
+    },
+    distance: {
+      type: 'number',
+      default: 3,
+      description: '期望保持的水平距离（格）',
+    },
+    durationMs: {
+      type: 'number',
+      default: 20000,
+      description: '持续跟随总时长上限（毫秒）',
+    },
+    pollIntervalMs: {
+      type: 'number',
+      default: 300,
+      description: '跟随循环的轮询间隔（毫秒）',
+    },
+    allowOpenDoors: {
+      type: 'boolean',
+      default: true,
+      description: '跟随途中遇无路时是否允许受控开启挡路木门或栅栏门',
+    },
+  },
+};
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function posKey(pos) {
+  return `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+}
+
+function isOk(res) {
+  return Boolean(res) && res.ok !== false && (!res.outcome || res.outcome === 'success');
+}
+
+function pruneExpiredMap(map, now, maxEntries = 48) {
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const entry = map[k];
+    if (!entry || typeof entry.until !== 'number' || entry.until <= now) {
+      delete map[k];
+    }
+  }
+  const rem = Object.keys(map);
+  if (rem.length > maxEntries) {
+    const overflow = rem.length - maxEntries;
+    for (let i = 0; i < overflow; i += 1) {
+      delete map[rem[i]];
+    }
+  }
+}
+
+function dist3(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+async function isRelevantIronDoor(api, doorPos, doorDist, preferNear, passedSelfPos) {
+  if (!doorPos) return false;
+  let selfPos = passedSelfPos ?? null;
+  if (!selfPos && typeof api.sense.vitals === 'function') {
+    const v = await api.sense.vitals();
+    if (v && v.position) selfPos = v.position;
+  }
+  const doorCenter = { x: doorPos.x + 0.5, y: doorPos.y, z: doorPos.z + 0.5 };
+  if (selfPos && typeof selfPos.y === 'number' && Math.abs(doorPos.y - selfPos.y) > 1) {
+    return false;
+  }
+  const dDoor =
+    typeof doorDist === 'number'
+      ? doorDist
+      : selfPos
+        ? dist3(selfPos, doorCenter)
+        : Infinity;
+  if (dDoor <= 6) return true;
+  if (selfPos && preferNear) {
+    const dTarget = dist3(selfPos, preferNear);
+    return dist3(selfPos, doorCenter) <= dTarget + 2 && dist3(doorCenter, preferNear) <= dTarget + 2;
+  }
+  return false;
+}
+
+async function tryOpenDoorForFollow(api, failedDoors, now, preferNear, selfPos) {
+  if (
+    typeof api.sense.findUtilityBlock !== 'function' ||
+    typeof api.actions.activateBlock !== 'function'
+  ) {
+    return { opened: false, ironBlocked: false };
+  }
+  pruneExpiredMap(failedDoors, now);
+  const excludePositions = [];
+  const dKeys = Object.keys(failedDoors);
+  for (let i = 0; i < dKeys.length; i += 1) {
+    const entry = failedDoors[dKeys[i]];
+    if (entry && entry.until > now) {
+      excludePositions.push(entry.pos);
+    }
+  }
+  const door = await api.sense.findUtilityBlock({
+    kind: 'door',
+    maxDistance: 10,
+    onlyClosed: true,
+    onlyInteractable: true,
+    ...(preferNear ? { preferNear } : {}),
+    excludePositions,
+  });
+  if (!door || door.found !== true || !door.position) {
+    const blockedIron = await api.sense.findUtilityBlock({
+      kind: 'door',
+      maxDistance: 10,
+      onlyClosed: true,
+      onlyInteractable: false,
+      ...(preferNear ? { preferNear } : {}),
+      excludePositions,
+    });
+    if (
+      blockedIron &&
+      blockedIron.found === true &&
+      blockedIron.interactable === false &&
+      (await isRelevantIronDoor(api, blockedIron.position, blockedIron.distance, preferNear, selfPos))
+    ) {
+      return { opened: false, ironBlocked: true };
+    }
+    return { opened: false, ironBlocked: false };
+  }
+  const key = posKey(door.position);
+  if (typeof door.distance === 'number' && door.distance > 3.5 && !api.aborted) {
+    const doorTarget = {
+      x: door.position.x + 0.5,
+      y: door.position.y,
+      z: door.position.z + 0.5,
+    };
+    const mRes = await api.actions.moveNear({
+      position: doorTarget,
+      distance: 2.8,
+      verticalTolerance: 1.5,
+      timeoutMs: 3000,
+    });
+    if (api.aborted) return { opened: false, ironBlocked: false };
+    if (!isOk(mRes)) {
+      failedDoors[key] = { pos: door.position, until: Date.now() + 10_000 };
+      return { opened: false, ironBlocked: false };
+    }
+  }
+  const actRes = await api.actions.activateBlock({
+    position: door.position,
+    desiredState: 'open',
+  });
+  if (isOk(actRes)) {
+    api.log(`顺手推开挡路门 ${door.name ?? 'door'} 继续跟随`);
+    return { opened: true, ironBlocked: false };
+  }
+  failedDoors[key] = { pos: door.position, until: Date.now() + 10_000 };
+  return { opened: false, ironBlocked: false };
+}
+
+export async function run(api, params) {
+  const targetName = String(params.targetName || '').trim();
+  if (!targetName) {
+    return { ok: false, reason: 'missing_target_name' };
+  }
+
+  const distance = clamp(Number(params.distance ?? 3), 1, 12);
+  const durationMs = clamp(Number(params.durationMs ?? 20000), 100, 60000);
+  const pollIntervalMs = clamp(Number(params.pollIntervalMs ?? 300), 20, 2000);
+  const allowOpenDoors = params?.allowOpenDoors !== false;
+
+  const startedAt = Date.now();
+  let iterations = 0;
+  let lastEscapeAt = -Infinity;
+  let lastIronDoorLogAt = -Infinity;
+  const failedDoors = {};
+
+  api.log(`开始跟随玩家 ${targetName}（目标距离 ${distance} 格）`);
+
+  try {
+    while (!api.aborted) {
+      const elapsedMs = Date.now() - startedAt;
+      const remainingMs = durationMs - elapsedMs;
+      if (remainingMs <= 0) {
+        return {
+          ok: true,
+          reason: 'duration_completed',
+          targetName,
+          iterations,
+          elapsedMs,
+        };
+      }
+
+      const vitals = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+      if (api.aborted) break;
+
+      const player = await api.sense.findPlayer({ name: targetName });
+      if (!player || player.found !== true || !player.position) {
+        await api.actions.stopMove();
+        api.log(`玩家 ${targetName} 已不在视野中，停止跟随`);
+        return {
+          ok: false,
+          reason: 'target_lost',
+          targetName,
+          iterations,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      const currentDistance = typeof player.distance === 'number' ? player.distance : Infinity;
+      const indoorFollowDist = Math.min(distance, 2.0);
+      const outsideWhilePlayerInside =
+        player.sheltered === true &&
+        vitals?.sheltered === false &&
+        currentDistance > indoorFollowDist;
+      const separatedInterior =
+        (params?.requireLineOfSight === true && player.lineOfSight === false) ||
+        outsideWhilePlayerInside;
+      const shouldFollow = currentDistance > distance || separatedInterior;
+      let fastContinue = false;
+      if (shouldFollow) {
+        const followStartedAt = Date.now();
+        const followDistance = distance;
+        const followRes = await api.actions.follow({
+          targetName,
+          handle: player.handle ?? null,
+          position: player.position,
+          distance: followDistance,
+          verticalTolerance: Number.isFinite(Number(params?.verticalTolerance))
+            ? Number(params.verticalTolerance)
+            : 2.0,
+          ...(params?.requireLineOfSight === true ? { requireLineOfSight: true } : {}),
+          timeoutMs: Math.min(8000, remainingMs),
+        });
+        const now = Date.now();
+        const followElapsedMs = now - followStartedAt;
+        if (
+          !api.aborted &&
+          followRes &&
+          (followRes.reason === 'no_path' ||
+            followRes.reason === 'obstacle_in_path' ||
+            followRes.reason === 'step_timeout')
+        ) {
+          let doorTry = { opened: false, ironBlocked: false };
+          if (allowOpenDoors) {
+            doorTry = await tryOpenDoorForFollow(
+              api,
+              failedDoors,
+              now,
+              player.position,
+              vitals?.position ?? null,
+            );
+            if (api.aborted) break;
+          }
+          if (doorTry.opened) {
+            fastContinue = true;
+          } else if (doorTry.ironBlocked) {
+            if (now - lastIronDoorLogAt >= 15_000) {
+              lastIronDoorLogAt = now;
+              api.log('前方挡路门为铁门（需红石控制），无法手动推开');
+            }
+          } else if (
+            typeof api.actions.escapePit === 'function' &&
+            now - lastEscapeAt >= 15_000 &&
+            currentDistance <= 24
+          ) {
+            lastEscapeAt = now;
+            await api.actions.escapePit({
+              targetPosition: player.position,
+              maxPillars: 3,
+              allowHarvest: true,
+            });
+          }
+        } else if (
+          followRes &&
+          followRes.outcome !== 'success' &&
+          followRes.reason !== 'no_path' &&
+          (followElapsedMs >= 1000 ||
+            String(followRes.reason || '').startsWith('跟随超时'))
+        ) {
+          fastContinue = true;
+        }
+      } else {
+        await api.actions.lookAt({
+          position: player.position,
+          handle: player.handle ?? null,
+        });
+      }
+
+      iterations += 1;
+      const leftAfterStep = durationMs - (Date.now() - startedAt);
+      if (leftAfterStep <= 0) {
+        return {
+          ok: true,
+          reason: 'duration_completed',
+          targetName,
+          iterations,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
+      await api.sleep(fastContinue ? Math.min(50, leftAfterStep) : Math.min(pollIntervalMs, leftAfterStep));
+    }
+
+    return {
+      ok: false,
+      reason: 'aborted',
+      targetName,
+      iterations,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (!api.aborted) {
+      try {
+        await api.actions.stopMove();
+      } catch {
+        // 退出收尾阶段尽力停步
+      }
+    }
+  }
+}

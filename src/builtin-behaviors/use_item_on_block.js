@@ -1,0 +1,104 @@
+export const meta = {
+  name: 'use_item_on_block',
+  description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒或单格微调，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
+  params: {
+    itemName: {
+      type: 'string',
+      default: '',
+      description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lava_bucket）',
+    },
+    position: {
+      type: 'object',
+      description: '单个目标方块坐标 { x, y, z }',
+    },
+    positions: {
+      type: 'array',
+      description: '批量目标方块坐标列表 [{ x, y, z }, ...]，最多 24 个',
+    },
+    face: {
+      type: 'string',
+      default: 'top',
+      description: '交互朝向面：top | bottom | north | south | east | west（默认 top）',
+    },
+  },
+};
+
+const isOk = (r) => Boolean(r) && r.ok !== false && (!r.outcome || r.outcome === 'success');
+
+export async function run(api, params) {
+  const p = params && typeof params === 'object' ? params : {};
+  if (typeof api.actions.useItemOnBlock !== 'function') {
+    return { ok: false, outcome: 'failure', reason: 'use_item_on_block_unavailable' };
+  }
+
+  const itemName = [p.itemName, p.item, p.tool, p.seed]
+    .find((v) => typeof v === 'string' && v.trim() !== '')?.trim() ?? '';
+  const face = typeof p.face === 'string' && p.face.trim() !== '' ? p.face.trim().toLowerCase() : 'top';
+
+  const targets = [];
+  if (Array.isArray(p.positions) && p.positions.length > 0) {
+    for (const q of p.positions) {
+      if (q && Number.isFinite(Number(q.x)) && Number.isFinite(Number(q.y)) && Number.isFinite(Number(q.z))) {
+        targets.push({ x: Math.floor(Number(q.x)), y: Math.floor(Number(q.y)), z: Math.floor(Number(q.z)) });
+      }
+    }
+  } else if (p.position && typeof p.position === 'object' && Number.isFinite(Number(p.position.x)) && Number.isFinite(Number(p.position.y)) && Number.isFinite(Number(p.position.z))) {
+    targets.push({ x: Math.floor(Number(p.position.x)), y: Math.floor(Number(p.position.y)), z: Math.floor(Number(p.position.z)) });
+  } else if (Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)) && Number.isFinite(Number(p.z))) {
+    targets.push({ x: Math.floor(Number(p.x)), y: Math.floor(Number(p.y)), z: Math.floor(Number(p.z)) });
+  }
+
+  if (targets.length === 0) {
+    return { ok: false, outcome: 'failure', reason: 'invalid_position', detail: '未提供有效的 position 或 positions' };
+  }
+
+  const capped = targets.slice(0, 24);
+  const results = [];
+  const failedPositions = [];
+  let lastReason = '';
+  let lastDetail = '';
+
+  for (const pos of capped) {
+    if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
+    const vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+    if (vNow?.position && typeof api.actions.moveNear === 'function') {
+      const d = Math.hypot(vNow.position.x - (pos.x + 0.5), vNow.position.y - (pos.y + 0.5), vNow.position.z - (pos.z + 0.5));
+      if (d > 4.0) {
+        const mv = await api.actions.moveNear({ position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 }, distance: 2.8, timeoutMs: 7000 });
+        if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
+        if (!isOk(mv)) {
+          lastReason = mv?.reason || 'move_failed';
+          failedPositions.push({ ...pos, reason: lastReason });
+          continue;
+        }
+      }
+    }
+
+    const res = await api.actions.useItemOnBlock({
+      position: pos,
+      face,
+      ...(itemName ? { itemName } : {}),
+    });
+    if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
+    if (isOk(res)) {
+      results.push({ position: pos, usedItem: res?.usedItem || itemName || null, beforeBlock: res?.beforeBlock ?? null, afterBlock: res?.afterBlock ?? null, aboveAfterBlock: res?.aboveAfterBlock ?? null });
+    } else {
+      lastReason = res?.reason || 'use_item_failed';
+      if (typeof res?.detail === 'string' && res.detail !== '') lastDetail = res.detail;
+      failedPositions.push({ ...pos, reason: lastReason });
+    }
+  }
+
+  const usedCount = results.length;
+  const allOk = usedCount > 0 && failedPositions.length === 0;
+  return {
+    ok: allOk,
+    outcome: allOk ? 'success' : 'failure',
+    status: allOk ? 'used_on_block' : usedCount > 0 ? 'partial' : 'use_item_failed',
+    usedCount,
+    totalRequested: capped.length,
+    results,
+    failedPositions,
+    ...(allOk ? {} : { reason: lastReason || 'use_item_failed', ...(lastDetail !== '' ? { detail: lastDetail } : {}) }),
+  };
+}
