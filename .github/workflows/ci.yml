@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: development
+    steps:
+      - name: Checkout wisp core sibling repository
+        uses: actions/checkout@v4
+        with:
+          repository: IriskaDev/wisp
+          path: wisp
+
+      - name: Checkout wisp-plugin-minecraft
+        uses: actions/checkout@v4
+        with:
+          path: wisp-plugin-minecraft
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install and build wisp workspace API packages
+        working-directory: wisp
+        run: |
+          npm ci
+          npm run build --workspaces --if-present
+
+      - name: Install dependencies
+        working-directory: wisp-plugin-minecraft
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: wisp-plugin-minecraft
+        run: npm run typecheck
+
+      - name: Build plugin
+        working-directory: wisp-plugin-minecraft
+        run: npm run build
+
+      - name: Check package boundaries and sandbox safety
+        working-directory: wisp-plugin-minecraft
+        run: npm run check:boundaries
+
+      - name: Run offline test suites
+        working-directory: wisp-plugin-minecraft
+        run: npm run test:offline
