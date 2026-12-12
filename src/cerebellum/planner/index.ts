@@ -1,0 +1,80 @@
+/**
+ * Cerebellum v2 Layer 3 · 3D 跨版本 A* 寻路器统一导出入口。
+ */
+
+export {
+  BREAK_ADDITIONAL_PENALTY,
+  BREAK_BASE_PENALTY,
+  CENTER_AFTER_FALL_COST,
+  CLIFF_RIM_ADJACENT_PENALTY,
+  CLIFF_RIM_EXTRA_EDGE_PENALTY,
+  COST_HEURISTIC,
+  DEEP_WATER_DROP_PENALTY,
+  DEEP_WATER_HORIZ_PENALTY,
+  DRY_DROP_2_PENALTY,
+  DRY_DROP_3_BASE_PENALTY,
+  DRY_DROP_EXTRA_PER_BLOCK,
+  FALL_N_BLOCKS_COST,
+  FARMLAND_STEP_PENALTY,
+  FARMLAND_TRAMPLE_RISK_PENALTY,
+  JUMP_ONE_BLOCK_COST,
+  JUMP_PENALTY,
+  LADDER_DOWN_ONE_COST,
+  LADDER_OR_WATER_UP_COST,
+  MAX_FALL_COST_BLOCKS,
+  NON_HARVEST_BREAK_PENALTY,
+  OPEN_DOOR_PENALTY,
+  PARKOUR_1_GAP_PENALTY,
+  PARKOUR_2_GAP_PENALTY,
+  PARKOUR_DEEP_GAP_CAUTION_PENALTY,
+  PILLAR_EXTRA_PENALTY,
+  PIT_HAZARD_MEMORY_PENALTY,
+  PIT_TRAP_DROP_PENALTY,
+  PLACE_BLOCK_PENALTY,
+  SNEAK_ONE_BLOCK_COST,
+  SPRINT_ONE_BLOCK_COST,
+  WALK_OFF_BLOCK_COST,
+  WALK_ONE_BLOCK_COST,
+  WALK_ONE_IN_WATER_COST,
+  WALK_ONE_OVER_SOUL_SAND_COST,
+  WATER_PILLAR_UP_COST,
+  computeBreakCost,
+  distanceToFallTicks,
+  getDeepWaterDropPenalty,
+  getDryDropPenalty,
+  getFallCost,
+} from './costs.js';
+
+export {
+  BaseWorldBlockCache,
+  CHEAP_SCAFFOLD_SET,
+  VirtualWorldReader,
+  countCheapScaffoldInventory,
+  floorBlockPos,
+  isCheapScaffoldBlockName,
+  isReplaceableForPlacement,
+  posKeyOf,
+  type VirtualBlockPatch,
+  type VirtualWorldReaderOptions,
+} from './virtual-world.js';
+
+export {
+  MoveGenerator,
+  foldWaterPillarMoves,
+  formatDirectedMoveEdgeKey,
+  isDryPassableCell,
+  isDryStandableFloor,
+  isSurfaceWaterColumn,
+  isSwimmableWaterCell,
+  isTallStandableSurface,
+  normalizeStartBlockPos,
+  type GeneratedMoveEdge,
+  type MoveGeneratorOptions,
+} from './moves.js';
+
+export {
+  AStarPlanner,
+  BinaryMinHeap,
+  type AStarPlannerOptions,
+  type HeapIndexedItem,
+} from './astar-planner.js';

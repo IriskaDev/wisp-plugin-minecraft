@@ -1,0 +1,3671 @@
+/**
+ * 按实体 + 世界隔离的持久化建筑蓝图（`BlueprintSpec`）、确定性结构质检、ASCII 分层预览与实景完整性体检引擎。
+ *
+ * 目录布局（当配置了 `dataDir` 时）：
+ *   `<dataDir>/entities/<entityId>/mc-blueprints.json`
+ *
+ * 设计约束：
+ *   1. 无内置预设房屋/农田模板：所有蓝图均由建筑小脑根据主脑设计 brief + 实测近场地形生成并经确定性质检后留档；
+ *   2. 严格反透视：实景体检仅对 `bot.blockAt(pos)` 返回非空的已加载方块做比对，未加载区块记为 `unloadedBlocks`；
+ *   3. 区分「静态真水源 (`metadata===0`)」与「流动水 (`metadata>0`)」，农田水源自检与施工严格拒认流动水；
+ *   4. 区分「已规划 (`planned`)」「施工中 (`in_progress`)」「受损 (`damaged`)」「大面积拆除 (`demolished`)」「完好 (`completed`)」，支持断点续建与灾后按蓝图修补。
+ */
+
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
+import type {
+  BlockPos,
+  IndoorEnclosureStatus,
+  IndoorStatusDiagnosis,
+  McBlockView,
+  McBotLike,
+} from '../primitives/world.js';
+import { formatBlockReadableCn } from '../perception/local-geometry.js';
+import {
+  classifyBlockOrientation,
+  classifyHalfCompareMode,
+  isAxisBlockName,
+  parseBoolBlockProp,
+  readRawBlockProps,
+  type BlockAxis,
+  type BlockAttachFace,
+  type BlockSixFacing,
+} from '../primitives/block-meta.js';
+import {
+  diagnoseIndoorStatus,
+  isDoorBlockName,
+  isWaterSourceBlock,
+  toVec3,
+} from '../primitives/world.js';
+
+export { isWaterSourceBlock };
+import { BEHAVIOR_IDENTIFIER_RE, type Json } from '../sandbox/types.js';
+import { normalizeMcBlockName } from './supervisor.js';
+
+export const MAX_BLUEPRINTS_PER_WORLD = 48;
+export const MAX_BLUEPRINT_BLOCKS = 2000;
+export const MAX_BLUEPRINT_RESERVED_AIR = 1024;
+
+export type BlueprintBlockRole =
+  | 'foundation'
+  | 'floor'
+  | 'water'
+  | 'farmland'
+  | 'wall'
+  | 'fence'
+  | 'roof'
+  | 'window'
+  | 'torch'
+  | 'furnishing'
+  | 'door'
+  | 'fence_gate';
+
+export type BlueprintAcceptGroup =
+  | 'any_solid'
+  | 'planks'
+  | 'stone_like'
+  | 'wood_stairs'
+  | 'stone_stairs'
+  | 'wood_slab'
+  | 'stone_slab'
+  | 'log'
+  | 'glass'
+  | 'door'
+  | 'bed'
+  | 'torch'
+  | 'water'
+  | 'farmland'
+  | 'fence'
+  | 'fence_gate'
+  | 'exact';
+
+export type BlueprintStatus = 'planned' | 'in_progress' | 'completed' | 'damaged' | 'demolished';
+
+export type BlueprintCardinalSide = 'north' | 'south' | 'east' | 'west' | 'none';
+
+export type BlueprintDirection = 'north' | 'south' | 'east' | 'west';
+
+export type BlueprintFacing = BlockSixFacing;
+
+export type BlueprintAirReason =
+  | 'doorway'
+  | 'door_approach'
+  | 'interior'
+  | 'farmland_above'
+  | 'terrain_clear';
+
+export interface BlueprintBlockSpec {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly role: BlueprintBlockRole;
+  readonly itemName: string;
+  readonly acceptGroup?: BlueprintAcceptGroup;
+  readonly facing?: BlueprintFacing;
+  readonly half?: 'top' | 'bottom';
+  readonly axis?: BlockAxis;
+  readonly face?: BlockAttachFace;
+}
+
+export interface BlueprintAirSpec {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly reason: BlueprintAirReason;
+}
+
+export interface BlueprintDesignBrief {
+  readonly prompt: string;
+  readonly terrainSummary?: string;
+  readonly anchor?: BlockPos;
+  readonly footprintHint?: string;
+  readonly revisionHistory?: readonly string[];
+}
+
+export interface BlueprintIntegritySummary {
+  readonly checkedAt: string;
+  readonly state: 'intact' | 'in_progress' | 'damaged' | 'demolished' | 'unloaded';
+  readonly totalBlocks: number;
+  readonly checkedBlocks: number;
+  readonly unloadedBlocks: number;
+  readonly intactCount: number;
+  readonly missingCount: number;
+  readonly missingAirCount: number;
+  readonly wrongCount: number;
+  readonly blockedAirCount: number;
+  readonly missingSupportCount?: number;
+  readonly integrityRatio: number;
+  readonly enclosureStatus?: IndoorEnclosureStatus;
+  readonly openGapCount?: number;
+}
+
+export interface BlueprintSpec {
+  readonly id: string;
+  readonly worldKey: string;
+  readonly label: string;
+  readonly pattern: string;
+  readonly origin: BlockPos;
+  readonly bounds: { readonly min: BlockPos; readonly max: BlockPos };
+  readonly doorSide?: BlueprintCardinalSide;
+  readonly doorPosition?: BlockPos;
+  readonly doorOutside?: BlockPos;
+  readonly interiorCenter?: BlockPos;
+  readonly blocks: readonly BlueprintBlockSpec[];
+  readonly reservedAir: readonly BlueprintAirSpec[];
+  readonly status: BlueprintStatus;
+  readonly everCompleted: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastIntegrity?: BlueprintIntegritySummary;
+  readonly designBrief?: BlueprintDesignBrief;
+  readonly architectNotes?: string;
+  readonly generatorCode?: string;
+  readonly asciiPreview?: string;
+  readonly allowOpenWater?: boolean;
+  readonly allowAnyWoodTone?: boolean;
+}
+
+export interface BlueprintMissingAirDetail {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly role: BlueprintBlockRole;
+  readonly itemName: string;
+  readonly labelCn: string;
+  readonly acceptGroup: BlueprintAcceptGroup;
+  readonly actual: string;
+  readonly actualCn: string;
+  readonly facing?: BlueprintFacing;
+  readonly half?: 'top' | 'bottom';
+  readonly axis?: BlockAxis;
+  readonly face?: BlockAttachFace;
+}
+
+export interface BlueprintMissingSupportDetail {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly reason: 'ground_support' | 'water_basin_floor' | 'water_basin_wall';
+  readonly forBlock: BlockPos;
+  readonly actual: string;
+  readonly actualCn: string;
+}
+
+export interface BlueprintMaterialSubstitutionSummary {
+  readonly expected: string;
+  readonly expectedCn: string;
+  readonly actual: string;
+  readonly actualCn: string;
+  readonly count: number;
+}
+
+export interface BlueprintVerifyReport {
+  readonly summary: BlueprintIntegritySummary;
+  readonly missing: readonly BlueprintBlockSpec[];
+  readonly missingByRole: Readonly<Record<string, number>>;
+  readonly missingAir: readonly BlueprintBlockSpec[];
+  readonly missingAirDetails: readonly BlueprintMissingAirDetail[];
+  readonly missingAirByRole: Readonly<Record<string, number>>;
+  readonly wrongBlocks: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly role: BlueprintBlockRole;
+    readonly expected: string;
+    readonly expectedCn: string;
+    readonly acceptGroup: BlueprintAcceptGroup;
+    readonly actual: string;
+    readonly actualCn: string;
+    readonly clearable: boolean;
+    readonly mismatchKind?: 'block' | 'orientation';
+    readonly expectedOrientation?: string;
+    readonly actualOrientation?: string;
+  }[];
+  readonly blockedAir: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly reason: BlueprintAirReason;
+    readonly actual: string;
+    readonly actualCn: string;
+    readonly clearable: boolean;
+  }[];
+  readonly missingSupport: readonly BlueprintMissingSupportDetail[];
+  readonly unloadedCoords: readonly BlockPos[];
+  readonly requiredMaterials: Readonly<Record<string, number>>;
+  readonly materialShortfall: Readonly<Record<string, number>>;
+  readonly materialSubstitutions?: readonly BlueprintMaterialSubstitutionSummary[];
+  readonly enclosure?: IndoorStatusDiagnosis;
+  readonly recommendedStatus: BlueprintStatus;
+}
+
+export type BlueprintInteriorExtraCategory = 'clutter' | 'natural' | 'furnishing';
+
+export type BlueprintInteriorHeightLayer = 'floor_level' | 'head_level' | 'upper_level';
+
+export interface BlueprintInteriorExtraBlock {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly blockName: string;
+  readonly labelCn: string;
+  readonly category: BlueprintInteriorExtraCategory;
+  readonly clearable: boolean;
+  readonly inReservedAir: boolean;
+  readonly heightLayer: BlueprintInteriorHeightLayer;
+}
+
+export type BlueprintInteriorInspectState = 'clear' | 'cluttered' | 'unloaded' | 'not_applicable';
+
+export interface BlueprintInteriorInspectSummary {
+  readonly checkedAt: string;
+  readonly state: BlueprintInteriorInspectState;
+  readonly method: 'shell_flood_fill' | 'column_roof_projection' | 'none';
+  readonly totalInteriorCells: number;
+  readonly checkedCells: number;
+  readonly unloadedCells: number;
+  readonly clearCells: number;
+  readonly clutterCount: number;
+  readonly naturalCount: number;
+  readonly obstructionCount: number;
+  readonly extraFurnishingCount: number;
+  readonly totalExtraCount: number;
+  readonly interiorBounds?: { readonly min: BlockPos; readonly max: BlockPos };
+}
+
+export interface BlueprintInteriorInspectReport {
+  readonly checkScope: 'enclosed_interior_clearance';
+  readonly hasInterior: boolean;
+  readonly reason?: 'no_enclosed_interior' | 'volume_too_large' | 'bot_unavailable';
+  readonly summary: BlueprintInteriorInspectSummary;
+  readonly clutterBlocks: readonly BlueprintInteriorExtraBlock[];
+  readonly extraFurnishings: readonly BlueprintInteriorExtraBlock[];
+  readonly clutterByBlock: Readonly<
+    Record<string, { readonly count: number; readonly labelCn: string; readonly category: 'clutter' | 'natural' }>
+  >;
+  readonly extraFurnishingsByBlock: Readonly<Record<string, { readonly count: number; readonly labelCn: string }>>;
+  readonly unloadedCoords: readonly BlockPos[];
+  readonly summaryCn: string;
+}
+
+export interface ValidateBlueprintDraftInput {
+  readonly id: string;
+  readonly worldKey: string;
+  readonly label?: string;
+  readonly origin?: unknown;
+  readonly blocks: readonly unknown[];
+  readonly reservedAir?: readonly unknown[];
+  readonly strictMaterials?: boolean;
+  readonly allowOpenWater?: boolean;
+  readonly allowAnyWoodTone?: boolean;
+  readonly bot?: McBotLike | null;
+  readonly inventoryCounts?: ReadonlyMap<string, number>;
+  readonly isProtectedBlock?: (pos: BlockPos, actualName: string) => boolean;
+  readonly designBrief?: BlueprintDesignBrief;
+  readonly architectNotes?: string;
+  readonly generatorCode?: string;
+  readonly nowIso?: string;
+}
+
+export type ValidateBlueprintDraftResult =
+  | {
+      readonly ok: true;
+      readonly spec: BlueprintSpec;
+      readonly warnings: readonly string[];
+      readonly requiredMaterials: Readonly<Record<string, number>>;
+      readonly materialShortfall: Readonly<Record<string, number>>;
+      readonly asciiPreview: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly errors: readonly string[];
+      readonly warnings: readonly string[];
+      readonly asciiPreview: string;
+    };
+
+export interface BlueprintSummaryItem {
+  readonly id: string;
+  readonly label: string;
+  readonly pattern: string;
+  readonly worldKey: string;
+  readonly origin: BlockPos;
+  readonly bounds: { readonly min: BlockPos; readonly max: BlockPos };
+  readonly status: BlueprintStatus;
+  readonly totalBlocks: number;
+  readonly updatedAt: string;
+  readonly lastIntegrity?: BlueprintIntegritySummary;
+  readonly hasDesignBrief?: boolean;
+  readonly hasGeneratorCode?: boolean;
+}
+
+export interface BlueprintStoreSnapshot {
+  readonly worldKey?: string;
+  readonly blueprints: readonly BlueprintSummaryItem[];
+}
+
+interface StoredBlueprintDocument {
+  version: number;
+  worlds: Record<string, Record<string, BlueprintSpec>>;
+}
+
+export interface BlueprintStoreOptions {
+  readonly dataDir?: string | null;
+}
+
+const ALIAS_MAP: Readonly<Record<string, string>> = {
+  '白桦木板': 'birch_planks',
+  '橡木木板': 'oak_planks',
+  '云杉木板': 'spruce_planks',
+  '金合欢木板': 'acacia_planks',
+  '深色橡木木板': 'dark_oak_planks',
+  '从林木板': 'jungle_planks',
+  '丛林木板': 'jungle_planks',
+  '圆石': 'cobblestone',
+  '石头': 'cobblestone',
+  '石砖': 'stone_bricks',
+  '泥土': 'dirt',
+  '火把': 'torch',
+  '白桦门': 'birch_door',
+  '橡木门': 'oak_door',
+  '云杉门': 'spruce_door',
+  '金合欢门': 'acacia_door',
+  '工作台': 'crafting_table',
+  '熔炉': 'furnace',
+  '箱子': 'chest',
+  '木桶': 'barrel',
+  '床': 'white_bed',
+  '白色床': 'white_bed',
+  '耕地': 'farmland',
+  '水': 'water',
+  '水源': 'water',
+  '水桶': 'water_bucket',
+  '栅栏': 'oak_fence',
+  '木栅栏': 'oak_fence',
+  '栅栏门': 'oak_fence_gate',
+  '玻璃': 'glass',
+  '玻璃板': 'glass_pane',
+};
+
+const STONE_LIKE_BLOCKS = new Set([
+  'cobblestone',
+  'cobbled_deepslate',
+  'stone_bricks',
+  'stone',
+  'andesite',
+  'diorite',
+  'granite',
+  'tuff',
+  'deepslate',
+  'bricks',
+  'sandstone',
+  'red_sandstone',
+  'blackstone',
+  'netherrack',
+  'smooth_stone',
+  'mossy_cobblestone',
+  'mossy_stone_bricks',
+  'cracked_stone_bricks',
+  'chiseled_stone_bricks',
+]);
+
+const NON_SOLID_OR_LIQUID = new Set([
+  'air',
+  'cave_air',
+  'void_air',
+  'water',
+  'flowing_water',
+  'lava',
+  'flowing_lava',
+  'fire',
+  'soul_fire',
+  'bubble_column',
+]);
+
+const UNPLACEABLE_OR_FORBIDDEN_ITEMS = new Set([
+  'air',
+  'cave_air',
+  'void_air',
+  'bedrock',
+  'barrier',
+  'light',
+  'command_block',
+  'chain_command_block',
+  'repeating_command_block',
+  'structure_block',
+  'structure_void',
+  'jigsaw',
+  'end_portal_frame',
+  'end_portal',
+  'end_gateway',
+  'nether_portal',
+  'spawner',
+  'flowing_lava',
+  'flowing_water',
+]);
+
+const CLEARABLE_FOLIAGE = new Set([
+  'short_grass',
+  'tall_grass',
+  'grass',
+  'fern',
+  'large_fern',
+  'dead_bush',
+  'snow',
+  'dandelion',
+  'poppy',
+  'azure_bluet',
+  'oxeye_daisy',
+  'cornflower',
+  'lily_of_the_valley',
+  'pink_petals',
+  'vine',
+  'sugar_cane',
+  'bush',
+  'firefly_bush',
+  'leaf_litter',
+  'wildflowers',
+  'short_dry_grass',
+  'tall_dry_grass',
+  'moss_carpet',
+  'sweet_berry_bush',
+  'cobweb',
+  'glow_lichen',
+  'hanging_roots',
+  'bamboo_sapling',
+  'red_mushroom',
+  'brown_mushroom',
+  'sunflower',
+  'lilac',
+  'rose_bush',
+  'peony',
+  'pitcher_plant',
+  'torchflower',
+  'cactus_flower',
+  'seagrass',
+  'tall_seagrass',
+  'lily_pad',
+]);
+
+const DIR_VECS: Readonly<Record<BlueprintDirection, readonly [number, number]>> = {
+  north: [0, -1],
+  south: [0, 1],
+  east: [1, 0],
+  west: [-1, 0],
+};
+
+const ROLE_PRIORITY: Readonly<Record<BlueprintBlockRole, number>> = {
+  foundation: 1,
+  floor: 2,
+  water: 3,
+  farmland: 4,
+  wall: 5,
+  fence: 5,
+  window: 6,
+  roof: 7,
+  furnishing: 8,
+  torch: 9,
+  door: 10,
+  fence_gate: 10,
+};
+
+const STRUCTURAL_ROLES = new Set<BlueprintBlockRole>([
+  'foundation',
+  'floor',
+  'water',
+  'farmland',
+  'wall',
+  'fence',
+  'roof',
+  'door',
+  'fence_gate',
+]);
+
+const TILLABLE_SOIL_BLOCKS = new Set([
+  'dirt',
+  'grass_block',
+  'dirt_path',
+  'coarse_dirt',
+  'rooted_dirt',
+]);
+
+const CROP_BLOCKS = new Set([
+  'wheat',
+  'carrots',
+  'potatoes',
+  'beetroots',
+  'melon_stem',
+  'pumpkin_stem',
+  'attached_melon_stem',
+  'attached_pumpkin_stem',
+  'torchflower_crop',
+  'pitcher_crop',
+]);
+
+const VALID_ROLES = new Set<BlueprintBlockRole>([
+  'foundation',
+  'floor',
+  'water',
+  'farmland',
+  'wall',
+  'fence',
+  'roof',
+  'window',
+  'torch',
+  'furnishing',
+  'door',
+  'fence_gate',
+]);
+
+const VALID_AIR_REASONS = new Set<BlueprintAirReason>([
+  'doorway',
+  'door_approach',
+  'interior',
+  'farmland_above',
+  'terrain_clear',
+]);
+
+const NON_CLEARABLE_BLUEPRINT_BLOCKS = new Set([
+  'bedrock',
+  'end_portal_frame',
+  'end_portal',
+  'end_gateway',
+  'nether_portal',
+  'command_block',
+  'chain_command_block',
+  'repeating_command_block',
+  'structure_block',
+  'structure_void',
+  'jigsaw',
+  'barrier',
+  'light',
+  'obsidian',
+  'crying_obsidian',
+  'respawn_anchor',
+  'lodestone',
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'ender_chest',
+  'spawner',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'beacon',
+]);
+
+export function isBlueprintClearableWrongBlock(blockName: string): boolean {
+  const n = normalizeMcBlockName(blockName);
+  if (!n) return false;
+  if (NON_CLEARABLE_BLUEPRINT_BLOCKS.has(n) || n.endsWith('_shulker_box')) return false;
+  return true;
+}
+
+function isWaterBlock(name: string): boolean {
+  return name === 'water' || name === 'flowing_water';
+}
+
+function isFenceBlock(name: string): boolean {
+  return name === 'fence' || (name.endsWith('_fence') && !name.endsWith('_fence_gate'));
+}
+
+function isFenceGateBlock(name: string): boolean {
+  return name === 'fence_gate' || name.endsWith('_fence_gate');
+}
+
+function isTillableSoilBlock(name: string): boolean {
+  return TILLABLE_SOIL_BLOCKS.has(name);
+}
+
+function isCropBlock(name: string): boolean {
+  return CROP_BLOCKS.has(name);
+}
+
+function isHoeItem(name: string): boolean {
+  return name.endsWith('_hoe');
+}
+
+function isClearableFoliageName(name: string): boolean {
+  return Boolean(name) && (CLEARABLE_FOLIAGE.has(name) || name.endsWith('_leaves') || name.endsWith('_sapling'));
+}
+
+function isPureAirBlockName(name: string): boolean {
+  return name === '' || name === 'air' || name === 'cave_air' || name === 'void_air';
+}
+
+function labelBlockCn(rawName: string): string {
+  const n = normalizeMcBlockName(rawName);
+  if (isPureAirBlockName(n)) return '空气';
+  return formatBlockReadableCn(n);
+}
+
+function isNonSolidOrFoliage(name: string): boolean {
+  return NON_SOLID_OR_LIQUID.has(name) || isClearableFoliageName(name);
+}
+
+function cleanItemName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const t = raw.trim();
+  if (!t) return '';
+  const alias = ALIAS_MAP[t];
+  if (alias !== undefined) return alias;
+  return normalizeMcBlockName(t);
+}
+
+function parseDirection(raw: unknown): BlueprintFacing | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const n = raw.trim().toLowerCase();
+  if (n === 'north' || n === 'n' || n === '北') return 'north';
+  if (n === 'south' || n === 's' || n === '南') return 'south';
+  if (n === 'east' || n === 'e' || n === '东') return 'east';
+  if (n === 'west' || n === 'w' || n === '西') return 'west';
+  if (n === 'up' || n === '上') return 'up';
+  if (n === 'down' || n === '下') return 'down';
+  return undefined;
+}
+
+function parseAxis(raw: unknown): BlockAxis | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const n = raw.trim().toLowerCase();
+  if (n === 'x' || n === 'y' || n === 'z') return n;
+  return undefined;
+}
+
+function parseFace(raw: unknown): BlockAttachFace | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const n = raw.trim().toLowerCase();
+  if (n === 'floor' || n === 'wall' || n === 'ceiling') return n;
+  return undefined;
+}
+
+function parseHalf(raw: unknown): 'top' | 'bottom' | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const n = raw.trim().toLowerCase();
+  if (n === 'top' || n === 'upper') return 'top';
+  if (n === 'bottom' || n === 'lower') return 'bottom';
+  return undefined;
+}
+
+function parseBlockCoord(raw: unknown): BlockPos | null {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const z = Number(raw[2]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+    }
+    return null;
+  }
+  if (raw !== null && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const src =
+      obj['position'] && typeof obj['position'] === 'object'
+        ? (obj['position'] as Record<string, unknown>)
+        : obj;
+    if (Array.isArray(src)) return parseBlockCoord(src);
+    const x = Number(src['x']);
+    const y = Number(src['y']);
+    const z = Number(src['z']);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+    }
+  }
+  return null;
+}
+
+function posKey(pos: { readonly x: number; readonly y: number; readonly z: number }): string {
+  return `${pos.x},${pos.y},${pos.z}`;
+}
+
+function isBedBlock(name: string): boolean {
+  return name === 'bed' || name.endsWith('_bed');
+}
+
+function isTorchBlock(name: string): boolean {
+  return name === 'torch' || name === 'wall_torch' || name === 'soul_torch' || name === 'soul_wall_torch';
+}
+
+function isGlassLike(name: string): boolean {
+  return name === 'glass' || name === 'tinted_glass' || name.endsWith('_stained_glass') || name.endsWith('_glass_pane') || name === 'glass_pane';
+}
+
+const WOOD_SPECIES = new Set([
+  'oak',
+  'spruce',
+  'birch',
+  'jungle',
+  'acacia',
+  'dark_oak',
+  'mangrove',
+  'cherry',
+  'pale_oak',
+  'bamboo',
+  'bamboo_mosaic',
+  'crimson',
+  'warped',
+]);
+
+type WoodToneFamily = 'dark' | 'warm' | 'light' | 'red' | 'cyan';
+
+const WOOD_TONE_BY_SPECIES: Readonly<Record<string, WoodToneFamily>> = {
+  dark_oak: 'dark',
+  spruce: 'dark',
+  oak: 'warm',
+  jungle: 'warm',
+  acacia: 'warm',
+  birch: 'light',
+  pale_oak: 'light',
+  bamboo: 'light',
+  bamboo_mosaic: 'light',
+  mangrove: 'red',
+  cherry: 'red',
+  crimson: 'red',
+  warped: 'cyan',
+};
+
+function extractWoodSpecies(rawName: string): string | null {
+  let base = normalizeMcBlockName(rawName);
+  if (base === '') return null;
+  if (base.startsWith('stripped_')) base = base.slice('stripped_'.length);
+  for (const suffix of ['_planks', '_stairs', '_slab', '_log', '_wood', '_stem', '_hyphae', '_block'] as const) {
+    if (base.endsWith(suffix)) {
+      const sp = base.slice(0, -suffix.length);
+      if (WOOD_SPECIES.has(sp)) return sp;
+    }
+  }
+  return null;
+}
+
+function sameWoodTone(actualRaw: string, expectedRaw: string): boolean {
+  const actual = normalizeMcBlockName(actualRaw);
+  const expected = normalizeMcBlockName(expectedRaw);
+  if (actual === expected) return true;
+  const aSp = extractWoodSpecies(actual);
+  const eSp = extractWoodSpecies(expected);
+  if (aSp === null || eSp === null) return false;
+  const aTone = WOOD_TONE_BY_SPECIES[aSp];
+  const eTone = WOOD_TONE_BY_SPECIES[eSp];
+  return aTone !== undefined && aTone === eTone;
+}
+
+const UTILITY_EXACT_BLOCKS = new Set([
+  'crafting_table',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'anvil',
+  'enchanting_table',
+  'brewing_stand',
+  'lectern',
+  'loom',
+  'smithing_table',
+  'stonecutter',
+  'grindstone',
+  'cartography_table',
+  'composter',
+  'cauldron',
+  'bell',
+]);
+
+const DIRT_SUBSTITUTION_BLOCKS = new Set([
+  'dirt',
+  'grass_block',
+  'dirt_path',
+  'coarse_dirt',
+  'rooted_dirt',
+  'podzol',
+  'mycelium',
+]);
+
+function isWoodStairs(name: string): boolean {
+  if (!name.endsWith('_stairs')) return false;
+  return WOOD_SPECIES.has(name.slice(0, -'_stairs'.length));
+}
+
+function isStoneStairs(name: string): boolean {
+  return name.endsWith('_stairs') && !isWoodStairs(name);
+}
+
+function isWoodSlab(name: string): boolean {
+  if (!name.endsWith('_slab')) return false;
+  return WOOD_SPECIES.has(name.slice(0, -'_slab'.length));
+}
+
+function isStoneSlab(name: string): boolean {
+  return name.endsWith('_slab') && !isWoodSlab(name);
+}
+
+function isLogBlock(name: string): boolean {
+  return (
+    name.endsWith('_log') ||
+    name.endsWith('_wood') ||
+    name.endsWith('_stem') ||
+    name.endsWith('_hyphae') ||
+    name === 'bamboo_block' ||
+    name === 'stripped_bamboo_block'
+  );
+}
+
+function isDirtSubstitutionBlock(name: string): boolean {
+  return DIRT_SUBSTITUTION_BLOCKS.has(name);
+}
+
+function isSlabOrStairsOrNonFullWall(name: string): boolean {
+  return (
+    name.endsWith('_slab') ||
+    name.endsWith('_stairs') ||
+    isGlassLike(name) ||
+    isFenceBlock(name) ||
+    isFenceGateBlock(name) ||
+    isDoorBlockName(name) ||
+    isBedBlock(name) ||
+    isTorchBlock(name) ||
+    name.endsWith('_trapdoor')
+  );
+}
+
+function inferAcceptGroup(itemName: string, role: BlueprintBlockRole, strictMaterials: boolean): BlueprintAcceptGroup {
+  if (role === 'water' || isWaterBlock(itemName)) return 'water';
+  if (role === 'farmland' || itemName === 'farmland') return 'farmland';
+  if (role === 'fence_gate' || isFenceGateBlock(itemName)) return 'fence_gate';
+  if (role === 'fence' || isFenceBlock(itemName)) return 'fence';
+  if (role === 'door' || isDoorBlockName(itemName)) return 'door';
+  if (itemName === 'lantern' || itemName === 'soul_lantern') return 'exact';
+  if (role === 'torch' || isTorchBlock(itemName)) return 'torch';
+  if (isBedBlock(itemName)) return 'bed';
+  // 功能方块必须先于 foundation/floor/wall/roof 判定，确保不被宽泛分组吞并
+  if (UTILITY_EXACT_BLOCKS.has(itemName)) return 'exact';
+  if (isGlassLike(itemName)) return strictMaterials ? 'exact' : 'glass';
+  if (strictMaterials) return 'exact';
+  if (itemName.endsWith('_stairs')) return isWoodStairs(itemName) ? 'wood_stairs' : 'stone_stairs';
+  if (itemName.endsWith('_slab')) return isWoodSlab(itemName) ? 'wood_slab' : 'stone_slab';
+  if (isLogBlock(itemName)) return 'log';
+  if (itemName.endsWith('_planks')) return 'planks';
+  if (STONE_LIKE_BLOCKS.has(itemName)) return 'stone_like';
+  if (role === 'foundation' || role === 'floor') return 'any_solid';
+  return 'exact';
+}
+
+/**
+ * 动态解析蓝图格生效的材料匹配分组：对历史落盘蓝图中标着 `acceptGroup: 'any_solid'`
+ * 的楼梯、台阶、原木、玻璃、功能方块及墙体/屋顶收紧为准确分组。
+ */
+export function resolveEffectiveAcceptGroup(spec: BlueprintBlockSpec): BlueprintAcceptGroup {
+  const expected = normalizeMcBlockName(spec.itemName);
+  if (!spec.acceptGroup) {
+    return inferAcceptGroup(expected, spec.role, false);
+  }
+  if (spec.acceptGroup === 'any_solid') {
+    const tightened = inferAcceptGroup(expected, spec.role, false);
+    if (tightened !== 'any_solid') {
+      return tightened;
+    }
+  }
+  return spec.acceptGroup;
+}
+
+function safeBlockAt(bot: McBotLike, pos: BlockPos): McBlockView | null {
+  try {
+    const blk: McBlockView | null = bot.blockAt(toVec3(bot, pos));
+    return blk ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeBlockNameAt(bot: McBotLike, pos: BlockPos): string | null {
+  const blk = safeBlockAt(bot, pos);
+  if (blk === null) return null;
+  return normalizeMcBlockName(blk.name);
+}
+
+export interface BlueprintMaterialMatchOptions {
+  readonly allowAnyWoodTone?: boolean;
+}
+
+export function matchesBlueprintBlock(
+  actualRaw: string,
+  spec: BlueprintBlockSpec,
+  options?: BlueprintMaterialMatchOptions,
+): boolean {
+  const actual = normalizeMcBlockName(actualRaw);
+  const expected = normalizeMcBlockName(spec.itemName);
+  const group = resolveEffectiveAcceptGroup(spec);
+  const allowAnyWoodTone = options?.allowAnyWoodTone === true;
+
+  if (group === 'water') return actual === 'water';
+  if (group === 'farmland') return actual === 'farmland';
+  if (isNonSolidOrFoliage(actual)) return false;
+
+  switch (group) {
+    case 'exact':
+      return actual === expected;
+    case 'door':
+      return isDoorBlockName(actual);
+    case 'fence_gate':
+      return isFenceGateBlock(actual);
+    case 'fence':
+      return isFenceBlock(actual);
+    case 'bed':
+      return isBedBlock(actual);
+    case 'torch':
+      return isTorchBlock(actual);
+    case 'planks':
+      return (
+        actual === expected ||
+        (actual.endsWith('_planks') && (allowAnyWoodTone || sameWoodTone(actual, expected)))
+      );
+    case 'stone_like':
+      return actual === expected || STONE_LIKE_BLOCKS.has(actual);
+    case 'wood_stairs':
+      return (
+        actual === expected ||
+        (isWoodStairs(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
+      );
+    case 'stone_stairs':
+      return actual === expected || isStoneStairs(actual);
+    case 'wood_slab':
+      return (
+        actual === expected ||
+        (isWoodSlab(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
+      );
+    case 'stone_slab':
+      return actual === expected || isStoneSlab(actual);
+    case 'log':
+      return (
+        actual === expected ||
+        (isLogBlock(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
+      );
+    case 'glass':
+      return actual === expected || isGlassLike(actual);
+    case 'any_solid':
+      if (
+        isDoorBlockName(actual) ||
+        isBedBlock(actual) ||
+        isTorchBlock(actual) ||
+        isNonSolidOrFoliage(actual) ||
+        UTILITY_EXACT_BLOCKS.has(actual)
+      ) {
+        return false;
+      }
+      if (
+        isDirtSubstitutionBlock(actual) &&
+        spec.role !== 'foundation' &&
+        !isDirtSubstitutionBlock(expected)
+      ) {
+        return false;
+      }
+      return true;
+    default:
+      return actual === expected;
+  }
+}
+
+function computeMaterialSummary(
+  blocks: readonly BlueprintBlockSpec[],
+  counts?: ReadonlyMap<string, number>,
+  bot?: McBotLike | null,
+  options?: BlueprintMaterialMatchOptions,
+): {
+  readonly requiredMaterials: Readonly<Record<string, number>>;
+  readonly materialShortfall: Readonly<Record<string, number>>;
+} {
+  const allowAnyWoodTone = options?.allowAnyWoodTone === true;
+  const avail = new Map<string, number>();
+  if (counts) {
+    for (const [k, v] of counts.entries()) {
+      const ck = cleanItemName(k);
+      if (ck && Number.isFinite(v) && v > 0) {
+        avail.set(ck, (avail.get(ck) ?? 0) + Math.floor(v));
+      }
+    }
+  }
+
+  const consumeExact = (name: string): boolean => {
+    const cur = avail.get(name) ?? 0;
+    if (cur <= 0) return false;
+    avail.set(name, cur - 1);
+    return true;
+  };
+
+  const consumePredicate = (pred: (name: string) => boolean): boolean => {
+    for (const [k, v] of avail.entries()) {
+      if (v > 0 && pred(k)) {
+        avail.set(k, v - 1);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const req: Record<string, number> = {};
+  const shortfall: Record<string, number> = {};
+  let needsHoe = false;
+  let waterBucketNeeded = false;
+  const hasBot = Boolean(bot && typeof bot.blockAt === 'function');
+
+  for (const b of blocks) {
+    if (b.role === 'farmland') {
+      const actual = hasBot ? safeBlockNameAt(bot!, b) : null;
+      if (actual === 'farmland') continue;
+      needsHoe = true;
+      if (actual !== null && !isTillableSoilBlock(actual)) {
+        req['dirt'] = (req['dirt'] ?? 0) + 1;
+        if (!consumeExact('dirt')) {
+          shortfall['dirt'] = (shortfall['dirt'] ?? 0) + 1;
+        }
+      }
+      continue;
+    }
+
+    if (b.role === 'water') {
+      const rawBlk = hasBot ? safeBlockAt(bot!, b) : null;
+      if (isWaterSourceBlock(rawBlk)) continue;
+      waterBucketNeeded = true;
+      continue;
+    }
+
+    const item = cleanItemName(b.itemName) || 'cobblestone';
+    req[item] = (req[item] ?? 0) + 1;
+    const grp = resolveEffectiveAcceptGroup(b);
+    if (consumeExact(item)) continue;
+
+    let satisfied = false;
+    if (grp === 'door') {
+      satisfied = consumePredicate((n) => isDoorBlockName(n));
+    } else if (grp === 'fence_gate') {
+      satisfied = consumePredicate((n) => isFenceGateBlock(n));
+    } else if (grp === 'fence') {
+      satisfied = consumePredicate((n) => isFenceBlock(n));
+    } else if (grp === 'bed') {
+      satisfied = consumePredicate((n) => isBedBlock(n));
+    } else if (grp === 'torch') {
+      satisfied = consumePredicate((n) => isTorchBlock(n));
+    } else if (grp === 'planks') {
+      satisfied = consumePredicate(
+        (n) => n.endsWith('_planks') && (allowAnyWoodTone || sameWoodTone(n, item)),
+      );
+    } else if (grp === 'stone_like') {
+      satisfied = consumePredicate((n) => STONE_LIKE_BLOCKS.has(n));
+    } else if (grp === 'wood_stairs') {
+      satisfied = consumePredicate(
+        (n) => isWoodStairs(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
+      );
+    } else if (grp === 'stone_stairs') {
+      satisfied = consumePredicate((n) => isStoneStairs(n));
+    } else if (grp === 'wood_slab') {
+      satisfied = consumePredicate(
+        (n) => isWoodSlab(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
+      );
+    } else if (grp === 'stone_slab') {
+      satisfied = consumePredicate((n) => isStoneSlab(n));
+    } else if (grp === 'log') {
+      satisfied = consumePredicate(
+        (n) => isLogBlock(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
+      );
+    } else if (grp === 'glass') {
+      satisfied = consumePredicate((n) => isGlassLike(n));
+    } else if (grp === 'any_solid') {
+      const allowDirt = b.role === 'foundation' || isDirtSubstitutionBlock(item);
+      satisfied = consumePredicate(
+        (n) =>
+          n.endsWith('_planks') ||
+          STONE_LIKE_BLOCKS.has(n) ||
+          isLogBlock(n) ||
+          (allowDirt && isDirtSubstitutionBlock(n)),
+      );
+    }
+
+    if (!satisfied) {
+      shortfall[item] = (shortfall[item] ?? 0) + 1;
+    }
+  }
+
+  if (needsHoe) {
+    let foundHoe = '';
+    for (const [k, v] of avail.entries()) {
+      if (v > 0 && isHoeItem(k)) {
+        foundHoe = k;
+        break;
+      }
+    }
+    if (foundHoe !== '') {
+      req[foundHoe] = 1;
+    } else {
+      req['wooden_hoe'] = 1;
+      shortfall['wooden_hoe'] = 1;
+    }
+  }
+
+  if (waterBucketNeeded) {
+    req['water_bucket'] = 1;
+    if ((avail.get('water_bucket') ?? 0) <= 0) {
+      shortfall['water_bucket'] = 1;
+    }
+  }
+
+  return { requiredMaterials: req, materialShortfall: shortfall };
+}
+
+function computeBounds(
+  blocks: readonly { readonly x: number; readonly y: number; readonly z: number }[],
+  fallback: BlockPos,
+): { readonly min: BlockPos; readonly max: BlockPos } {
+  if (blocks.length === 0) {
+    return { min: fallback, max: fallback };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (const b of blocks) {
+    if (b.x < minX) minX = b.x;
+    if (b.y < minY) minY = b.y;
+    if (b.z < minZ) minZ = b.z;
+    if (b.x > maxX) maxX = b.x;
+    if (b.y > maxY) maxY = b.y;
+    if (b.z > maxZ) maxZ = b.z;
+  }
+  return {
+    min: { x: minX, y: minY, z: minZ },
+    max: { x: maxX, y: maxY, z: maxZ },
+  };
+}
+
+function dedupBlocks(rawBlocks: readonly BlueprintBlockSpec[]): BlueprintBlockSpec[] {
+  const bestByKey = new Map<string, { readonly index: number; readonly spec: BlueprintBlockSpec }>();
+  const ordered: BlueprintBlockSpec[] = [];
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const b = rawBlocks[i]!;
+    const key = posKey(b);
+    const prev = bestByKey.get(key);
+    if (!prev) {
+      bestByKey.set(key, { index: ordered.length, spec: b });
+      ordered.push(b);
+    } else if (ROLE_PRIORITY[b.role] >= ROLE_PRIORITY[prev.spec.role]) {
+      bestByKey.set(key, { index: prev.index, spec: b });
+      ordered[prev.index] = b;
+    }
+  }
+  return ordered;
+}
+
+const AIR_REASON_PRIORITY: Readonly<Record<BlueprintAirReason, number>> = {
+  doorway: 5,
+  farmland_above: 4,
+  door_approach: 3,
+  interior: 2,
+  terrain_clear: 1,
+};
+
+function dedupAir(rawAir: readonly BlueprintAirSpec[]): BlueprintAirSpec[] {
+  const bestByKey = new Map<string, { readonly index: number; readonly spec: BlueprintAirSpec }>();
+  const out: BlueprintAirSpec[] = [];
+  for (const a of rawAir) {
+    const k = posKey(a);
+    const prev = bestByKey.get(k);
+    if (!prev) {
+      bestByKey.set(k, { index: out.length, spec: a });
+      out.push(a);
+    } else if (AIR_REASON_PRIORITY[a.reason] > AIR_REASON_PRIORITY[prev.spec.reason]) {
+      bestByKey.set(k, { index: prev.index, spec: a });
+      out[prev.index] = a;
+    }
+  }
+  return out;
+}
+
+function glyphForSpec(b: BlueprintBlockSpec): string {
+  const n = normalizeMcBlockName(b.itemName);
+  if (b.role === 'water') return '~';
+  if (b.role === 'farmland') return '%';
+  if (b.role === 'door') return 'D';
+  if (b.role === 'fence_gate') return '+';
+  if (b.role === 'fence') return 'f';
+  if (b.role === 'torch' || isTorchBlock(n)) return 'T';
+  if (b.role === 'window' || isGlassLike(n)) return 'G';
+  if (n === 'crafting_table') return 'C';
+  if (n === 'furnace' || n === 'blast_furnace' || n === 'smoker') return 'F';
+  if (n === 'chest' || n === 'barrel' || n === 'trapped_chest') return 'X';
+  if (isBedBlock(n)) return 'B';
+  if (b.role === 'roof') {
+    if (n.endsWith('_stairs')) return '^';
+    if (n.endsWith('_slab')) return '-';
+    return 'R';
+  }
+  if (n.endsWith('_log') || n.endsWith('_wood')) return '|';
+  if (STONE_LIKE_BLOCKS.has(n)) return '#';
+  if (n.endsWith('_planks') || n.endsWith('_slab') || n.endsWith('_stairs')) return '=';
+  return 'o';
+}
+
+/** 将蓝图按 Y 分层渲染为简洁可读的 ASCII 俯视切片（供建筑小脑自查对称/窗位/门廊及留档）。 */
+export function renderBlueprintAsciiPreview(
+  blocks: readonly BlueprintBlockSpec[],
+  reservedAir: readonly BlueprintAirSpec[] = [],
+): string {
+  if (blocks.length === 0) return '(空蓝图)';
+  const bounds = computeBounds(
+    [...blocks, ...reservedAir],
+    { x: blocks[0]!.x, y: blocks[0]!.y, z: blocks[0]!.z },
+  );
+  const w = bounds.max.x - bounds.min.x + 1;
+  const d = bounds.max.z - bounds.min.z + 1;
+  const truncatedXZ = w > 24 || d > 24;
+  const viewMinX = bounds.min.x;
+  const viewMaxX = truncatedXZ ? Math.min(bounds.max.x, viewMinX + 23) : bounds.max.x;
+  const viewMinZ = bounds.min.z;
+  const viewMaxZ = truncatedXZ ? Math.min(bounds.max.z, viewMinZ + 23) : bounds.max.z;
+
+  const byY = new Map<number, Map<string, string>>();
+  const ensureLayer = (y: number): Map<string, string> => {
+    let m = byY.get(y);
+    if (!m) {
+      m = new Map<string, string>();
+      byY.set(y, m);
+    }
+    return m;
+  };
+
+  for (const a of reservedAir) {
+    if (a.reason === 'terrain_clear') {
+      ensureLayer(a.y).set(`${a.x},${a.z}`, '*');
+    }
+  }
+  for (const b of blocks) {
+    ensureLayer(b.y).set(`${b.x},${b.z}`, glyphForSpec(b));
+  }
+
+  const ys = [...byY.keys()].sort((a, b) => a - b);
+  const lines: string[] = [
+    `图例: .空气 #石砖圆石 =木板 |原木柱 G窗玻璃 D门 f栅栏 +栅栏门 ^楼梯屋顶 -半砖 R实心顶 T火把 C台 F炉 X箱 B床 ~水 %耕地 *削坡清地`,
+    `范围: X=[${bounds.min.x}..${bounds.max.x}] Y=[${bounds.min.y}..${bounds.max.y}] Z=[${bounds.min.z}..${bounds.max.z}]${truncatedXZ ? ' (宽>24已截断前24格)' : ''}`,
+  ];
+  for (const y of ys) {
+    const grid = byY.get(y)!;
+    lines.push(`Y=${y} (北z=${viewMinZ} -> 南z=${viewMaxZ}, 西x=${viewMinX} -> 东x=${viewMaxX}):`);
+    for (let z = viewMinZ; z <= viewMaxZ; z++) {
+      let row = '';
+      for (let x = viewMinX; x <= viewMaxX; x++) {
+        row += grid.get(`${x},${z}`) ?? '.';
+      }
+      lines.push(`  z=${String(z).padStart(4, ' ')} | ${row}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+const CARDINAL_NEIGHBORS: readonly (readonly [number, number, number])[] = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+];
+
+const HORIZ_NEIGHBORS: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+function resolvePortalSide(
+  portal: BlueprintBlockSpec,
+  bounds: { readonly min: BlockPos; readonly max: BlockPos },
+): BlueprintDirection {
+  if (
+    portal.facing === 'north' ||
+    portal.facing === 'south' ||
+    portal.facing === 'east' ||
+    portal.facing === 'west'
+  ) {
+    return portal.facing;
+  }
+  const midX = (bounds.min.x + bounds.max.x) / 2;
+  const midZ = (bounds.min.z + bounds.max.z) / 2;
+  const dx = portal.x - midX;
+  const dz = portal.z - midZ;
+  if (Math.abs(dx) > Math.abs(dz)) {
+    return dx >= 0 ? 'east' : 'west';
+  }
+  return dz >= 0 ? 'south' : 'north';
+}
+
+function deriveDoorApproachCells(
+  blocks: readonly BlueprintBlockSpec[],
+  bounds: { readonly min: BlockPos; readonly max: BlockPos },
+): BlueprintAirSpec[] {
+  const blockKeys = new Set<string>();
+  for (const b of blocks) {
+    blockKeys.add(posKey(b));
+    if (b.role === 'door') {
+      blockKeys.add(posKey({ x: b.x, y: b.y + 1, z: b.z }));
+    }
+  }
+  const out: BlueprintAirSpec[] = [];
+  for (const b of blocks) {
+    if (b.role !== 'door' && b.role !== 'fence_gate') continue;
+    const side = resolvePortalSide(b, bounds);
+    const [vx, vz] = DIR_VECS[side];
+    for (const stepPos of [
+      { x: b.x + vx, y: b.y, z: b.z + vz },
+      { x: b.x - vx, y: b.y, z: b.z - vz },
+    ]) {
+      for (const dy of [0, 1]) {
+        const cell: BlueprintAirSpec = {
+          x: stepPos.x,
+          y: stepPos.y + dy,
+          z: stepPos.z,
+          reason: 'door_approach',
+        };
+        if (blockKeys.has(posKey(cell))) continue;
+        out.push(cell);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 判断蓝图是否具备顶盖闭合几何特征：
+ * 优先识别显式 `role: 'roof'`；对历史脚本未填 `role` 全标为 `'wall'` 的封闭小屋，
+ * 检查围合边界内侧 `(x, z)` 列是否在 `baseY + 2` 或更高层被建筑顶部方块封盖。
+ */
+function hasGeometricEnclosureRoof(
+  blocks: readonly BlueprintBlockSpec[],
+  bounds: { readonly min: BlockPos; readonly max: BlockPos },
+): boolean {
+  if (blocks.some((b) => b.role === 'roof')) return true;
+  if (bounds.max.y - bounds.min.y < 3) return false;
+  const hasWalls = blocks.some(
+    (b) => b.role === 'wall' || b.role === 'window' || b.role === 'door',
+  );
+  if (!hasWalls) return false;
+
+  const blockKeys = new Set(blocks.map((b) => posKey(b)));
+  let minWallOrDoorY = Infinity;
+  for (const b of blocks) {
+    if (b.role === 'wall' || b.role === 'window' || b.role === 'door') {
+      if (b.y < minWallOrDoorY) minWallOrDoorY = b.y;
+    }
+  }
+  const baseY = Number.isFinite(minWallOrDoorY) ? minWallOrDoorY : bounds.min.y + 1;
+  for (const b of blocks) {
+    if (b.y < baseY + 2) continue;
+    if (
+      b.x <= bounds.min.x ||
+      b.x >= bounds.max.x ||
+      b.z <= bounds.min.z ||
+      b.z >= bounds.max.z
+    ) {
+      continue;
+    }
+    const belowKey = `${b.x},${b.y - 1},${b.z}`;
+    const twoBelowKey = `${b.x},${b.y - 2},${b.z}`;
+    if (!blockKeys.has(belowKey) || !blockKeys.has(twoBelowKey)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inferDoorAndInterior(
+  blocks: readonly BlueprintBlockSpec[],
+  bounds: { readonly min: BlockPos; readonly max: BlockPos },
+): {
+  readonly doorPosition?: BlockPos;
+  readonly doorOutside?: BlockPos;
+  readonly doorSide?: BlueprintCardinalSide;
+  readonly interiorCenter?: BlockPos;
+} {
+  const doorBlock = blocks.find((b) => b.role === 'door') ?? blocks.find((b) => b.role === 'fence_gate');
+  if (!doorBlock) return {};
+
+  const doorPosition: BlockPos = { x: doorBlock.x, y: doorBlock.y, z: doorBlock.z };
+  const hasRoof = hasGeometricEnclosureRoof(blocks, bounds);
+  const hasWalls = blocks.some((b) => b.role === 'wall');
+  const midX = (bounds.min.x + bounds.max.x) / 2;
+  const midZ = (bounds.min.z + bounds.max.z) / 2;
+  const doorSide = resolvePortalSide(doorBlock, bounds);
+
+  let doorOutside: BlockPos | undefined;
+  let interiorCenter: BlockPos | undefined;
+  const [vx, vz] = DIR_VECS[doorSide];
+  const candOut: BlockPos = { x: doorBlock.x + vx, y: doorBlock.y, z: doorBlock.z + vz };
+  const candIn: BlockPos = { x: doorBlock.x - vx, y: doorBlock.y, z: doorBlock.z - vz };
+  const wallSet = new Set(blocks.filter((b) => b.role === 'wall' || b.role === 'fence').map((b) => posKey(b)));
+  if (!wallSet.has(posKey(candOut))) {
+    doorOutside = candOut;
+  } else if (!wallSet.has(posKey(candIn))) {
+    doorOutside = candIn;
+  }
+  if (hasRoof && hasWalls) {
+    const boxCenter: BlockPos = {
+      x: Math.round(midX),
+      y: doorBlock.y,
+      z: Math.round(midZ),
+    };
+    interiorCenter = wallSet.has(posKey(boxCenter)) ? candIn : boxCenter;
+  }
+
+  return {
+    doorPosition,
+    doorSide,
+    ...(doorOutside ? { doorOutside } : {}),
+    ...(interiorCenter ? { interiorCenter } : {}),
+  };
+}
+
+/**
+ * 确定性蓝图草稿校验 + 拓扑排序 + 预览生成：
+ *   - 校验坐标与方块合法性、防撞玩家受保护建筑、防悬空/浮空、火把必须有真实实心墙/地面依附；
+ *   - 针对含耕地的蓝图强制检查：4 格内必须有静态真水源（严禁仅靠流水）、耕地上方净空、如有围栏则必须全封闭且含栅栏门；
+ *   - 自动按施工拓扑顺序重排方块（地基→地板/水源→耕地→墙/栅栏→窗→屋顶[逐层外到内]→家具→火把→门/栅栏门）。
+ */
+export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): ValidateBlueprintDraftResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const id = typeof input.id === 'string' ? input.id.trim() : '';
+  if (!BEHAVIOR_IDENTIFIER_RE.test(id)) {
+    errors.push(`蓝图 id "${String(input.id ?? '')}" 非法，须匹配 ${BEHAVIOR_IDENTIFIER_RE.source}`);
+  }
+
+  const worldKey =
+    typeof input.worldKey === 'string' && input.worldKey.trim() !== ''
+      ? input.worldKey.trim()
+      : 'default:overworld';
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const strictMaterials = input.strictMaterials === true;
+  const bot = input.bot ?? null;
+  const hasBot = Boolean(bot && typeof bot.blockAt === 'function');
+
+  if (!Array.isArray(input.blocks) || input.blocks.length === 0) {
+    return {
+      ok: false,
+      reason: 'empty_blueprint_blocks',
+      errors: ['blocks 不能为空，至少包含 1 个有效方块'],
+      warnings: [],
+      asciiPreview: '(空蓝图)',
+    };
+  }
+
+  const parsedBlocks: BlueprintBlockSpec[] = [];
+  for (let i = 0; i < input.blocks.length; i++) {
+    const raw = input.blocks[i];
+    if (!raw || typeof raw !== 'object') {
+      errors.push(`blocks[${i}] 不是有效对象`);
+      continue;
+    }
+    const coord = parseBlockCoord(raw);
+    if (!coord) {
+      errors.push(`blocks[${i}] 缺少合法整数坐标 {x,y,z}`);
+      continue;
+    }
+    const obj = raw as Record<string, unknown>;
+    const roleRaw = typeof obj['role'] === 'string' ? obj['role'].trim().toLowerCase() : '';
+    let rawItem = cleanItemName(obj['itemName'] ?? obj['block'] ?? obj['item'] ?? '');
+    if (rawItem === 'wall_torch') rawItem = 'torch';
+    if (rawItem === 'soul_wall_torch') rawItem = 'soul_torch';
+    if (rawItem === 'water_bucket' && (roleRaw === '' || roleRaw === 'water')) rawItem = 'water';
+
+    const role: BlueprintBlockRole = VALID_ROLES.has(roleRaw as BlueprintBlockRole)
+      ? (roleRaw as BlueprintBlockRole)
+      : rawItem === 'farmland'
+        ? 'farmland'
+        : isWaterBlock(rawItem)
+          ? 'water'
+          : isFenceGateBlock(rawItem)
+            ? 'fence_gate'
+            : isFenceBlock(rawItem)
+              ? 'fence'
+              : isDoorBlockName(rawItem)
+                ? 'door'
+                : isTorchBlock(rawItem)
+                  ? 'torch'
+                  : isGlassLike(rawItem)
+                    ? 'window'
+                    : isBedBlock(rawItem) || UTILITY_EXACT_BLOCKS.has(rawItem)
+                      ? 'furnishing'
+                      : 'wall';
+
+    const item = role === 'water' ? 'water' : role === 'farmland' ? 'farmland' : rawItem || 'oak_planks';
+    if (role !== 'water' && UNPLACEABLE_OR_FORBIDDEN_ITEMS.has(item)) {
+      errors.push(`blocks[${i}] (${coord.x},${coord.y},${coord.z}) 方块 "${item}" 不可用于蓝图建造`);
+      continue;
+    }
+    const facing = parseDirection(obj['facing']);
+    const half = parseHalf(obj['half']);
+    const axis = parseAxis(obj['axis']);
+    const face = parseFace(obj['face']);
+    const acceptGroup = inferAcceptGroup(item, role, strictMaterials);
+    parsedBlocks.push({
+      ...coord,
+      role,
+      itemName: item,
+      acceptGroup,
+      ...(facing ? { facing } : {}),
+      ...(half ? { half } : {}),
+      ...(axis ? { axis } : {}),
+      ...(face ? { face } : {}),
+    });
+  }
+
+  const dedupedRaw = dedupBlocks(parsedBlocks);
+  if (dedupedRaw.length === 0) {
+    errors.push('过滤后未包含任何有效方块');
+    return { ok: false, reason: 'empty_blueprint_blocks', errors, warnings, asciiPreview: '(空蓝图)' };
+  }
+  if (dedupedRaw.length > MAX_BLUEPRINT_BLOCKS) {
+    errors.push(`蓝图方块数 ${dedupedRaw.length} 超过单张上限 ${MAX_BLUEPRINT_BLOCKS} 格，请精简体积`);
+  }
+
+  const parsedAir: BlueprintAirSpec[] = [];
+  if (Array.isArray(input.reservedAir)) {
+    for (const rawA of input.reservedAir) {
+      const coord = parseBlockCoord(rawA);
+      if (!coord) continue;
+      const reasonRaw =
+        rawA !== null && typeof rawA === 'object'
+          ? String((rawA as Record<string, unknown>)['reason'] ?? 'terrain_clear').trim()
+          : 'terrain_clear';
+      const reason: BlueprintAirReason = VALID_AIR_REASONS.has(reasonRaw as BlueprintAirReason)
+        ? (reasonRaw as BlueprintAirReason)
+        : 'terrain_clear';
+      parsedAir.push({ ...coord, reason });
+    }
+  }
+
+  const blockMap = new Map<string, BlueprintBlockSpec>();
+  for (const b of dedupedRaw) {
+    blockMap.set(posKey(b), b);
+  }
+  const initialAirSet = new Set(parsedAir.map((a) => posKey(a)));
+  for (const a of parsedAir) {
+    const existing = blockMap.get(posKey(a));
+    if (existing && !(a.reason === 'doorway' && (existing.role === 'door' || existing.role === 'fence_gate'))) {
+      errors.push(`坐标 (${a.x},${a.y},${a.z}) 同时出现在 blocks 与 reservedAir 中，自相矛盾`);
+    }
+  }
+
+  // 2. Protected player structure collision check (live bot)
+  if (hasBot && input.isProtectedBlock) {
+    const protectedHits: string[] = [];
+    for (const b of dedupedRaw) {
+      const actual = safeBlockNameAt(bot!, b);
+      if (actual !== null && !isNonSolidOrFoliage(actual) && input.isProtectedBlock(b, actual)) {
+        protectedHits.push(`(${b.x},${b.y},${b.z}:${actual})`);
+      }
+    }
+    for (const a of parsedAir) {
+      const actual = safeBlockNameAt(bot!, a);
+      if (actual !== null && !isNonSolidOrFoliage(actual) && input.isProtectedBlock(a, actual)) {
+        protectedHits.push(`(${a.x},${a.y},${a.z}:${actual})`);
+      }
+    }
+    if (protectedHits.length > 0) {
+      errors.push(
+        `蓝图命中了不可破坏的玩家受保护建筑/容器 (${protectedHits.slice(0, 6).join(', ')})${protectedHits.length > 6 ? ` 等共 ${protectedHits.length} 处` : ''}，请避让这些坐标`,
+      );
+    }
+  }
+
+  const isLiveNonClearedSolidSupport = (pos: BlockPos): { readonly ok: boolean; readonly fullWall: boolean } => {
+    if (!hasBot) return { ok: false, fullWall: false };
+    if (initialAirSet.has(posKey(pos))) return { ok: false, fullWall: false };
+    const name = safeBlockNameAt(bot!, pos);
+    if (name === null || isNonSolidOrFoliage(name)) return { ok: false, fullWall: false };
+    return { ok: true, fullWall: !isSlabOrStairsOrNonFullWall(name) };
+  };
+
+  // 3. Door, bed, torch, farmland geometry checks
+  for (const b of dedupedRaw) {
+    if (b.role === 'door') {
+      const aboveKey = posKey({ x: b.x, y: b.y + 1, z: b.z });
+      const aboveBlk = blockMap.get(aboveKey);
+      if (aboveBlk) {
+        errors.push(`门 (${b.x},${b.y},${b.z}) 上方一格 (${b.x},${b.y + 1},${b.z}) 被 ${aboveBlk.itemName} 堵住，门高 2 格必须留空`);
+      }
+      const belowPos = { x: b.x, y: b.y - 1, z: b.z };
+      const belowPlan = blockMap.get(posKey(belowPos));
+      const belowLive = isLiveNonClearedSolidSupport(belowPos).ok;
+      if (!belowPlan && !belowLive) {
+        errors.push(`门 (${b.x},${b.y},${b.z}) 下方缺乏地面/地基支撑`);
+      }
+      parsedAir.push(
+        { x: b.x, y: b.y, z: b.z, reason: 'doorway' },
+        { x: b.x, y: b.y + 1, z: b.z, reason: 'doorway' },
+      );
+    }
+
+    if (isBedBlock(b.itemName)) {
+      const bedDir =
+        b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west'
+          ? b.facing
+          : undefined;
+      let hasHeadSpace = false;
+      const dirsToCheck = bedDir ? [DIR_VECS[bedDir]] : Object.values(DIR_VECS);
+      for (const [dx, dz] of dirsToCheck) {
+        const headPos = { x: b.x + dx, y: b.y, z: b.z + dz };
+        const headOccupied = blockMap.get(posKey(headPos));
+        const headFloorPlan = blockMap.get(posKey({ x: headPos.x, y: b.y - 1, z: headPos.z }));
+        const headFloorLive = isLiveNonClearedSolidSupport({ x: headPos.x, y: b.y - 1, z: headPos.z }).ok;
+        if (!headOccupied && (headFloorPlan || headFloorLive || !hasBot)) {
+          hasHeadSpace = true;
+          parsedAir.push({ ...headPos, reason: 'interior' });
+          break;
+        }
+      }
+      if (!hasHeadSpace) {
+        errors.push(`床 (${b.x},${b.y},${b.z}) 占 2 格且下方须有实心地板，但相邻位置被占用或悬空`);
+      }
+    }
+
+    if (b.itemName === 'lantern' || b.itemName === 'soul_lantern') {
+      const belowPos = { x: b.x, y: b.y - 1, z: b.z };
+      const abovePos = { x: b.x, y: b.y + 1, z: b.z };
+      const belowOk =
+        (blockMap.get(posKey(belowPos)) !== undefined &&
+          !isNonSolidOrFoliage(normalizeMcBlockName(blockMap.get(posKey(belowPos))!.itemName))) ||
+        isLiveNonClearedSolidSupport(belowPos).ok;
+      const aboveOk =
+        (blockMap.get(posKey(abovePos)) !== undefined &&
+          !isNonSolidOrFoliage(normalizeMcBlockName(blockMap.get(posKey(abovePos))!.itemName))) ||
+        isLiveNonClearedSolidSupport(abovePos).ok;
+      if (b.half === 'top' && !aboveOk) {
+        errors.push(`垂悬灯笼 (${b.x},${b.y},${b.z}) 设 half="top" 但上方缺乏支撑`);
+      } else if (b.half === 'bottom' && !belowOk) {
+        errors.push(`座地灯笼 (${b.x},${b.y},${b.z}) 设 half="bottom" 但下方缺乏支撑`);
+      } else if (!belowOk && !aboveOk) {
+        errors.push(`灯笼 (${b.x},${b.y},${b.z}) 上下方均无实心支撑，无法悬空放置`);
+      }
+    } else if (b.role === 'torch' || isTorchBlock(b.itemName)) {
+      const belowPos = { x: b.x, y: b.y - 1, z: b.z };
+      const belowPlan = blockMap.get(posKey(belowPos));
+      const belowOk =
+        (belowPlan !== undefined &&
+          belowPlan.role !== 'water' &&
+          belowPlan.role !== 'farmland' &&
+          belowPlan.role !== 'door' &&
+          belowPlan.role !== 'torch' &&
+          !isGlassLike(belowPlan.itemName)) ||
+        isLiveNonClearedSolidSupport(belowPos).ok;
+
+      let sideWallOk = false;
+      for (const [dx, dz] of HORIZ_NEIGHBORS) {
+        const sp = { x: b.x + dx, y: b.y, z: b.z + dz };
+        const sPlan = blockMap.get(posKey(sp));
+        if (
+          sPlan &&
+          (sPlan.role === 'wall' ||
+            sPlan.role === 'foundation' ||
+            sPlan.role === 'floor' ||
+            sPlan.role === 'roof' ||
+            sPlan.role === 'furnishing') &&
+          !isSlabOrStairsOrNonFullWall(sPlan.itemName) &&
+          !isGlassLike(sPlan.itemName) &&
+          !isTorchBlock(sPlan.itemName)
+        ) {
+          sideWallOk = true;
+          break;
+        }
+        if (isLiveNonClearedSolidSupport(sp).fullWall) {
+          sideWallOk = true;
+          break;
+        }
+      }
+      if (!belowOk && !sideWallOk) {
+        errors.push(
+          `火把 (${b.x},${b.y},${b.z}) 无可依附的实心墙面或实心地面（例如背面是窗洞/空气/玻璃），请移到实心墙边或地面`,
+        );
+      }
+    }
+  }
+
+  // 3b. 静态朝向合理性巡检（产出 warnings，提示建筑小脑在草图期修正贴墙功能块与孤立横梁）
+  const FRONT_FACING_UTILITY_NAMES = new Set([
+    'furnace',
+    'blast_furnace',
+    'smoker',
+    'chest',
+    'trapped_chest',
+    'barrel',
+    'ender_chest',
+    'stonecutter',
+    'lectern',
+    'loom',
+  ]);
+  for (const b of dedupedRaw) {
+    const normItem = normalizeMcBlockName(b.itemName);
+    if (
+      FRONT_FACING_UTILITY_NAMES.has(normItem) &&
+      (b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west')
+    ) {
+      const [vx, vz] = DIR_VECS[b.facing];
+      const frontPos = { x: b.x + vx, y: b.y, z: b.z + vz };
+      const frontPlan = blockMap.get(posKey(frontPos));
+      if (
+        frontPlan &&
+        frontPlan.role !== 'door' &&
+        frontPlan.role !== 'fence_gate' &&
+        frontPlan.role !== 'torch' &&
+        frontPlan.role !== 'water' &&
+        !isNonSolidOrFoliage(normalizeMcBlockName(frontPlan.itemName))
+      ) {
+        warnings.push(
+          `功能方块 ${normItem} (${b.x},${b.y},${b.z}) 正面朝向 ${b.facing} (${frontPos.x},${frontPos.y},${frontPos.z}) 被蓝图实心块 ${frontPlan.itemName} 阻挡`,
+        );
+      }
+    }
+
+    const isWallMountable =
+      normItem === 'wall_torch' ||
+      normItem === 'soul_wall_torch' ||
+      normItem === 'redstone_wall_torch' ||
+      normItem === 'ladder' ||
+      normItem.endsWith('_wall_sign') ||
+      ((normItem === 'torch' || normItem === 'soul_torch') &&
+        (b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west'));
+    if (
+      isWallMountable &&
+      (b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west')
+    ) {
+      const [vx, vz] = DIR_VECS[b.facing];
+      const backPos = { x: b.x - vx, y: b.y, z: b.z - vz };
+      const backPlan = blockMap.get(posKey(backPos));
+      const planWallOk =
+        backPlan !== undefined &&
+        (backPlan.role === 'wall' ||
+          backPlan.role === 'foundation' ||
+          backPlan.role === 'floor' ||
+          backPlan.role === 'roof' ||
+          backPlan.role === 'furnishing') &&
+        !isSlabOrStairsOrNonFullWall(normalizeMcBlockName(backPlan.itemName)) &&
+        !isGlassLike(normalizeMcBlockName(backPlan.itemName)) &&
+        !isTorchBlock(normalizeMcBlockName(backPlan.itemName));
+      const liveWallOk = isLiveNonClearedSolidSupport(backPos).fullWall;
+      if (!planWallOk && !liveWallOk) {
+        warnings.push(
+          `壁挂方块 ${normItem} (${b.x},${b.y},${b.z}) 指定朝向 ${b.facing}，但背面 (${backPos.x},${backPos.y},${backPos.z}) 缺少实心依附墙`,
+        );
+      }
+    }
+
+    const effAxis = resolveEffectiveAxis(b, blockMap);
+    if (effAxis === 'x' || effAxis === 'z') {
+      const dx = effAxis === 'x' ? 1 : 0;
+      const dz = effAxis === 'z' ? 1 : 0;
+      const hasEndA = blockMap.has(posKey({ x: b.x - dx, y: b.y, z: b.z - dz }));
+      const hasEndB = blockMap.has(posKey({ x: b.x + dx, y: b.y, z: b.z + dz }));
+      if (!hasEndA && !hasEndB) {
+        warnings.push(
+          `横向柱体 ${normItem} (${b.x},${b.y},${b.z}, axis=${effAxis}) 两端均无同轴支撑块，施工时将借助临时端头垫块固定轴向`,
+        );
+      }
+    }
+  }
+
+  // 4. Farm-specific & water basin checks (flowing water vs dry farmland, crop clearance, closed fences, water containment)
+  const farmlandBlocks = dedupedRaw.filter((b) => b.role === 'farmland');
+  if (farmlandBlocks.length > 0) {
+    const planWaterBlocks = dedupedRaw.filter((b) => b.role === 'water');
+    const unIrrigated: string[] = [];
+    const flowingOnlyHits: string[] = [];
+    for (const f of farmlandBlocks) {
+      let irrigated = false;
+      let sawFlowingWater = false;
+      for (const w of planWaterBlocks) {
+        if (
+          Math.abs(w.x - f.x) <= 4 &&
+          Math.abs(w.z - f.z) <= 4 &&
+          (w.y === f.y || w.y === f.y + 1)
+        ) {
+          irrigated = true;
+          break;
+        }
+      }
+      if (!irrigated && hasBot) {
+        for (let dx = -4; dx <= 4 && !irrigated; dx++) {
+          for (let dz = -4; dz <= 4 && !irrigated; dz++) {
+            for (const wy of [f.y, f.y + 1]) {
+              const wp = { x: f.x + dx, y: wy, z: f.z + dz };
+              if (initialAirSet.has(posKey(wp))) continue;
+              const rawWaterBlk = safeBlockAt(bot!, wp);
+              if (isWaterSourceBlock(rawWaterBlk)) {
+                irrigated = true;
+                break;
+              }
+              if (rawWaterBlk !== null && isWaterBlock(normalizeMcBlockName(rawWaterBlk.name))) {
+                sawFlowingWater = true;
+              }
+            }
+          }
+        }
+      }
+      if (!irrigated) {
+        unIrrigated.push(`(${f.x},${f.y},${f.z})`);
+        if (sawFlowingWater) {
+          flowingOnlyHits.push(`(${f.x},${f.y},${f.z})`);
+        }
+      }
+
+      const above = { x: f.x, y: f.y + 1, z: f.z };
+      const abovePlan = blockMap.get(posKey(above));
+      if (abovePlan) {
+        errors.push(`耕地 (${f.x},${f.y},${f.z}) 正上方被 ${abovePlan.itemName} 占用，上方必须保留净空种作物`);
+      } else {
+        parsedAir.push({ ...above, reason: 'farmland_above' });
+      }
+    }
+    if (flowingOnlyHits.length > 0) {
+      warnings.push(
+        `有 ${flowingOnlyHits.length} 格耕地周边仅检测到流动水而找不到静态真水源（流动水无法像静态水那样稳定湿润，建议补入 role:"water" 静态水源或按需保留现状；${flowingOnlyHits.slice(0, 4).join(', ')}）`,
+      );
+    } else if (unIrrigated.length > 0) {
+      warnings.push(
+        `有 ${unIrrigated.length} 格耕地当前为干耕地（4 格内暂无静态真水源，作物生长较慢，可日后备水桶再补水）`,
+      );
+    }
+
+    const fenceBlocks = dedupedRaw.filter((b) => b.role === 'fence');
+    const gateBlocks = dedupedRaw.filter((b) => b.role === 'fence_gate');
+    if (fenceBlocks.length > 0 || gateBlocks.length > 0) {
+      if (gateBlocks.length === 0 && !dedupedRaw.some((b) => b.role === 'door')) {
+        warnings.push('农田设置了围栏但未规划栅栏门 (role:"fence_gate")，进入收割时需注意通行入口');
+      }
+      const farmYs = new Set(farmlandBlocks.map((b) => b.y));
+      const allRelevant = [...farmlandBlocks, ...fenceBlocks, ...gateBlocks];
+      const fBounds = computeBounds(allRelevant, farmlandBlocks[0]!);
+      const minX = fBounds.min.x - 1;
+      const maxX = fBounds.max.x + 1;
+      const minZ = fBounds.min.z - 1;
+      const maxZ = fBounds.max.z + 1;
+      const barrierXZ = new Set<string>();
+      for (const b of dedupedRaw) {
+        if (b.role === 'fence' || b.role === 'fence_gate' || b.role === 'wall' || b.role === 'door') {
+          barrierXZ.add(`${b.x},${b.z}`);
+        }
+      }
+      if (hasBot) {
+        const refY = Math.min(...farmYs);
+        for (let x = minX; x <= maxX; x++) {
+          for (let z = minZ; z <= maxZ; z++) {
+            const p1 = { x, y: refY + 1, z };
+            if (initialAirSet.has(posKey(p1))) continue;
+            const n = safeBlockNameAt(bot!, p1);
+            if (n !== null && !isNonSolidOrFoliage(n) && !isCropBlock(n)) {
+              barrierXZ.add(`${x},${z}`);
+            }
+          }
+        }
+      }
+
+      const visited = new Set<string>();
+      const queue: [number, number][] = [];
+      for (const f of farmlandBlocks) {
+        const k = `${f.x},${f.z}`;
+        if (!barrierXZ.has(k) && !visited.has(k)) {
+          visited.add(k);
+          queue.push([f.x, f.z]);
+        }
+      }
+      const leaks: string[] = [];
+      while (queue.length > 0) {
+        const [cx, cz] = queue.shift()!;
+        if (cx === minX || cx === maxX || cz === minZ || cz === maxZ) {
+          leaks.push(`(${cx},${cz})`);
+          if (leaks.length >= 4) break;
+          continue;
+        }
+        for (const [dx, dz] of HORIZ_NEIGHBORS) {
+          const nx = cx + dx;
+          const nz = cz + dz;
+          const nk = `${nx},${nz}`;
+          if (visited.has(nk) || barrierXZ.has(nk)) continue;
+          visited.add(nk);
+          queue.push([nx, nz]);
+        }
+      }
+      if (leaks.length > 0) {
+        warnings.push(
+          `农田围栏未完全闭合，存在敞口通往外边界 ${leaks.join(', ')}（如刻意留作开放式入口可忽略，否则可补全围栏与栅栏门）`,
+        );
+      }
+    }
+  }
+
+  // 4b. Water basin containment check (盆底 y-1 与水平四邻防漏检查)
+  const planWaterUnits = dedupedRaw.filter((b) => b.role === 'water');
+  if (planWaterUnits.length > 0) {
+    const isBasinWallOrFloorOk = (pos: BlockPos): boolean => {
+      const k = posKey(pos);
+      const planned = blockMap.get(k);
+      if (planned) {
+        if (planned.role === 'water') return true;
+        return !isNonSolidOrFoliage(normalizeMcBlockName(planned.itemName));
+      }
+      if (initialAirSet.has(k)) return false;
+      if (!hasBot) return true;
+      const rawBlk = safeBlockAt(bot!, pos);
+      if (rawBlk === null) return true;
+      const norm = normalizeMcBlockName(rawBlk.name);
+      if (!isNonSolidOrFoliage(norm)) return true;
+      return isWaterSourceBlock(rawBlk);
+    };
+    for (const w of planWaterUnits) {
+      const missingWalls: string[] = [];
+      const floorPos = { x: w.x, y: w.y - 1, z: w.z };
+      if (!isBasinWallOrFloorOk(floorPos)) {
+        missingWalls.push(`底(${floorPos.x},${floorPos.y},${floorPos.z})`);
+      }
+      for (const [dx, dz] of HORIZ_NEIGHBORS) {
+        const wallPos = { x: w.x + dx, y: w.y, z: w.z + dz };
+        if (!isBasinWallOrFloorOk(wallPos)) {
+          missingWalls.push(`壁(${wallPos.x},${wallPos.y},${wallPos.z})`);
+        }
+      }
+      if (missingWalls.length > 0) {
+        const msg = `水格 (${w.x},${w.y},${w.z}) 缺少实心盆底或四壁围挡 [${missingWalls.join(', ')}]，倒水会外泄流失${input.allowOpenWater === true ? '（allowOpenWater=true：按开放水景/瀑布降级提示）' : '，请补齐实心围壁/盆底'}`;
+        if (input.allowOpenWater === true) {
+          warnings.push(msg);
+        } else {
+          errors.push(msg);
+        }
+      }
+    }
+  }
+
+  // 5. Greedy wave-based topological ordering + floating-block validation
+  const bounds = computeBounds(dedupedRaw, dedupedRaw[0]!);
+
+  // 5a. 自动补充门/栅栏门内外 1 格门道净空 (door_approach)，避免重规划/旧蓝图把门堵死
+  for (const appCell of deriveDoorApproachCells(dedupedRaw, bounds)) {
+    if (hasBot && input.isProtectedBlock) {
+      const actual = safeBlockNameAt(bot!, appCell);
+      if (actual !== null && !isNonSolidOrFoliage(actual) && input.isProtectedBlock(appCell, actual)) {
+        continue;
+      }
+    }
+    parsedAir.push(appCell);
+  }
+  const anchorCenterX = (bounds.min.x + bounds.max.x) / 2;
+  const anchorCenterZ = (bounds.min.z + bounds.max.z) / 2;
+  const roofRingFor = (b: BlueprintBlockSpec): number =>
+    Math.min(b.x - bounds.min.x, bounds.max.x - b.x, b.z - bounds.min.z, bounds.max.z - b.z);
+
+  const prioritized = [...dedupedRaw].sort((a, b) => {
+    const rp = ROLE_PRIORITY[a.role] - ROLE_PRIORITY[b.role];
+    if (rp !== 0) return rp;
+    if (a.y !== b.y) return a.y - b.y;
+    if (a.role === 'roof') {
+      const ra = roofRingFor(a);
+      const rb = roofRingFor(b);
+      if (ra !== rb) return ra - rb;
+    }
+    const da = Math.hypot(a.x - anchorCenterX, a.z - anchorCenterZ);
+    const db = Math.hypot(b.x - anchorCenterX, b.z - anchorCenterZ);
+    if (Math.abs(da - db) > 1e-6) return db - da;
+    return a.x - b.x || a.z - b.z;
+  });
+
+  const placedSoFar = new Set<string>();
+  const minFloorLikeY = Math.min(
+    ...prioritized
+      .filter((b) => b.role === 'foundation' || b.role === 'floor' || b.role === 'water' || b.role === 'farmland')
+      .map((b) => b.y),
+    bounds.min.y,
+  );
+  const isSupported = (b: BlueprintBlockSpec): boolean => {
+    for (const [dx, dy, dz] of CARDINAL_NEIGHBORS) {
+      if (placedSoFar.has(`${b.x + dx},${b.y + dy},${b.z + dz}`)) {
+        return true;
+      }
+    }
+    if (hasBot) {
+      for (const [dx, dy, dz] of CARDINAL_NEIGHBORS) {
+        if (isLiveNonClearedSolidSupport({ x: b.x + dx, y: b.y + dy, z: b.z + dz }).ok) {
+          return true;
+        }
+      }
+    } else if (
+      (b.role === 'foundation' || b.role === 'floor' || b.role === 'water' || b.role === 'farmland') &&
+      b.y <= minFloorLikeY + 1
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  let remaining = prioritized;
+  const sortedBlocks: BlueprintBlockSpec[] = [];
+  while (remaining.length > 0) {
+    const nextRemaining: BlueprintBlockSpec[] = [];
+    let progressed = false;
+    for (const b of remaining) {
+      if (isSupported(b)) {
+        sortedBlocks.push(b);
+        placedSoFar.add(posKey(b));
+        progressed = true;
+      } else {
+        nextRemaining.push(b);
+      }
+    }
+    if (!progressed) {
+      break;
+    }
+    remaining = nextRemaining;
+  }
+
+  if (remaining.length > 0) {
+    const floatingHits = remaining.slice(0, 5).map((b) => `(${b.x},${b.y},${b.z}:${b.role}/${b.itemName})`);
+    errors.push(
+      `发现 ${remaining.length} 个悬空孤立块无法在实景依次施工：${floatingHits.join(', ')}`,
+    );
+    sortedBlocks.push(...remaining);
+  }
+
+  const dedupedAirFull = dedupAir(parsedAir);
+  if (dedupedAirFull.length > MAX_BLUEPRINT_RESERVED_AIR) {
+    warnings.push(
+      `reservedAir 数量 ${dedupedAirFull.length} 超过单张上限 ${MAX_BLUEPRINT_RESERVED_AIR}，已截断超出部分`,
+    );
+  }
+  const dedupedAir = dedupedAirFull.slice(0, MAX_BLUEPRINT_RESERVED_AIR);
+  const asciiPreview = renderBlueprintAsciiPreview(sortedBlocks, dedupedAir);
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      reason: 'blueprint_validation_failed',
+      errors,
+      warnings,
+      asciiPreview,
+    };
+  }
+
+  const originCoord = parseBlockCoord(input.origin) ?? sortedBlocks[0]!;
+  const geo = inferDoorAndInterior(sortedBlocks, bounds);
+  const mats = computeMaterialSummary(sortedBlocks, input.inventoryCounts, bot, {
+    allowAnyWoodTone: input.allowAnyWoodTone === true,
+  });
+
+  if (sortedBlocks.some((b) => b.role === 'wall') && !sortedBlocks.some((b) => b.role === 'torch')) {
+    warnings.push('当前建筑包含墙体但未规划任何火把照明');
+  }
+  if (Object.keys(mats.materialShortfall).length > 0) {
+    warnings.push(`材料仍有缺口: ${JSON.stringify(mats.materialShortfall)}`);
+  }
+
+  const spec: BlueprintSpec = {
+    id,
+    worldKey,
+    label: typeof input.label === 'string' && input.label.trim() !== '' ? input.label.trim() : id,
+    pattern: 'architect',
+    origin: originCoord,
+    bounds,
+    ...(geo.doorSide ? { doorSide: geo.doorSide } : {}),
+    ...(geo.doorPosition ? { doorPosition: geo.doorPosition } : {}),
+    ...(geo.doorOutside ? { doorOutside: geo.doorOutside } : {}),
+    ...(geo.interiorCenter ? { interiorCenter: geo.interiorCenter } : {}),
+    blocks: sortedBlocks,
+    reservedAir: dedupedAir,
+    status: 'planned',
+    everCompleted: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    ...(input.designBrief ? { designBrief: input.designBrief } : {}),
+    ...(typeof input.architectNotes === 'string' && input.architectNotes.trim() !== ''
+      ? { architectNotes: input.architectNotes.trim() }
+      : {}),
+    ...(typeof input.generatorCode === 'string' && input.generatorCode.trim() !== ''
+      ? { generatorCode: input.generatorCode }
+      : {}),
+    asciiPreview,
+    ...(input.allowOpenWater === true ? { allowOpenWater: true } : {}),
+    ...(input.allowAnyWoodTone === true ? { allowAnyWoodTone: true } : {}),
+  };
+
+  return {
+    ok: true,
+    spec,
+    warnings,
+    requiredMaterials: mats.requiredMaterials,
+    materialShortfall: mats.materialShortfall,
+    asciiPreview,
+  };
+}
+
+/**
+ * 为历史未标注 `axis` 的原木/柱体块执行确定性几何拓扑推断：
+ *   - 仅沿垂直方向连续 -> `'y'`；仅沿 X 连续 -> `'x'`；仅沿 Z 连续 -> `'z'`；
+ *   - 已显式标注 `spec.axis` 绝对优先；孤立或跨轴交汇角柱返回 `undefined` 避免误判。
+ */
+export function resolveEffectiveAxis(
+  spec: BlueprintBlockSpec,
+  blockMap: ReadonlyMap<string, BlueprintBlockSpec>,
+): BlockAxis | undefined {
+  const norm = normalizeMcBlockName(spec.itemName);
+  if (!isAxisBlockName(norm)) return undefined;
+  if (spec.axis === 'x' || spec.axis === 'y' || spec.axis === 'z') {
+    return spec.axis;
+  }
+  const sameFamily = (other: BlueprintBlockSpec): boolean => {
+    const on = normalizeMcBlockName(other.itemName);
+    if (!isAxisBlockName(on)) return false;
+    if (on === norm) return true;
+    return isLogBlock(norm) && isLogBlock(on);
+  };
+  const hasNeighbor = (dx: number, dy: number, dz: number): boolean => {
+    const nb = blockMap.get(posKey({ x: spec.x + dx, y: spec.y + dy, z: spec.z + dz }));
+    return nb !== undefined && sameFamily(nb);
+  };
+  const hasY = hasNeighbor(0, 1, 0) || hasNeighbor(0, -1, 0);
+  const hasX = hasNeighbor(1, 0, 0) || hasNeighbor(-1, 0, 0);
+  const hasZ = hasNeighbor(0, 0, 1) || hasNeighbor(0, 0, -1);
+  const activeCount = (hasY ? 1 : 0) + (hasX ? 1 : 0) + (hasZ ? 1 : 0);
+  if (activeCount !== 1) return undefined;
+  if (hasY) return 'y';
+  if (hasX) return 'x';
+  return 'z';
+}
+
+/**
+ * 为历史遗留蓝图做一次无损轴向回填（显式已设定的 `axis` 绝不覆盖）。
+ */
+export function normalizeBlueprintLegacyAxes(spec: BlueprintSpec): {
+  readonly spec: BlueprintSpec;
+  readonly inferredCount: number;
+} {
+  const blockMap = new Map<string, BlueprintBlockSpec>();
+  for (const b of spec.blocks) {
+    blockMap.set(posKey(b), b);
+  }
+  let inferredCount = 0;
+  const nextBlocks = spec.blocks.map((b) => {
+    if (b.axis !== undefined) return b;
+    const eff = resolveEffectiveAxis(b, blockMap);
+    if (eff === undefined) return b;
+    inferredCount += 1;
+    return { ...b, axis: eff };
+  });
+  if (inferredCount === 0) {
+    return { spec, inferredCount: 0 };
+  }
+  return {
+    spec: {
+      ...spec,
+      blocks: nextBlocks,
+    },
+    inferredCount,
+  };
+}
+
+function compareBlueprintBlockOrientation(
+  spec: BlueprintBlockSpec,
+  effectiveAxis: BlockAxis | undefined,
+  rawBlk: McBlockView,
+): { readonly ok: true } | { readonly ok: false; readonly expected: string; readonly actual: string } {
+  const actual = normalizeMcBlockName(rawBlk.name);
+  const props = readRawBlockProps(rawBlk);
+  const hasGetPropsFn = typeof rawBlk.getProperties === 'function';
+  const expectedParts: string[] = [];
+  const actualParts: string[] = [];
+
+  if (
+    spec.facing !== undefined &&
+    (spec.facing === 'north' || spec.facing === 'south' || spec.facing === 'east' || spec.facing === 'west') &&
+    (actual === 'torch' || actual === 'soul_torch') &&
+    hasGetPropsFn
+  ) {
+    expectedParts.push(`facing=${spec.facing}(wall)`);
+    actualParts.push(`floor_${actual}`);
+  }
+
+  if (props !== null && Object.keys(props).length > 0) {
+    if (effectiveAxis !== undefined && isAxisBlockName(actual)) {
+      const actualAxis = typeof props['axis'] === 'string' ? props['axis'].trim().toLowerCase() : '';
+      if ((actualAxis === 'x' || actualAxis === 'y' || actualAxis === 'z') && actualAxis !== effectiveAxis) {
+        expectedParts.push(`axis=${effectiveAxis}`);
+        actualParts.push(`axis=${actualAxis}`);
+      }
+    }
+
+    if (spec.facing !== undefined) {
+      const actualFacing = typeof props['facing'] === 'string' ? props['facing'].trim().toLowerCase() : '';
+      if (
+        (actualFacing === 'north' ||
+          actualFacing === 'south' ||
+          actualFacing === 'east' ||
+          actualFacing === 'west' ||
+          actualFacing === 'up' ||
+          actualFacing === 'down') &&
+        actualFacing !== spec.facing
+      ) {
+        expectedParts.push(`facing=${spec.facing}`);
+        actualParts.push(`facing=${actualFacing}`);
+      }
+    }
+
+    if (spec.half !== undefined) {
+      const halfMode = classifyHalfCompareMode(actual);
+      if (halfMode === 'stairs_trapdoor_half') {
+        const actualHalf = typeof props['half'] === 'string' ? props['half'].trim().toLowerCase() : '';
+        if ((actualHalf === 'top' || actualHalf === 'bottom') && actualHalf !== spec.half) {
+          expectedParts.push(`half=${spec.half}`);
+          actualParts.push(`half=${actualHalf}`);
+        }
+      } else if (halfMode === 'slab_type') {
+        const actualType = typeof props['type'] === 'string' ? props['type'].trim().toLowerCase() : '';
+        if (actualType !== '' && actualType !== spec.half) {
+          expectedParts.push(`half=${spec.half}`);
+          actualParts.push(`type=${actualType}`);
+        }
+      } else if (halfMode === 'lantern_hanging') {
+        const hanging = parseBoolBlockProp(props['hanging']);
+        const expectHanging = spec.half === 'top';
+        if (hanging !== null && hanging !== expectHanging) {
+          expectedParts.push(`half=${spec.half}(hanging=${String(expectHanging)})`);
+          actualParts.push(`hanging=${String(hanging)}`);
+        }
+      }
+      // door_ignore_half: 严禁用 spec.half('top'|'bottom') 去比对门类的 'upper'|'lower'
+    }
+
+    if (spec.face !== undefined && classifyBlockOrientation(actual) === 'face_attached') {
+      const actualFace = typeof props['face'] === 'string' ? props['face'].trim().toLowerCase() : '';
+      if (
+        (actualFace === 'floor' || actualFace === 'wall' || actualFace === 'ceiling') &&
+        actualFace !== spec.face
+      ) {
+        expectedParts.push(`face=${spec.face}`);
+        actualParts.push(`face=${actualFace}`);
+      }
+    }
+  }
+
+  if (expectedParts.length > 0) {
+    return {
+      ok: false,
+      expected: expectedParts.join(','),
+      actual: actualParts.join(','),
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * 严格反透视的蓝图完整性实景校验：逐格比对已加载方块并结合 `diagnoseIndoorStatus` 判断是否封闭。
+ */
+export function verifyBlueprintIntegrity(
+  bot: McBotLike | null | undefined,
+  blueprint: BlueprintSpec,
+  inventoryCounts?: ReadonlyMap<string, number>,
+  nowIso: string = new Date().toISOString(),
+  options?: BlueprintMaterialMatchOptions,
+): BlueprintVerifyReport {
+  const allowAnyWoodTone =
+    options?.allowAnyWoodTone === true || blueprint.allowAnyWoodTone === true;
+  const missing: BlueprintBlockSpec[] = [];
+  const missingByRole: Record<string, number> = {};
+  const missingAir: BlueprintBlockSpec[] = [];
+  const missingAirDetails: BlueprintMissingAirDetail[] = [];
+  const missingAirByRole: Record<string, number> = {};
+  const wrongBlocks: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly role: BlueprintBlockRole;
+    readonly expected: string;
+    readonly expectedCn: string;
+    readonly acceptGroup: BlueprintAcceptGroup;
+    readonly actual: string;
+    readonly actualCn: string;
+    readonly clearable: boolean;
+    readonly mismatchKind?: 'block' | 'orientation';
+    readonly expectedOrientation?: string;
+    readonly actualOrientation?: string;
+  }[] = [];
+  const blockedAir: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly reason: BlueprintAirReason;
+    readonly actual: string;
+    readonly actualCn: string;
+    readonly clearable: boolean;
+  }[] = [];
+  const missingSupport: BlueprintMissingSupportDetail[] = [];
+  const missingSupportKeys = new Set<string>();
+  const unloadedCoords: BlockPos[] = [];
+  const subAgg = new Map<string, { expected: string; actual: string; count: number }>();
+
+  let checkedBlocks = 0;
+  let unloadedBlocks = 0;
+  let intactCount = 0;
+  let checkedStructural = 0;
+  let missingStructural = 0;
+  let intactStructural = 0;
+  let checkedSuperstructure = 0;
+  let missingSuperstructure = 0;
+
+  const hasBedFurnishing = blueprint.blocks.some((b) => isBedBlock(normalizeMcBlockName(b.itemName)));
+  const blueprintBlockMap = new Map<string, BlueprintBlockSpec>();
+  for (const b of blueprint.blocks) {
+    blueprintBlockMap.set(posKey(b), b);
+  }
+  const blueprintBlockKeys = new Set<string>(blueprintBlockMap.keys());
+  const blueprintWaterKeys = new Set<string>(
+    blueprint.blocks.filter((b) => b.role === 'water').map((b) => posKey(b)),
+  );
+  const farmlandAboveKeys = new Set<string>(
+    blueprint.blocks.filter((b) => b.role === 'farmland').map((b) => posKey({ x: b.x, y: b.y + 1, z: b.z })),
+  );
+  const GROUND_SUPPORT_ROLES = new Set<BlueprintBlockRole>([
+    'foundation',
+    'floor',
+    'farmland',
+    'wall',
+    'door',
+    'fence',
+    'fence_gate',
+  ]);
+  const isUnstableLiquid = (name: string): boolean =>
+    name === 'water' || name === 'flowing_water' || name === 'lava' || name === 'flowing_lava';
+
+  // 对历史蓝图未包含 door_approach 的门/栅栏门，verify 阶段提前补齐净空与门上半格位置，避免地面支撑检查误穿入 reservedAir / 门洞
+  const effectiveReservedAir: BlueprintAirSpec[] = [...blueprint.reservedAir];
+  const reservedAirKeySet = new Set<string>(blueprint.reservedAir.map((a) => posKey(a)));
+  for (const appCell of deriveDoorApproachCells(blueprint.blocks, blueprint.bounds)) {
+    const k = posKey(appCell);
+    if (reservedAirKeySet.has(k)) continue;
+    reservedAirKeySet.add(k);
+    effectiveReservedAir.push(appCell);
+  }
+  const doorUpperKeys = new Set<string>();
+  let blueprintMinY = blueprint.blocks.length > 0 ? blueprint.blocks[0]!.y : 0;
+  for (const b of blueprint.blocks) {
+    if (b.y < blueprintMinY) blueprintMinY = b.y;
+    if (b.role === 'door' || isDoorBlockName(normalizeMcBlockName(b.itemName))) {
+      doorUpperKeys.add(posKey({ x: b.x, y: b.y + 1, z: b.z }));
+    }
+  }
+
+  // 计算高层结构水平连通支撑域：y >= blueprintMinY + 2 的楼板/阳台/桥面若经由同层承重块连通到下层立柱或墙体，允许下方保持净空
+  const HORIZONTAL_SPAN_ROLES = new Set<BlueprintBlockRole>(['foundation', 'floor', 'wall', 'roof']);
+  const elevatedSpanByY = new Map<number, Map<string, BlockPos>>();
+  for (const b of blueprint.blocks) {
+    if (b.y < blueprintMinY + 2 || !HORIZONTAL_SPAN_ROLES.has(b.role)) continue;
+    let layer = elevatedSpanByY.get(b.y);
+    if (!layer) {
+      layer = new Map<string, BlockPos>();
+      elevatedSpanByY.set(b.y, layer);
+    }
+    layer.set(posKey(b), { x: b.x, y: b.y, z: b.z });
+  }
+  const elevatedSupportedKeys = new Set<string>();
+  for (const [y, layer] of elevatedSpanByY.entries()) {
+    const queue: BlockPos[] = [];
+    for (const [k, pos] of layer.entries()) {
+      const hasDirectBelow = blueprintBlockKeys.has(posKey({ x: pos.x, y: y - 1, z: pos.z }));
+      if (hasDirectBelow && !elevatedSupportedKeys.has(k)) {
+        elevatedSupportedKeys.add(k);
+        queue.push(pos);
+      }
+    }
+    for (let head = 0; head < queue.length; head += 1) {
+      const cur = queue[head]!;
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
+        const nk = posKey({ x: cur.x + dx, y, z: cur.z + dz });
+        const nextPos = layer.get(nk);
+        if (!nextPos || elevatedSupportedKeys.has(nk)) continue;
+        elevatedSupportedKeys.add(nk);
+        queue.push(nextPos);
+      }
+    }
+  }
+
+  if (!bot || typeof bot.blockAt !== 'function') {
+    const unloadedSummary: BlueprintIntegritySummary = {
+      checkedAt: nowIso,
+      state: 'unloaded',
+      totalBlocks: blueprint.blocks.length,
+      checkedBlocks: 0,
+      unloadedBlocks: blueprint.blocks.length,
+      intactCount: 0,
+      missingCount: 0,
+      missingAirCount: 0,
+      wrongCount: 0,
+      blockedAirCount: 0,
+      integrityRatio: blueprint.lastIntegrity?.integrityRatio ?? 0,
+    };
+    return {
+      summary: unloadedSummary,
+      missing: [],
+      missingByRole: {},
+      missingAir: [],
+      missingAirDetails: [],
+      missingAirByRole: {},
+      wrongBlocks: [],
+      blockedAir: [],
+      missingSupport: [],
+      unloadedCoords: blueprint.blocks.map((b) => ({ x: b.x, y: b.y, z: b.z })),
+      requiredMaterials: {},
+      materialShortfall: {},
+      recommendedStatus: blueprint.status,
+    };
+  }
+
+  for (const spec of blueprint.blocks) {
+    const effectiveAxis = resolveEffectiveAxis(spec, blueprintBlockMap);
+    const effectiveSpec: BlueprintBlockSpec =
+      effectiveAxis !== undefined && spec.axis === undefined
+        ? { ...spec, axis: effectiveAxis }
+        : spec;
+    const isStruct = STRUCTURAL_ROLES.has(effectiveSpec.role);
+    const isSuper =
+      effectiveSpec.role === 'wall' ||
+      effectiveSpec.role === 'roof' ||
+      effectiveSpec.role === 'door';
+    const rawBlk = safeBlockAt(bot, effectiveSpec);
+    if (rawBlk === null) {
+      unloadedBlocks += 1;
+      unloadedCoords.push({ x: effectiveSpec.x, y: effectiveSpec.y, z: effectiveSpec.z });
+      continue;
+    }
+    const actual = normalizeMcBlockName(rawBlk.name);
+    checkedBlocks += 1;
+    if (isStruct) checkedStructural += 1;
+    if (isSuper) checkedSuperstructure += 1;
+
+    const matches =
+      effectiveSpec.role === 'water'
+        ? isWaterSourceBlock(rawBlk)
+        : matchesBlueprintBlock(actual, effectiveSpec, { allowAnyWoodTone });
+    if (matches) {
+      const orient =
+        effectiveSpec.role === 'water'
+          ? ({ ok: true } as const)
+          : compareBlueprintBlockOrientation(effectiveSpec, effectiveAxis, rawBlk);
+      if (orient.ok) {
+        intactCount += 1;
+        if (isStruct) intactStructural += 1;
+        const expectedNorm = normalizeMcBlockName(effectiveSpec.itemName);
+        if (effectiveSpec.role !== 'water' && actual !== expectedNorm) {
+          const sk = `${expectedNorm}->${actual}`;
+          const prevSub = subAgg.get(sk);
+          if (prevSub) {
+            prevSub.count += 1;
+          } else {
+            subAgg.set(sk, { expected: expectedNorm, actual, count: 1 });
+          }
+        }
+      } else {
+        const grp = resolveEffectiveAcceptGroup(effectiveSpec);
+        wrongBlocks.push({
+          x: effectiveSpec.x,
+          y: effectiveSpec.y,
+          z: effectiveSpec.z,
+          role: effectiveSpec.role,
+          expected: effectiveSpec.itemName,
+          expectedCn: labelBlockCn(effectiveSpec.itemName),
+          acceptGroup: grp,
+          actual,
+          actualCn: labelBlockCn(actual),
+          clearable: isBlueprintClearableWrongBlock(actual),
+          mismatchKind: 'orientation',
+          expectedOrientation: orient.expected,
+          actualOrientation: orient.actual,
+        });
+        missing.push(effectiveSpec);
+        missingByRole[effectiveSpec.role] = (missingByRole[effectiveSpec.role] ?? 0) + 1;
+        if (isStruct) missingStructural += 1;
+        if (isSuper) missingSuperstructure += 1;
+      }
+    } else if (
+      isNonSolidOrFoliage(actual) ||
+      (effectiveSpec.role === 'farmland' && isTillableSoilBlock(actual))
+    ) {
+      const grp = resolveEffectiveAcceptGroup(effectiveSpec);
+      missing.push(effectiveSpec);
+      missingByRole[effectiveSpec.role] = (missingByRole[effectiveSpec.role] ?? 0) + 1;
+      missingAir.push(effectiveSpec);
+      missingAirDetails.push({
+        x: effectiveSpec.x,
+        y: effectiveSpec.y,
+        z: effectiveSpec.z,
+        role: effectiveSpec.role,
+        itemName: effectiveSpec.itemName,
+        labelCn: labelBlockCn(effectiveSpec.itemName),
+        acceptGroup: grp,
+        actual: actual || 'air',
+        actualCn: labelBlockCn(actual),
+        ...(effectiveSpec.facing ? { facing: effectiveSpec.facing } : {}),
+        ...(effectiveSpec.half ? { half: effectiveSpec.half } : {}),
+        ...(effectiveSpec.axis ? { axis: effectiveSpec.axis } : {}),
+        ...(effectiveSpec.face ? { face: effectiveSpec.face } : {}),
+      });
+      missingAirByRole[effectiveSpec.role] = (missingAirByRole[effectiveSpec.role] ?? 0) + 1;
+      if (isStruct) missingStructural += 1;
+      if (isSuper) missingSuperstructure += 1;
+    } else {
+      const grp = resolveEffectiveAcceptGroup(effectiveSpec);
+      wrongBlocks.push({
+        x: effectiveSpec.x,
+        y: effectiveSpec.y,
+        z: effectiveSpec.z,
+        role: effectiveSpec.role,
+        expected: effectiveSpec.itemName,
+        expectedCn: labelBlockCn(effectiveSpec.itemName),
+        acceptGroup: grp,
+        actual,
+        actualCn: labelBlockCn(actual),
+        clearable: isBlueprintClearableWrongBlock(actual),
+        mismatchKind: 'block',
+      });
+      missing.push(effectiveSpec);
+      missingByRole[effectiveSpec.role] = (missingByRole[effectiveSpec.role] ?? 0) + 1;
+      if (isStruct) missingStructural += 1;
+      if (isSuper) missingSuperstructure += 1;
+    }
+  }
+
+  const recordMissingSupport = (
+    pos: BlockPos,
+    reason: BlueprintMissingSupportDetail['reason'],
+    forBlock: BlockPos,
+    actual: string,
+  ): void => {
+    const k = posKey(pos);
+    if (missingSupportKeys.has(k)) return;
+    missingSupportKeys.add(k);
+    missingSupport.push({
+      x: pos.x,
+      y: pos.y,
+      z: pos.z,
+      reason,
+      forBlock: { x: forBlock.x, y: forBlock.y, z: forBlock.z },
+      actual,
+      actualCn: labelBlockCn(actual),
+    });
+  };
+
+  const recordSupportColumn = (
+    topPos: BlockPos,
+    reason: BlueprintMissingSupportDetail['reason'],
+    forBlock: BlockPos,
+    isWaterContext: boolean,
+    maxDepth = 3,
+  ): void => {
+    for (let d = 0; d < maxDepth; d += 1) {
+      const pos: BlockPos = { x: topPos.x, y: topPos.y - d, z: topPos.z };
+      const k = posKey(pos);
+      if (blueprintBlockKeys.has(k) || (isWaterContext && blueprintWaterKeys.has(k))) break;
+      if (!isWaterContext && (reservedAirKeySet.has(k) || doorUpperKeys.has(k) || farmlandAboveKeys.has(k))) {
+        break;
+      }
+      const actual = safeBlockNameAt(bot, pos);
+      if (actual === null) break;
+      if (!isNonSolidOrFoliage(actual) && !isUnstableLiquid(actual)) break;
+      recordMissingSupport(pos, reason, forBlock, actual);
+    }
+  };
+
+  const ALWAYS_GROUNDED_ROLES = new Set<BlueprintBlockRole>(['foundation', 'farmland', 'door']);
+  for (const spec of blueprint.blocks) {
+    if (GROUND_SUPPORT_ROLES.has(spec.role)) {
+      const isElevatedStructuralSpan =
+        !ALWAYS_GROUNDED_ROLES.has(spec.role) &&
+        spec.y >= blueprintMinY + 2 &&
+        elevatedSupportedKeys.has(posKey(spec));
+      if (!isElevatedStructuralSpan) {
+        const belowPos: BlockPos = { x: spec.x, y: spec.y - 1, z: spec.z };
+        recordSupportColumn(belowPos, 'ground_support', spec, false);
+      }
+    }
+    if (spec.role === 'water') {
+      const basinFloor: BlockPos = { x: spec.x, y: spec.y - 1, z: spec.z };
+      recordSupportColumn(basinFloor, 'water_basin_floor', spec, true);
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
+        const wallPos: BlockPos = { x: spec.x + dx, y: spec.y, z: spec.z + dz };
+        recordSupportColumn(wallPos, 'water_basin_wall', spec, true);
+      }
+    }
+  }
+
+  for (const airSpec of effectiveReservedAir) {
+    const actual = safeBlockNameAt(bot, airSpec);
+    if (actual === null) continue;
+    if (airSpec.reason === 'farmland_above' || farmlandAboveKeys.has(posKey(airSpec))) {
+      if (
+        actual === 'air' ||
+        actual === 'cave_air' ||
+        actual === 'void_air' ||
+        isCropBlock(actual)
+      ) {
+        continue;
+      }
+      blockedAir.push({
+        x: airSpec.x,
+        y: airSpec.y,
+        z: airSpec.z,
+        reason: airSpec.reason,
+        actual,
+        actualCn: labelBlockCn(actual),
+        clearable: isBlueprintClearableWrongBlock(actual),
+      });
+      continue;
+    }
+    if (airSpec.reason === 'terrain_clear') {
+      if (actual === 'air' || actual === 'cave_air' || actual === 'void_air') continue;
+      blockedAir.push({
+        x: airSpec.x,
+        y: airSpec.y,
+        z: airSpec.z,
+        reason: airSpec.reason,
+        actual,
+        actualCn: labelBlockCn(actual),
+        clearable: isBlueprintClearableWrongBlock(actual),
+      });
+      continue;
+    }
+    if (isNonSolidOrFoliage(actual)) continue;
+    if (airSpec.reason === 'doorway' && (isDoorBlockName(actual) || isFenceGateBlock(actual))) continue;
+    if (airSpec.reason === 'interior' && hasBedFurnishing && isBedBlock(actual)) continue;
+    blockedAir.push({
+      x: airSpec.x,
+      y: airSpec.y,
+      z: airSpec.z,
+      reason: airSpec.reason,
+      actual,
+      actualCn: labelBlockCn(actual),
+      clearable: isBlueprintClearableWrongBlock(actual),
+    });
+  }
+
+  let enclosure: IndoorStatusDiagnosis | undefined;
+  if (blueprint.interiorCenter) {
+    const diag = diagnoseIndoorStatus(bot, blueprint.interiorCenter);
+    if (diag.status !== 'unknown') {
+      enclosure = diag;
+    }
+  }
+
+  const mats = computeMaterialSummary(missing, inventoryCounts, bot, { allowAnyWoodTone });
+  const integrityRatio =
+    checkedBlocks > 0 ? Number((intactCount / checkedBlocks).toFixed(3)) : 0;
+
+  let state: BlueprintIntegritySummary['state'];
+  let recommendedStatus: BlueprintStatus;
+
+  if (checkedBlocks === 0) {
+    state = 'unloaded';
+    recommendedStatus = blueprint.status;
+  } else if (
+    missing.length === 0 &&
+    wrongBlocks.length === 0 &&
+    blockedAir.length === 0 &&
+    missingSupport.length === 0
+  ) {
+    if (unloadedBlocks > 0 || checkedBlocks < blueprint.blocks.length) {
+      state = 'unloaded';
+      recommendedStatus = blueprint.status;
+    } else {
+      state = 'intact';
+      recommendedStatus = 'completed';
+    }
+  } else if (blueprint.everCompleted) {
+    if (
+      checkedStructural >= 6 &&
+      (missingStructural / checkedStructural >= 0.7 ||
+        (checkedSuperstructure >= 6 && missingSuperstructure / checkedSuperstructure >= 0.75))
+    ) {
+      state = 'demolished';
+      recommendedStatus = 'demolished';
+    } else {
+      state = 'damaged';
+      recommendedStatus = 'damaged';
+    }
+  } else {
+    state = 'in_progress';
+    recommendedStatus = intactStructural === 0 && missingSupport.length === 0 ? 'planned' : 'in_progress';
+  }
+
+  const summary: BlueprintIntegritySummary = {
+    checkedAt: nowIso,
+    state,
+    totalBlocks: blueprint.blocks.length,
+    checkedBlocks,
+    unloadedBlocks,
+    intactCount,
+    missingCount: missing.length,
+    missingAirCount: missingAir.length,
+    wrongCount: wrongBlocks.length,
+    blockedAirCount: blockedAir.length,
+    ...(missingSupport.length > 0 ? { missingSupportCount: missingSupport.length } : {}),
+    integrityRatio,
+    ...(enclosure ? { enclosureStatus: enclosure.status, openGapCount: enclosure.openGaps?.length ?? 0 } : {}),
+  };
+
+  const materialSubstitutions: BlueprintMaterialSubstitutionSummary[] = [...subAgg.values()]
+    .sort((a, b) => b.count - a.count || a.expected.localeCompare(b.expected))
+    .map((entry) => ({
+      expected: entry.expected,
+      expectedCn: labelBlockCn(entry.expected),
+      actual: entry.actual,
+      actualCn: labelBlockCn(entry.actual),
+      count: entry.count,
+    }));
+
+  return {
+    summary,
+    missing,
+    missingByRole,
+    missingAir,
+    missingAirDetails,
+    missingAirByRole,
+    wrongBlocks,
+    blockedAir,
+    missingSupport,
+    unloadedCoords,
+    requiredMaterials: mats.requiredMaterials,
+    materialShortfall: mats.materialShortfall,
+    ...(materialSubstitutions.length > 0 ? { materialSubstitutions } : {}),
+    ...(enclosure ? { enclosure } : {}),
+    recommendedStatus,
+  };
+}
+
+const MAX_INTERIOR_VOLUME = 32_768;
+
+const INTERIOR_FURNISHING_EXACT_BLOCKS = new Set<string>([
+  ...UTILITY_EXACT_BLOCKS,
+  'chipped_anvil',
+  'damaged_anvil',
+  'ender_chest',
+  'shulker_box',
+  'bookshelf',
+  'chiseled_bookshelf',
+  'jukebox',
+  'note_block',
+  'flower_pot',
+  'armor_stand',
+  'ladder',
+  'item_frame',
+  'glow_item_frame',
+  'painting',
+  'beacon',
+  'respawn_anchor',
+  'lodestone',
+  'lantern',
+  'soul_lantern',
+  'glowstone',
+  'shroomlight',
+  'sea_lantern',
+  'end_rod',
+  'campfire',
+  'soul_campfire',
+  'candle',
+  'decorated_pot',
+  'lectern',
+]);
+
+const INTERIOR_NATURAL_BLOCKS = new Set<string>([
+  'water',
+  'flowing_water',
+  'lava',
+  'flowing_lava',
+  'fire',
+  'soul_fire',
+  'cobweb',
+  'brown_mushroom',
+  'red_mushroom',
+]);
+
+function isInteriorFurnishingBlock(name: string): boolean {
+  return (
+    isBedBlock(name) ||
+    isTorchBlock(name) ||
+    INTERIOR_FURNISHING_EXACT_BLOCKS.has(name) ||
+    name.endsWith('_shulker_box') ||
+    name.endsWith('_candle') ||
+    name.endsWith('_carpet') ||
+    name.endsWith('_banner') ||
+    name.endsWith('_wall_banner') ||
+    name.endsWith('_sign') ||
+    name.endsWith('_wall_sign') ||
+    name.endsWith('_hanging_sign') ||
+    name.endsWith('_wall_hanging_sign') ||
+    name.startsWith('potted_')
+  );
+}
+
+function classifyInteriorExtraBlock(name: string): BlueprintInteriorExtraCategory {
+  if (isInteriorFurnishingBlock(name)) return 'furnishing';
+  if (INTERIOR_NATURAL_BLOCKS.has(name) || isClearableFoliageName(name)) return 'natural';
+  return 'clutter';
+}
+
+function summarizeExtraGroupsText(
+  byBlock: Readonly<Record<string, { readonly count: number; readonly labelCn: string }>>,
+  items: readonly BlueprintInteriorExtraBlock[],
+  maxCoords = 8,
+): string {
+  const parts = Object.entries(byBlock)
+    .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, 6)
+    .map(([, v]) => `${v.labelCn}x${v.count}`);
+  const coords = items
+    .slice(0, maxCoords)
+    .map((b) => `(${b.x},${b.y},${b.z}:${b.labelCn})`);
+  const suffix = items.length > maxCoords ? ` 等共${items.length}处` : '';
+  return `${parts.join('、')}，坐标：${coords.join('、')}${suffix}`;
+}
+
+/**
+ * 闭合房屋室内净空与多余物排查（与 `verifyBlueprintIntegrity` 互补分离）：
+ * 基于蓝图外壳三维包围盒与屋顶/墙体结构，推导闭合室内全部空间格（扣除蓝图已登记方块与门上格），
+ * 扫描出遗留泥土、脚手架、杂石等蓝图外多余物及额外放置的家具，返回方块名称、类别与精确坐标。
+ */
+export function inspectBlueprintInterior(
+  bot: McBotLike | null | undefined,
+  blueprint: BlueprintSpec,
+  nowIso: string = new Date().toISOString(),
+): BlueprintInteriorInspectReport {
+  const notApplicable = (
+    reason: 'no_enclosed_interior' | 'volume_too_large',
+    summaryCn: string,
+  ): BlueprintInteriorInspectReport => ({
+    checkScope: 'enclosed_interior_clearance',
+    hasInterior: false,
+    reason,
+    summary: {
+      checkedAt: nowIso,
+      state: 'not_applicable',
+      method: 'none',
+      totalInteriorCells: 0,
+      checkedCells: 0,
+      unloadedCells: 0,
+      clearCells: 0,
+      clutterCount: 0,
+      naturalCount: 0,
+      obstructionCount: 0,
+      extraFurnishingCount: 0,
+      totalExtraCount: 0,
+    },
+    clutterBlocks: [],
+    extraFurnishings: [],
+    clutterByBlock: {},
+    extraFurnishingsByBlock: {},
+    unloadedCoords: [],
+    summaryCn,
+  });
+
+  const hasRoof = hasGeometricEnclosureRoof(blueprint.blocks, blueprint.bounds);
+  const hasEnclosureWalls = blueprint.blocks.some(
+    (b) => b.role === 'wall' || b.role === 'window' || b.role === 'door',
+  );
+  if (!hasRoof || !hasEnclosureWalls) {
+    return notApplicable(
+      'no_enclosed_interior',
+      `蓝图「${blueprint.label}」未包含屋顶+墙体闭合结构（如农田、桥梁或露天围栏），无闭合室内净空可扫描；请使用 mc_blueprint({ op: "verify", id: "${blueprint.id}" }) 检查图纸本身方块完整性。`,
+    );
+  }
+
+  const shellRoles = new Set<BlueprintBlockRole>([
+    'foundation',
+    'floor',
+    'wall',
+    'window',
+    'door',
+    'roof',
+  ]);
+  const wallRoles = new Set<BlueprintBlockRole>(['wall', 'window', 'door']);
+
+  const shellSet = new Set<string>();
+  const wallBarrierSet = new Set<string>();
+  const roofMaxYByXZ = new Map<string, number>();
+  const colMinFloorY = new Map<string, number>();
+  const allBlueprintKeys = new Set<string>();
+  const blueprintBedKeys = new Set<string>();
+
+  let minFloorY = Infinity;
+  let minDoorY = Infinity;
+  let minWallY = Infinity;
+
+  for (const b of blueprint.blocks) {
+    const k = posKey(b);
+    allBlueprintKeys.add(k);
+    if (isBedBlock(normalizeMcBlockName(b.itemName))) {
+      blueprintBedKeys.add(k);
+    }
+    if (shellRoles.has(b.role)) {
+      shellSet.add(k);
+    }
+    if (wallRoles.has(b.role)) {
+      wallBarrierSet.add(k);
+      if (b.y < minWallY) minWallY = b.y;
+    }
+    if (b.role === 'door') {
+      const upperKey = `${b.x},${b.y + 1},${b.z}`;
+      shellSet.add(upperKey);
+      wallBarrierSet.add(upperKey);
+      allBlueprintKeys.add(upperKey);
+      if (b.y < minDoorY) minDoorY = b.y;
+    }
+    if (b.role === 'floor') {
+      const xz = `${b.x},${b.z}`;
+      const prev = colMinFloorY.get(xz);
+      if (prev === undefined || b.y < prev) {
+        colMinFloorY.set(xz, b.y);
+      }
+      if (b.y < minFloorY) minFloorY = b.y;
+    }
+    if (b.role === 'roof') {
+      const xz = `${b.x},${b.z}`;
+      const prev = roofMaxYByXZ.get(xz);
+      if (prev === undefined || b.y > prev) {
+        roofMaxYByXZ.set(xz, b.y);
+      }
+    }
+  }
+
+  const globalMinInteriorY = Number.isFinite(minFloorY)
+    ? minFloorY + 1
+    : Number.isFinite(minDoorY)
+      ? minDoorY
+      : blueprint.interiorCenter
+        ? blueprint.interiorCenter.y
+        : minWallY;
+
+  if (!Number.isFinite(globalMinInteriorY)) {
+    return notApplicable(
+      'no_enclosed_interior',
+      `蓝图「${blueprint.label}」无法确定室内地面基准高度，无法扫描室内净空；请改用 op="verify" 核对图纸方块。`,
+    );
+  }
+
+  if (roofMaxYByXZ.size === 0) {
+    for (const b of blueprint.blocks) {
+      if (b.y < globalMinInteriorY + 2) continue;
+      const xz = `${b.x},${b.z}`;
+      const prev = roofMaxYByXZ.get(xz);
+      if (prev === undefined || b.y > prev) {
+        roofMaxYByXZ.set(xz, b.y);
+      }
+    }
+  }
+
+  const colBaseY = (x: number, z: number): number => {
+    const floorY = colMinFloorY.get(`${x},${z}`);
+    return floorY !== undefined ? floorY + 1 : globalMinInteriorY;
+  };
+
+  const pMinX = blueprint.bounds.min.x - 1;
+  const pMaxX = blueprint.bounds.max.x + 1;
+  const pMinY = globalMinInteriorY;
+  const pMaxY = blueprint.bounds.max.y + 1;
+  const pMinZ = blueprint.bounds.min.z - 1;
+  const pMaxZ = blueprint.bounds.max.z + 1;
+
+  const dx = pMaxX - pMinX + 1;
+  const dy = pMaxY - pMinY + 1;
+  const dz = pMaxZ - pMinZ + 1;
+  if (dx <= 0 || dy <= 0 || dz <= 0 || dx * dy * dz > MAX_INTERIOR_VOLUME) {
+    return notApplicable(
+      'volume_too_large',
+      `蓝图「${blueprint.label}」包围盒体积过大或高度异常，跳过全量三维室内净空扫描。`,
+    );
+  }
+
+  // Pass 1: 从包围盒外侧 5 面（不含底面 y=pMinY-1，避免无 floor 蓝图从地底渗入）向内泛洪，未被外侧触及的封闭格子即室内空间
+  const strideZ = dz;
+  const strideYZ = dy * dz;
+  const idxOf = (x: number, y: number, z: number): number =>
+    (x - pMinX) * strideYZ + (y - pMinY) * strideZ + (z - pMinZ);
+
+  const exteriorVisited = new Uint8Array(dx * dy * dz);
+  const qX: number[] = [];
+  const qY: number[] = [];
+  const qZ: number[] = [];
+
+  const tryEnqueueExterior = (x: number, y: number, z: number): void => {
+    if (x < pMinX || x > pMaxX || y < pMinY || y > pMaxY || z < pMinZ || z > pMaxZ) return;
+    const idx = idxOf(x, y, z);
+    if (exteriorVisited[idx] !== 0) return;
+    if (shellSet.has(`${x},${y},${z}`)) return;
+    exteriorVisited[idx] = 1;
+    qX.push(x);
+    qY.push(y);
+    qZ.push(z);
+  };
+
+  for (let x = pMinX; x <= pMaxX; x += 1) {
+    for (let z = pMinZ; z <= pMaxZ; z += 1) {
+      tryEnqueueExterior(x, pMaxY, z);
+    }
+    for (let y = pMinY; y <= pMaxY; y += 1) {
+      tryEnqueueExterior(x, y, pMinZ);
+      tryEnqueueExterior(x, y, pMaxZ);
+    }
+  }
+  for (let z = pMinZ; z <= pMaxZ; z += 1) {
+    for (let y = pMinY; y <= pMaxY; y += 1) {
+      tryEnqueueExterior(pMinX, y, z);
+      tryEnqueueExterior(pMaxX, y, z);
+    }
+  }
+
+  for (let head = 0; head < qX.length; head += 1) {
+    const cx = qX[head]!;
+    const cy = qY[head]!;
+    const cz = qZ[head]!;
+    tryEnqueueExterior(cx + 1, cy, cz);
+    tryEnqueueExterior(cx - 1, cy, cz);
+    tryEnqueueExterior(cx, cy + 1, cz);
+    tryEnqueueExterior(cx, cy - 1, cz);
+    tryEnqueueExterior(cx, cy, cz + 1);
+    tryEnqueueExterior(cx, cy, cz - 1);
+  }
+
+  let method: 'shell_flood_fill' | 'column_roof_projection' = 'shell_flood_fill';
+  let candidateCells: BlockPos[] = [];
+
+  for (let x = blueprint.bounds.min.x; x <= blueprint.bounds.max.x; x += 1) {
+    for (let z = blueprint.bounds.min.z; z <= blueprint.bounds.max.z; z += 1) {
+      const baseY = colBaseY(x, z);
+      for (let y = baseY; y <= blueprint.bounds.max.y; y += 1) {
+        if (y < pMinY || y > pMaxY) continue;
+        if (shellSet.has(`${x},${y},${z}`)) continue;
+        if (exteriorVisited[idxOf(x, y, z)] !== 0) continue;
+        candidateCells.push({ x, y, z });
+      }
+    }
+  }
+
+  // Pass 2 兜底：若存在未封玻璃窗洞导致泛洪透风，改按屋顶覆盖列 + 四向墙体围合推导室内柱空间
+  if (candidateCells.length === 0) {
+    method = 'column_roof_projection';
+    const hasWallInRay = (
+      startX: number,
+      startZ: number,
+      stepX: number,
+      stepZ: number,
+      yMin: number,
+      yMax: number,
+    ): boolean => {
+      let cx = startX + stepX;
+      let cz = startZ + stepZ;
+      while (
+        cx >= blueprint.bounds.min.x &&
+        cx <= blueprint.bounds.max.x &&
+        cz >= blueprint.bounds.min.z &&
+        cz <= blueprint.bounds.max.z
+      ) {
+        for (let ty = yMin; ty <= yMax; ty += 1) {
+          if (wallBarrierSet.has(`${cx},${ty},${cz}`)) return true;
+        }
+        cx += stepX;
+        cz += stepZ;
+      }
+      return false;
+    };
+
+    for (let x = blueprint.bounds.min.x; x <= blueprint.bounds.max.x; x += 1) {
+      for (let z = blueprint.bounds.min.z; z <= blueprint.bounds.max.z; z += 1) {
+        const roofY = roofMaxYByXZ.get(`${x},${z}`);
+        const baseY = colBaseY(x, z);
+        if (roofY === undefined || roofY <= baseY) continue;
+        if (
+          !hasWallInRay(x, z, 1, 0, baseY, roofY) ||
+          !hasWallInRay(x, z, -1, 0, baseY, roofY) ||
+          !hasWallInRay(x, z, 0, 1, baseY, roofY) ||
+          !hasWallInRay(x, z, 0, -1, baseY, roofY)
+        ) {
+          continue;
+        }
+        for (let y = baseY; y < roofY; y += 1) {
+          if (shellSet.has(`${x},${y},${z}`)) continue;
+          candidateCells.push({ x, y, z });
+        }
+      }
+    }
+  }
+
+  // 过滤蓝图本身已声明的格位（家具、火把、门上格等），只保留本应为空的室内净空格
+  const interiorCells = candidateCells.filter((pos) => !allBlueprintKeys.has(posKey(pos)));
+  if (interiorCells.length === 0) {
+    return notApplicable(
+      'no_enclosed_interior',
+      `蓝图「${blueprint.label}」未推导出闭合室内空间，无需进行室内净空扫描；请用 op="verify" 核对图纸结构本身。`,
+    );
+  }
+
+  const interiorBounds = computeBounds(interiorCells, interiorCells[0]!);
+  const reservedAirKeys = new Set(blueprint.reservedAir.map((a) => posKey(a)));
+
+  if (!bot || typeof bot.blockAt !== 'function') {
+    return {
+      checkScope: 'enclosed_interior_clearance',
+      hasInterior: true,
+      reason: 'bot_unavailable',
+      summary: {
+        checkedAt: nowIso,
+        state: 'unloaded',
+        method,
+        totalInteriorCells: interiorCells.length,
+        checkedCells: 0,
+        unloadedCells: interiorCells.length,
+        clearCells: 0,
+        clutterCount: 0,
+        naturalCount: 0,
+        obstructionCount: 0,
+        extraFurnishingCount: 0,
+        totalExtraCount: 0,
+        interiorBounds,
+      },
+      clutterBlocks: [],
+      extraFurnishings: [],
+      clutterByBlock: {},
+      extraFurnishingsByBlock: {},
+      unloadedCoords: interiorCells,
+      summaryCn: `无法读取当前世界方块（待检室内格 ${interiorCells.length} 格未加载）。`,
+    };
+  }
+
+  let checkedCells = 0;
+  let unloadedCells = 0;
+  let clearCells = 0;
+  let clutterCount = 0;
+  let naturalCount = 0;
+
+  const clutterBlocks: BlueprintInteriorExtraBlock[] = [];
+  const extraFurnishings: BlueprintInteriorExtraBlock[] = [];
+  const unloadedCoords: BlockPos[] = [];
+  const clutterByBlock: Record<string, { count: number; labelCn: string; category: 'clutter' | 'natural' }> = {};
+  const extraFurnishingsByBlock: Record<string, { count: number; labelCn: string }> = {};
+
+  for (const pos of interiorCells) {
+    const rawBlk = safeBlockAt(bot, pos);
+    if (rawBlk === null) {
+      unloadedCells += 1;
+      unloadedCoords.push(pos);
+      continue;
+    }
+    checkedCells += 1;
+    const actual = normalizeMcBlockName(rawBlk.name);
+    if (isPureAirBlockName(actual)) {
+      clearCells += 1;
+      continue;
+    }
+    // 蓝图内声明的床占用两格（脚格+头格），若相邻水平格已在蓝图床位集合中，视为计划内床铺另一半
+    if (
+      isBedBlock(actual) &&
+      (blueprintBedKeys.has(`${pos.x + 1},${pos.y},${pos.z}`) ||
+        blueprintBedKeys.has(`${pos.x - 1},${pos.y},${pos.z}`) ||
+        blueprintBedKeys.has(`${pos.x},${pos.y},${pos.z + 1}`) ||
+        blueprintBedKeys.has(`${pos.x},${pos.y},${pos.z - 1}`))
+    ) {
+      clearCells += 1;
+      continue;
+    }
+
+    const category = classifyInteriorExtraBlock(actual);
+    const dyLayer = pos.y - colBaseY(pos.x, pos.z);
+    const heightLayer: BlueprintInteriorHeightLayer =
+      dyLayer <= 0 ? 'floor_level' : dyLayer === 1 ? 'head_level' : 'upper_level';
+    const labelCn = labelBlockCn(actual);
+    const entry: BlueprintInteriorExtraBlock = {
+      x: pos.x,
+      y: pos.y,
+      z: pos.z,
+      blockName: actual,
+      labelCn,
+      category,
+      clearable: category === 'furnishing' ? false : isBlueprintClearableWrongBlock(actual),
+      inReservedAir: reservedAirKeys.has(posKey(pos)),
+      heightLayer,
+    };
+
+    if (category === 'furnishing') {
+      extraFurnishings.push(entry);
+      const bucket = extraFurnishingsByBlock[actual];
+      if (bucket) {
+        bucket.count += 1;
+      } else {
+        extraFurnishingsByBlock[actual] = { count: 1, labelCn };
+      }
+    } else {
+      if (category === 'natural') naturalCount += 1;
+      else clutterCount += 1;
+      clutterBlocks.push(entry);
+      const bucket = clutterByBlock[actual];
+      if (bucket) {
+        bucket.count += 1;
+      } else {
+        clutterByBlock[actual] = { count: 1, labelCn, category };
+      }
+    }
+  }
+
+  const sortEntries = (arr: BlueprintInteriorExtraBlock[]): void => {
+    arr.sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
+  };
+  sortEntries(clutterBlocks);
+  sortEntries(extraFurnishings);
+
+  const obstructionCount = clutterCount + naturalCount;
+  const extraFurnishingCount = extraFurnishings.length;
+  const totalExtraCount = obstructionCount + extraFurnishingCount;
+
+  let state: BlueprintInteriorInspectState;
+  if (checkedCells === 0 || (obstructionCount === 0 && unloadedCells > 0)) {
+    state = 'unloaded';
+  } else if (obstructionCount > 0) {
+    state = 'cluttered';
+  } else {
+    state = 'clear';
+  }
+
+  let summaryCn: string;
+  if (state === 'unloaded') {
+    const sample = unloadedCoords[0];
+    const sampleStr = sample ? `，未加载示例 (${sample.x},${sample.y},${sample.z})` : '';
+    summaryCn = `室内共有 ${unloadedCells}/${interiorCells.length} 格尚未加载（已核 ${checkedCells} 格）${sampleStr}，请先靠近房屋后再调用 op="inspect_interior" 复核。`;
+  } else if (state === 'cluttered') {
+    const clutterDesc = summarizeExtraGroupsText(clutterByBlock, clutterBlocks, 8);
+    const furnishDesc =
+      extraFurnishingCount > 0
+        ? `；另有额外摆设 ${extraFurnishingCount} 处（非杂物，请勿误拆）：${summarizeExtraGroupsText(extraFurnishingsByBlock, extraFurnishings, 4)}`
+        : '';
+    summaryCn = `闭合室内发现 ${obstructionCount} 处蓝图外多余杂物（${clutterDesc}）${furnishDesc}。可用 dig_blocks({ positions: [...] }) 按坐标定向清理多余杂物。`;
+  } else {
+    const furnishDesc =
+      extraFurnishingCount > 0
+        ? `；检测到 ${extraFurnishingCount} 处蓝图外实用摆设/家具：${summarizeExtraGroupsText(extraFurnishingsByBlock, extraFurnishings, 6)}`
+        : '';
+    summaryCn = `闭合室内空间净空良好（已扫描 ${checkedCells} 格，无遗留泥土、脚手架或多余杂物）${furnishDesc}。`;
+  }
+
+  return {
+    checkScope: 'enclosed_interior_clearance',
+    hasInterior: true,
+    summary: {
+      checkedAt: nowIso,
+      state,
+      method,
+      totalInteriorCells: interiorCells.length,
+      checkedCells,
+      unloadedCells,
+      clearCells,
+      clutterCount,
+      naturalCount,
+      obstructionCount,
+      extraFurnishingCount,
+      totalExtraCount,
+      interiorBounds,
+    },
+    clutterBlocks,
+    extraFurnishings,
+    clutterByBlock,
+    extraFurnishingsByBlock,
+    unloadedCoords,
+    summaryCn,
+  };
+}
+
+function isSafeWorldKey(worldKey: unknown): worldKey is string {
+  return (
+    typeof worldKey === 'string' &&
+    worldKey.length > 0 &&
+    worldKey !== '__proto__' &&
+    worldKey !== 'constructor' &&
+    worldKey !== 'prototype'
+  );
+}
+
+function assertValidIdentifier(value: string, label: 'entityId' | 'id'): void {
+  if (typeof value !== 'string' || !BEHAVIOR_IDENTIFIER_RE.test(value)) {
+    throw new Error(
+      `Invalid ${label} "${String(value)}": must match ${BEHAVIOR_IDENTIFIER_RE.source}`,
+    );
+  }
+}
+
+function assertContainedPath(rootDir: string, targetPath: string): string {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedTarget = resolve(targetPath);
+  const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+  if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(prefix)) {
+    throw new Error(`Path traversal rejected: "${targetPath}" escapes "${rootDir}"`);
+  }
+  return resolvedTarget;
+}
+
+async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    const retryDelays = [15, 45, 90];
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        await rename(tmpPath, filePath);
+        return;
+      } catch (err) {
+        const code =
+          err !== null && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < retryDelays.length) {
+          await new Promise<void>((r) => setTimeout(r, retryDelays[attempt]!));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function toSummaryItem(spec: BlueprintSpec): BlueprintSummaryItem {
+  return {
+    id: spec.id,
+    label: spec.label,
+    pattern: spec.pattern,
+    worldKey: spec.worldKey,
+    origin: spec.origin,
+    bounds: spec.bounds,
+    status: spec.status,
+    totalBlocks: spec.blocks.length,
+    updatedAt: spec.updatedAt,
+    ...(spec.lastIntegrity ? { lastIntegrity: spec.lastIntegrity } : {}),
+    ...(spec.designBrief ? { hasDesignBrief: true } : {}),
+    ...(spec.generatorCode ? { hasGeneratorCode: true } : {}),
+  };
+}
+
+/**
+ * 按实体与世界隔离的持久化蓝图仓库（原子写盘 + 极简内存回退）。
+ */
+export class BlueprintStore {
+  readonly #dataDir: string | null;
+  readonly #memoryDocs = new Map<string, StoredBlueprintDocument>();
+  readonly #locks = new Map<string, Promise<void>>();
+
+  constructor(options: BlueprintStoreOptions = {}) {
+    this.#dataDir =
+      typeof options.dataDir === 'string' && options.dataDir.trim() !== ''
+        ? resolve(options.dataDir)
+        : null;
+  }
+
+  async list(entityId: string, worldKey?: string): Promise<BlueprintStoreSnapshot> {
+    assertValidIdentifier(entityId, 'entityId');
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId);
+      const specs: BlueprintSpec[] = [];
+      if (typeof worldKey === 'string' && worldKey.trim() !== '') {
+        const bucket = doc.worlds[worldKey] ?? {};
+        specs.push(...Object.values(bucket));
+      } else {
+        for (const bucket of Object.values(doc.worlds)) {
+          specs.push(...Object.values(bucket));
+        }
+      }
+      specs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return {
+        ...(worldKey ? { worldKey } : {}),
+        blueprints: specs.map(toSummaryItem),
+      };
+    });
+  }
+
+  async listSpecs(entityId: string, worldKey: string): Promise<readonly BlueprintSpec[]> {
+    assertValidIdentifier(entityId, 'entityId');
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId);
+      const bucket = doc.worlds[worldKey] ?? {};
+      return Object.values(bucket).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    });
+  }
+
+  async get(entityId: string, id: string, worldKey?: string): Promise<BlueprintSpec | null> {
+    assertValidIdentifier(entityId, 'entityId');
+    if (typeof id !== 'string' || !BEHAVIOR_IDENTIFIER_RE.test(id)) return null;
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId);
+      if (typeof worldKey === 'string' && worldKey.trim() !== '') {
+        return doc.worlds[worldKey]?.[id] ?? null;
+      }
+      for (const bucket of Object.values(doc.worlds)) {
+        if (bucket[id]) return bucket[id]!;
+      }
+      return null;
+    });
+  }
+
+  async save(
+    entityId: string,
+    spec: BlueprintSpec,
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly spec: BlueprintSpec;
+        readonly overlappingBlueprints?: readonly {
+          readonly id: string;
+          readonly label: string;
+          readonly status: BlueprintStatus;
+        }[];
+      }
+    | { readonly ok: false; readonly error: string }
+  > {
+    assertValidIdentifier(entityId, 'entityId');
+    assertValidIdentifier(spec.id, 'id');
+    if (!isSafeWorldKey(spec.worldKey)) {
+      return { ok: false, error: '非法 worldKey' };
+    }
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId, { strict: true });
+      const bucket: Readonly<Record<string, BlueprintSpec>> = doc.worlds[spec.worldKey] ?? Object.create(null);
+      const existing = bucket[spec.id];
+      if (!existing && Object.keys(bucket).length >= MAX_BLUEPRINTS_PER_WORLD) {
+        return {
+          ok: false,
+          error: `当前世界蓝图数已达上限（${MAX_BLUEPRINTS_PER_WORLD} 张），请先 delete 淘汰不再需要的旧蓝图`,
+        };
+      }
+      const overlappingBlueprints: {
+        readonly id: string;
+        readonly label: string;
+        readonly status: BlueprintStatus;
+      }[] = [];
+      for (const other of Object.values(bucket)) {
+        if (other.id === spec.id || other.status === 'demolished') continue;
+        const overlaps =
+          spec.bounds.min.x <= other.bounds.max.x &&
+          spec.bounds.max.x >= other.bounds.min.x &&
+          spec.bounds.min.y <= other.bounds.max.y &&
+          spec.bounds.max.y >= other.bounds.min.y &&
+          spec.bounds.min.z <= other.bounds.max.z &&
+          spec.bounds.max.z >= other.bounds.min.z;
+        if (overlaps) {
+          overlappingBlueprints.push({ id: other.id, label: other.label, status: other.status });
+        }
+      }
+      const nextSpec: BlueprintSpec = {
+        ...spec,
+        createdAt: existing?.createdAt ?? spec.createdAt,
+        updatedAt: spec.updatedAt,
+      };
+      doc.worlds[spec.worldKey] = { ...bucket, [spec.id]: nextSpec };
+      await this.#writeDoc(entityId, doc);
+      return {
+        ok: true,
+        spec: nextSpec,
+        ...(overlappingBlueprints.length > 0 ? { overlappingBlueprints } : {}),
+      };
+    });
+  }
+
+  async updateIntegrity(
+    entityId: string,
+    id: string,
+    worldKey: string,
+    summary: BlueprintIntegritySummary,
+    status: BlueprintStatus,
+    markCompleted = false,
+  ): Promise<BlueprintSpec | null> {
+    assertValidIdentifier(entityId, 'entityId');
+    if (!BEHAVIOR_IDENTIFIER_RE.test(id) || !isSafeWorldKey(worldKey)) return null;
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId, { strict: true });
+      const bucket = doc.worlds[worldKey];
+      const existing = bucket?.[id];
+      if (!existing) return null;
+      const canMarkCompleted = summary.state !== 'unloaded' && (markCompleted || status === 'completed');
+      const next: BlueprintSpec = {
+        ...existing,
+        status,
+        everCompleted: existing.everCompleted || canMarkCompleted,
+        updatedAt: summary.checkedAt,
+        lastIntegrity: summary,
+      };
+      doc.worlds[worldKey] = { ...bucket, [id]: next };
+      await this.#writeDoc(entityId, doc);
+      return next;
+    });
+  }
+
+  async remove(
+    entityId: string,
+    id: string,
+    worldKey?: string,
+  ): Promise<{ readonly ok: true; readonly removed: boolean }> {
+    assertValidIdentifier(entityId, 'entityId');
+    if (typeof id !== 'string' || !BEHAVIOR_IDENTIFIER_RE.test(id)) {
+      return { ok: true, removed: false };
+    }
+    return await this.#withLock(entityId, async () => {
+      const doc = await this.#readDoc(entityId, { strict: true });
+      let removed = false;
+      if (typeof worldKey === 'string' && worldKey.trim() !== '') {
+        if (!isSafeWorldKey(worldKey)) {
+          return { ok: true, removed: false };
+        }
+        const bucket = doc.worlds[worldKey];
+        if (bucket && bucket[id]) {
+          delete bucket[id];
+          removed = true;
+        }
+      } else {
+        for (const bucket of Object.values(doc.worlds)) {
+          if (bucket[id]) {
+            delete bucket[id];
+            removed = true;
+          }
+        }
+      }
+      if (removed) {
+        await this.#writeDoc(entityId, doc);
+      }
+      return { ok: true, removed };
+    });
+  }
+
+  #filePath(entityId: string): string {
+    const entitiesDir = join(this.#dataDir!, 'entities');
+    return assertContainedPath(entitiesDir, join(entitiesDir, entityId, 'mc-blueprints.json'));
+  }
+
+  async #readDoc(
+    entityId: string,
+    options?: { readonly strict?: boolean },
+  ): Promise<StoredBlueprintDocument> {
+    const makeEmptyDoc = (): StoredBlueprintDocument => ({
+      version: 1,
+      worlds: Object.create(null) as Record<string, Record<string, BlueprintSpec>>,
+    });
+    if (this.#dataDir === null) {
+      return this.#memoryDocs.get(entityId) ?? makeEmptyDoc();
+    }
+    let raw: string;
+    try {
+      raw = await readFile(this.#filePath(entityId), 'utf8');
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ENOENT') return makeEmptyDoc();
+      if (options?.strict === true) throw err;
+      return makeEmptyDoc();
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<StoredBlueprintDocument>;
+      if (parsed && typeof parsed === 'object' && parsed.worlds && typeof parsed.worlds === 'object') {
+        const safeWorlds = Object.create(null) as Record<string, Record<string, BlueprintSpec>>;
+        for (const [k, v] of Object.entries(parsed.worlds)) {
+          if (!isSafeWorldKey(k) || !v || typeof v !== 'object') continue;
+          safeWorlds[k] = v;
+        }
+        return {
+          version: typeof parsed.version === 'number' ? parsed.version : 1,
+          worlds: safeWorlds,
+        };
+      }
+      if (options?.strict === true) {
+        throw new Error(`Invalid blueprint manifest structure for entity "${entityId}".`);
+      }
+    } catch (err) {
+      if (options?.strict === true) throw err;
+    }
+    return makeEmptyDoc();
+  }
+
+  async #writeDoc(entityId: string, doc: StoredBlueprintDocument): Promise<void> {
+    if (this.#dataDir === null) {
+      this.#memoryDocs.set(entityId, doc);
+      return;
+    }
+    await atomicWriteFile(this.#filePath(entityId), `${JSON.stringify(doc, null, 2)}\n`);
+  }
+
+  async #withLock<T>(entityId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.#locks.get(entityId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((res) => {
+      release = res;
+    });
+    const chained = prev.then(() => next);
+    this.#locks.set(entityId, chained);
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.#locks.get(entityId) === chained) {
+        this.#locks.delete(entityId);
+      }
+    }
+  }
+}
+
+export function serializeJsonSafe<T>(value: T): Json {
+  return JSON.parse(JSON.stringify(value)) as Json;
+}
