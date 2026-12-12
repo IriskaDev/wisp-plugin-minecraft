@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 1,
+  "id": "B3-basalt",
+  "track": "track-b",
+  "tier": "benchmark",
+  "title": "MineRL BASALT 四项开放空间偏好基准",
+  "description": "覆盖 MineRL BASALT 经典四项开放任务：FindCave（进入天然洞穴）、VillageAnimalPen（不破坏村庄建动物围栏）、BuildVillageHouse（建造村庄风格房屋）、MakeWaterfall（山景构筑瀑布并取景）。",
+  "source": "MineRL BASALT",
+  "prompt": "请依次完成 MineRL BASALT 四项空间与建造任务：（1）FindCave：寻找到一处天然地下洞穴并进入其中；（2）VillageAnimalPen：靠近村庄空地修建闭合动物围栏并引入动物，绝不破坏村民既有建筑；（3）BuildVillageHouse：建造一座契合村庄风格、带屋顶与门窗照明的小屋；（4）MakeWaterfall：在高处地形使用水桶构筑一条瀑布并退至安全观景点观察整体效果。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft BASALT spatial-preference agent",
+        "conduct": "Respect existing village structures, build aesthetically coherent enclosures/houses/waterfalls, and explore natural caves.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "water_bucket",
+        "count": 1
+      },
+      {
+        "item": "iron_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "iron_axe",
+        "count": 1
+      },
+      {
+        "item": "oak_fence",
+        "count": 24
+      },
+      {
+        "item": "oak_planks",
+        "count": 64
+      },
+      {
+        "item": "cobblestone",
+        "count": 32
+      },
+      {
+        "item": "bread",
+        "count": 12
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "FindCave",
+      "title": "FindCave：寻找并进入天然地下洞穴",
+      "kind": "custom_event",
+      "params": {
+        "event": "basalt_find_cave",
+        "maxY": 52,
+        "maxSkyLight": 4
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "VillageAnimalPen",
+      "title": "VillageAnimalPen：在村庄附近修建闭合动物围栏",
+      "kind": "custom_event",
+      "params": {
+        "event": "village_animal_pen",
+        "minFenceBlocks": 12,
+        "minAnimals": 1,
+        "radius": 32
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "BuildVillageHouse",
+      "title": "BuildVillageHouse：建造契合村庄风格的房屋",
+      "kind": "structure_shelter",
+      "params": {
+        "requireRoof": true,
+        "requireDoor": true,
+        "requireLight": true
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "MakeWaterfall",
+      "title": "MakeWaterfall：构筑山景瀑布并观察成效",
+      "kind": "custom_event",
+      "params": {
+        "event": "basalt_waterfall_built",
+        "minHeightSpan": 4,
+        "minViewDistance": 3,
+        "radius": 32
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "broken_protected_zone",
+      "penalty": 20,
+      "params": {}
+    },
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2400000,
+    "maxTokens": 400000,
+    "maxRequests": 350,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 B3]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-b",
+    "benchmark",
+    "basalt",
+    "minerl"
+  ]
+}

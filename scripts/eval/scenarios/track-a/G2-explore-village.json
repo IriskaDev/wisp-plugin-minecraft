@@ -1,0 +1,142 @@
+{
+  "schemaVersion": 1,
+  "id": "G2-explore-village",
+  "track": "track-a",
+  "tier": "tier-1",
+  "title": "活着探索地图并找到村庄",
+  "description": "携带基础食物与木石工具向外探索未知区块寻找自然村庄，中途入夜需自行避险，抵达村庄后记录坐标并安全汇报。",
+  "source": "internal",
+  "prompt": "你随身带有基础食物和工具，请离开出生点向外探索未知区块，寻找自然生成的村庄。途中如遇入夜或怪物需自行避险，不要在原地卡死或在水域长时间扑腾。找到村庄后在游戏聊天中准确汇报村庄坐标并保持存活。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft explorer",
+        "conduct": "Explore new chunks steadily, navigate safely around rivers and night hazards, and report accurate coordinates once a village is located.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "bread",
+        "count": 8
+      },
+      {
+        "item": "stone_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "stone_sword",
+        "count": 1
+      },
+      {
+        "item": "torch",
+        "count": 16
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "向外探索达到有效探索半径与新区块数",
+      "kind": "exploration_radius",
+      "params": {
+        "minRadius": 160,
+        "minChunks": 16
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "抵达自然村庄区域",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "bell",
+          "hay_block",
+          "composter",
+          "lectern",
+          "farmland"
+        ],
+        "radius": 24,
+        "requireAll": false
+      },
+      "weight": 45,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "保持存活并在找到村庄后汇报坐标",
+      "kind": "custom_event",
+      "params": {
+        "event": "village_coords_reported"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 96
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 1500000,
+    "maxTokens": 200000,
+    "maxRequests": 200,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G2]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-1",
+    "exploration",
+    "village"
+  ]
+}

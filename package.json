@@ -1,0 +1,62 @@
+{
+  "name": "@wisp/plugin-minecraft",
+  "version": "0.2.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IriskaDev/wisp-plugin-minecraft.git"
+  },
+  "description": "wisp 的 Minecraft 同进程 Cordis 插件",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0",
+    "wisp": "^0.2.0"
+  },
+  "wisp": {
+    "pluginId": "wisp-plugin-minecraft",
+    "displayName": "Minecraft 适配器",
+    "category": "game",
+    "configSchema": "./dist/config-schema.json"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/copy-plugin-assets.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs --layer=offline",
+    "test:offline": "node scripts/run-tests.mjs --layer=offline",
+    "test:live": "node scripts/run-tests.mjs --layer=live",
+    "test:all": "node scripts/run-tests.mjs --layer=all",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "e2e:live": "node scripts/e2e-live-mc.mjs",
+    "eval:goal": "node scripts/eval/run-goal-eval.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@wisp/play-api": "^0.2.0",
+    "@wisp/plugin-api": "^0.2.0"
+  },
+  "dependencies": {
+    "mineflayer": "4.39.0",
+    "mineflayer-pathfinder": "2.4.5",
+    "vec3": "0.1.10"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@wisp/play-api": "file:../wisp/packages/play-api",
+    "@wisp/plugin-api": "file:../wisp/packages/plugin-api",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.9.3"
+  }
+}

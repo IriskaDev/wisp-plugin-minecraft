@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "id": "B4-mindcraft-compat",
+  "track": "track-b",
+  "tier": "benchmark",
+  "title": "MINDCraft / MineCollab 任务卡兼容综合基准",
+  "description": "对标 MINDCraft / MineCollab JSON 任务卡标准，综合检验 Crafting（工作台与熔炉制作）、Cooking（熟食烧炼）与 Construction（基础庇护所建造）三类核心任务能力。",
+  "source": "MINDCraft / MineCollab",
+  "prompt": "请完成以下综合任务卡目标：（1）Crafting：利用随身原木合成工作台并制作熔炉（或储备工作台与熔炉）；（2）Cooking：放置熔炉并用煤炭将生牛肉烧炼成至少 2 份熟牛肉；（3）Construction：在附近搭建一座带屋顶的基础木石庇护所。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft MINDCraft/MineCollab benchmark agent",
+        "conduct": "Execute crafting, cooking, and construction task objectives cleanly and deterministically.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "oak_log",
+        "count": 8
+      },
+      {
+        "item": "cobblestone",
+        "count": 16
+      },
+      {
+        "item": "raw_beef",
+        "count": 4
+      },
+      {
+        "item": "coal",
+        "count": 8
+      },
+      {
+        "item": "stone_pickaxe",
+        "count": 1
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "Crafting：工作台与熔炉就位",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "radius": 20,
+        "requireAll": true
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "Cooking：烧炼熟牛肉（cooked_beef >= 2）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "cooked_beef",
+            "count": 2
+          }
+        ],
+        "item": "cooked_beef",
+        "count": 2,
+        "mode": "all"
+      },
+      "weight": 35,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "Construction：建成带屋顶基础庇护所",
+      "kind": "structure_shelter",
+      "params": {
+        "requireRoof": true,
+        "requireLight": false
+      },
+      "weight": 35,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 1,
+        "radius": 48
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 1200000,
+    "maxTokens": 200000,
+    "maxRequests": 200,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 B4]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-b",
+    "benchmark",
+    "mindcraft",
+    "minecollab"
+  ]
+}

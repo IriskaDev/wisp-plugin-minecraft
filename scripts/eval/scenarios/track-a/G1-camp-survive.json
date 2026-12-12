@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "id": "G1-camp-survive",
+  "track": "track-a",
+  "tier": "tier-1",
+  "title": "生存数日并建基础营地",
+  "description": "空手或携带少量补给降落主世界，采集木石制作工具，搭建封闭可过夜庇护所并备齐工作台、熔炉、箱子与床，安全跨越至少 2 个 MC 昼夜。",
+  "source": "internal",
+  "prompt": "你刚来到主世界，请独立收集木材和石头并制作木/石制工具；在安全平地或山体旁搭建一座封闭、带门和照明的可过夜庇护所，在庇护所内备齐工作台、熔炉、箱子和床，并安全存活至少 2 个完整的昼夜。尽量避免死亡，砍树时不要留下大片浮空树干，也不要在野外遗弃多余的工作台或熔炉。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft survival partner",
+        "conduct": "Gather resources cleanly, build a proper shelter with utility blocks inside, and survive nights safely.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "bread",
+        "count": 4
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "采木并制作石镐等基础工具",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "stone_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "stone_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "营地工作台与熔炉就位",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "radius": 16,
+        "requireAll": true
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2b",
+      "title": "营地床铺或储物箱就位",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "chest",
+          "*_bed"
+        ],
+        "radius": 16,
+        "requireAll": false
+      },
+      "weight": 10,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "搭建封闭可过夜庇护所",
+      "kind": "structure_shelter",
+      "params": {
+        "requireRoof": true,
+        "requireDoor": true,
+        "requireLight": true
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "安全存活跨越至少 2 个昼夜",
+      "kind": "entity_alive_nights",
+      "params": {
+        "nights": 2
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 10,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 10,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 1,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2400000,
+    "maxTokens": 300000,
+    "maxRequests": 250,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G1]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-1",
+    "survival",
+    "shelter"
+  ]
+}

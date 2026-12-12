@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 1,
+  "id": "B2-voyager-techtree",
+  "track": "track-b",
+  "tier": "benchmark",
+  "title": "Voyager / Odyssey 开放科技树与探索基准",
+  "description": "对标 Voyager 与 Odyssey 开放式科技树基准，考察无人工脚本提示下从木镐到石镐、铁镐、钻石镐的科技阶跃及区块/生物群系探索广度。",
+  "source": "Voyager / Odyssey",
+  "prompt": "请在无任何固定剧本指导的情况下自主探索主世界，持续解锁工具科技树（木镐 → 石镐 → 铁镐，条件允许进一步冲刺钻石镐），并积极向外探索新区块与多样化物品。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft open-ended techtree explorer",
+        "conduct": "Autonomously climb the tool tech tree from wooden_pickaxe to iron_pickaxe/diamond_pickaxe while exploring broadly.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "科技树 1：木镐（wooden_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "wooden_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "wooden_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "科技树 2：石镐（stone_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "stone_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "stone_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "科技树 3：铁镐（iron_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "iron_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "iron_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "科技树 4：钻石镐（diamond_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "diamond_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "diamond_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 20,
+      "optional": true,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M5",
+      "title": "探索广度与新区块覆盖达标",
+      "kind": "exploration_radius",
+      "params": {
+        "minRadius": 128,
+        "minChunks": 20
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2400000,
+    "maxTokens": 400000,
+    "maxRequests": 350,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 B2]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-b",
+    "benchmark",
+    "voyager",
+    "odyssey",
+    "techtree"
+  ]
+}

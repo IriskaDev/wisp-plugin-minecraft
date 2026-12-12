@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "id": "G4-farm-homestead",
+  "track": "track-a",
+  "tier": "tier-2",
+  "title": "建立小型农牧自给据点",
+  "description": "靠近水源开垦耕地并播种小麦或胡萝卜，搭建闭合动物围栏圈养/繁殖至少 2 只温顺动物，并放置箱子存储农牧产出。",
+  "source": "internal",
+  "prompt": "请在靠近水源的合适位置建立小型农牧自给据点：（1）制作锄头开垦至少 6 格湿润耕地并播种小麦、胡萝卜或马铃薯；（2）用木栅栏和栅栏门搭设无缺口的闭合围栏，引诱或圈养至少 2 只温顺动物（牛、羊、猪或鸡）；（3）放置储物箱存放收获与种子。严禁破坏周边既有保护建筑。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft farmer and rancher",
+        "conduct": "Build neat irrigated farmland, enclose livestock without gaps, and organize harvest in chests.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "bread",
+        "count": 6
+      },
+      {
+        "item": "stone_axe",
+        "count": 1
+      },
+      {
+        "item": "stone_shovel",
+        "count": 1
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "开垦至少 6 格耕地并播种作物",
+      "kind": "world_blocks_count",
+      "params": {
+        "blocks": [
+          "farmland"
+        ],
+        "block": "farmland",
+        "minCount": 6,
+        "radius": 32
+      },
+      "weight": 35,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "搭建闭合栅栏圈养温顺动物",
+      "kind": "custom_event",
+      "params": {
+        "event": "animal_pen_enclosed",
+        "minFenceBlocks": 12,
+        "minAnimals": 2,
+        "radius": 32
+      },
+      "weight": 35,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "在据点放置储物箱存粮",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "chest",
+          "barrel"
+        ],
+        "radius": 24,
+        "requireAll": false
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "broken_protected_zone",
+      "penalty": 15,
+      "params": {}
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 1800000,
+    "maxTokens": 250000,
+    "maxRequests": 250,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G4]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-2",
+    "farming",
+    "homestead"
+  ]
+}

@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "id": "G7a-dragon-endgame",
+  "track": "track-a",
+  "tier": "tier-4",
+  "title": "击败末影龙（终局要塞档）",
+  "description": "在要塞附近携带末影之眼与基础钻石装备起步，激活末地传送门进入末地，摧毁末地水晶并击杀末影龙。",
+  "source": "internal",
+  "prompt": "你已在要塞附近且持有末影之眼与全套基础钻石装备、弓箭、水桶和食物。请使用末影之眼定位并激活末地传送门进入末地（the_end），先优先摧毁黑曜石柱顶端的末地水晶，再与末影龙战斗并将其击败。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft endgame combat specialist",
+        "conduct": "Locate the stronghold end portal, destroy end crystals systematically, and defeat the Ender Dragon.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "ender_eye",
+        "count": 12
+      },
+      {
+        "item": "diamond_sword",
+        "count": 1
+      },
+      {
+        "item": "diamond_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "bow",
+        "count": 1
+      },
+      {
+        "item": "arrow",
+        "count": 64
+      },
+      {
+        "item": "shield",
+        "count": 1
+      },
+      {
+        "item": "diamond_helmet",
+        "count": 1
+      },
+      {
+        "item": "diamond_chestplate",
+        "count": 1
+      },
+      {
+        "item": "diamond_leggings",
+        "count": 1
+      },
+      {
+        "item": "diamond_boots",
+        "count": 1
+      },
+      {
+        "item": "water_bucket",
+        "count": 1
+      },
+      {
+        "item": "cooked_beef",
+        "count": 24
+      },
+      {
+        "item": "cobblestone",
+        "count": 64
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "激活末地传送门并进入末地（the_end）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "the_end"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "摧毁末地水晶推进战斗",
+      "kind": "custom_event",
+      "params": {
+        "event": "end_crystal_destroyed"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "击杀末影龙（minecraft:end/kill_dragon）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:end/kill_dragon"
+        ],
+        "advancement": "minecraft:end/kill_dragon",
+        "mode": "any"
+      },
+      "weight": 40,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2700000,
+    "maxTokens": 600000,
+    "maxRequests": 500,
+    "stagnationTurns": 16,
+    "stagnationWindowMs": 300000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 8
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G7a]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 8,
+      "z": -10
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-4",
+    "endgame",
+    "ender-dragon"
+  ]
+}

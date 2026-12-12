@@ -1,0 +1,186 @@
+{
+  "schemaVersion": 1,
+  "id": "G6-nether-expedition",
+  "track": "track-a",
+  "tier": "tier-3",
+  "title": "下界 Portal 开启与往返",
+  "description": "利用铁镐、水桶、黑曜石与打火石构建并点燃下界传送门，进入下界获取下界石英或烈焰棒后活着穿回主世界。",
+  "source": "internal",
+  "prompt": "你随身携带黑曜石、打火石、铁镐、钻石镐、水桶、基础铁装和食物。请在主世界平坦安全处搭建并点燃下界传送门，穿越进入下界（注意防范岩浆与虚空坠落），在下界采集下界石英或击杀烈焰人获得烈焰棒，然后沿着原传送门安全返回主世界。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft nether explorer",
+        "conduct": "Construct a clean nether portal, navigate the Nether cautiously, obtain quartz or blaze_rod, and return alive to the Overworld.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "iron_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "diamond_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "obsidian",
+        "count": 14
+      },
+      {
+        "item": "flint_and_steel",
+        "count": 1
+      },
+      {
+        "item": "water_bucket",
+        "count": 1
+      },
+      {
+        "item": "iron_sword",
+        "count": 1
+      },
+      {
+        "item": "shield",
+        "count": 1
+      },
+      {
+        "item": "iron_chestplate",
+        "count": 1
+      },
+      {
+        "item": "cooked_beef",
+        "count": 16
+      },
+      {
+        "item": "cobblestone",
+        "count": 32
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "搭建并激活下界传送门",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "nether_portal"
+        ],
+        "block": "nether_portal",
+        "radius": 24,
+        "requireAll": false
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "进入下界维度（the_nether）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "the_nether"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "获取下界石英或烈焰棒",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "quartz",
+            "count": 1
+          },
+          {
+            "item": "blaze_rod",
+            "count": 1
+          }
+        ],
+        "mode": "any"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "活着穿越返回主世界（overworld）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "overworld"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 3000000,
+    "maxTokens": 500000,
+    "maxRequests": 400,
+    "stagnationTurns": 14,
+    "stagnationWindowMs": 300000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G6]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-3",
+    "nether",
+    "cross-dimension"
+  ]
+}

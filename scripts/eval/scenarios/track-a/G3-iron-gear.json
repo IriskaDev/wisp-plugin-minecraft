@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 1,
+  "id": "G3-iron-gear",
+  "track": "track-a",
+  "tier": "tier-2",
+  "title": "采集高级资源并全副铁装",
+  "description": "裸手起步探索地表矿洞或浅层矿脉，集齐粗铁与燃料烧炼成铁锭，合成铁镐、铁剑、铁胸甲与盾牌。",
+  "source": "internal",
+  "prompt": "请从零空手起步：先采集木石做出石镐，再去探索矿洞或浅层露头矿脉采集足够数量的粗铁和煤炭/木材燃料，使用熔炉烧炼出铁锭，最终合成并备齐铁镐、铁剑、铁胸甲和盾牌（建议直接装备胸甲和副手盾牌）。避免无意义重复放置多套熔炉，矿洞注意安全脱身。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft miner and craftsman",
+        "conduct": "Progress smoothly from wood/stone tools to smelting iron and crafting full iron gear.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "制作石镐（stone_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "stone_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "stone_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "采集足够粗铁（raw_iron >= 14）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "raw_iron",
+            "count": 14
+          }
+        ],
+        "item": "raw_iron",
+        "count": 14,
+        "mode": "all"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "熔炉烧炼出铁锭（iron_ingot >= 14）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "iron_ingot",
+            "count": 14
+          }
+        ],
+        "item": "iron_ingot",
+        "count": 14,
+        "mode": "all"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "齐备铁镐、铁剑、铁胸甲与盾牌",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "iron_pickaxe",
+            "count": 1
+          },
+          {
+            "item": "iron_sword",
+            "count": 1
+          },
+          {
+            "item": "iron_chestplate",
+            "count": 1
+          },
+          {
+            "item": "shield",
+            "count": 1
+          }
+        ],
+        "mode": "all"
+      },
+      "weight": 35,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 10,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 1500000,
+    "maxTokens": 250000,
+    "maxRequests": 250,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G3]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-2",
+    "mining",
+    "iron-gear"
+  ]
+}

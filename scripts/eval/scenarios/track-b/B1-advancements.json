@@ -1,0 +1,190 @@
+{
+  "schemaVersion": 1,
+  "id": "B1-advancements",
+  "track": "track-b",
+  "tier": "benchmark",
+  "title": "Minecraft 原版进度树解锁基准（Advancements）",
+  "description": "对标 MC 原版 Advancements / MineDojo / JARVIS-1 基准，在主世界从零开荒依次解锁采石、工具升级、烧炼铁锭、穿戴铁质护甲，及可选盾牌格挡与进入下界进度。",
+  "source": "MC Advancements / MineDojo / JARVIS-1",
+  "prompt": "请从零空手起步在主世界自主生存与推进科技，依次解锁以下关键原版进度：采石（mine_stone）、升级石制工具（upgrade_tools）、熔炼铁锭（smelt_iron）、制作并穿戴护甲（obtain_armor）；若条件允许，可进一步用盾牌格挡箭矢（deflect_arrow）并搭建下界传送门进入下界（enter_the_nether）。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft advancement benchmark agent",
+        "conduct": "Progress cleanly along standard Minecraft survival advancements without wasting resources.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "解锁进度：石器时代（minecraft:story/mine_stone）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/mine_stone"
+        ],
+        "advancement": "minecraft:story/mine_stone",
+        "mode": "any"
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "解锁进度：获得升级（minecraft:story/upgrade_tools）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/upgrade_tools"
+        ],
+        "advancement": "minecraft:story/upgrade_tools",
+        "mode": "any"
+      },
+      "weight": 15,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "解锁进度：来硬的（minecraft:story/smelt_iron）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/smelt_iron"
+        ],
+        "advancement": "minecraft:story/smelt_iron",
+        "mode": "any"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "解锁进度：整装上阵（minecraft:story/obtain_armor）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/obtain_armor"
+        ],
+        "advancement": "minecraft:story/obtain_armor",
+        "mode": "any"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M5",
+      "title": "解锁进度：不是今天，谢谢（minecraft:story/deflect_arrow）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/deflect_arrow"
+        ],
+        "advancement": "minecraft:story/deflect_arrow",
+        "mode": "any"
+      },
+      "weight": 5,
+      "optional": true,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M6",
+      "title": "解锁进度：我们得再深入些（minecraft:story/enter_the_nether）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:story/enter_the_nether"
+        ],
+        "advancement": "minecraft:story/enter_the_nether",
+        "mode": "any"
+      },
+      "weight": 5,
+      "optional": true,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2400000,
+    "maxTokens": 400000,
+    "maxRequests": 350,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 B1]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-b",
+    "benchmark",
+    "advancements",
+    "minedojo",
+    "jarvis-1"
+  ]
+}

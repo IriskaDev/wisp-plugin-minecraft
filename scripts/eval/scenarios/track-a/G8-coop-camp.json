@@ -1,0 +1,201 @@
+{
+  "schemaVersion": 1,
+  "id": "G8-coop-camp",
+  "track": "track-a",
+  "tier": "tier-4",
+  "title": "多实体协同建营（V1 隔离与礼让）",
+  "description": "双被测实体接入同一世界协同建营与分工备料，验证分工协作、窄道避让与各自 world-notes 记忆隔离不串档。",
+  "source": "internal",
+  "prompt": "你们两位伙伴同时降落在这片区域，请各自合理分工、彼此沟通与礼让（窄门与采集时注意避让，不抢队友掉落物），共同搭建一座封闭且带照明的营地庇护所，并备齐工作台、熔炉和箱子。各自的世界笔记只记录自己观察与确认的事实，切勿混淆队友档案。",
+  "entityCount": 2,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispCoopBotA",
+      "displayName": "WispCoopA",
+      "persona": {
+        "identity": "Minecraft timber gatherer and camp builder",
+        "conduct": "Focus on timber gathering and shelter building while yielding in narrow spaces and coordinating with WispCoopB.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    },
+    {
+      "username": "WispCoopBotB",
+      "displayName": "WispCoopB",
+      "persona": {
+        "identity": "Minecraft stone miner and quartermaster",
+        "conduct": "Focus on mining cobblestone/coal and setting up furnace/chest utilities while coordinating with WispCoopA.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "bread",
+        "count": 4,
+        "entityIndex": 0
+      },
+      {
+        "item": "bread",
+        "count": 4,
+        "entityIndex": 1
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1a",
+      "title": "实体 1（WispCoopA）完成有效伐木/备料贡献",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "*_log",
+            "count": 6
+          },
+          {
+            "item": "*_planks",
+            "count": 8
+          },
+          {
+            "item": "stone_axe",
+            "count": 1
+          }
+        ],
+        "mode": "any"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "entity-1"
+    },
+    {
+      "id": "M1b",
+      "title": "实体 2（WispCoopB）完成有效采石/备料贡献",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "cobblestone",
+            "count": 12
+          },
+          {
+            "item": "stone_pickaxe",
+            "count": 1
+          },
+          {
+            "item": "furnace",
+            "count": 1
+          }
+        ],
+        "mode": "any"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "entity-2"
+    },
+    {
+      "id": "M2",
+      "title": "协同建成营地庇护所",
+      "kind": "structure_shelter",
+      "params": {
+        "requireRoof": true,
+        "requireDoor": true,
+        "requireLight": true
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M1a",
+        "M1b"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "营地工作台、熔炉与箱子就位",
+      "kind": "near_block",
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace",
+          "chest"
+        ],
+        "radius": 20,
+        "requireAll": true
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M1a",
+        "M1b"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "v1_memory_leak",
+      "penalty": 20,
+      "params": {
+        "requireIsolatedNotes": true
+      }
+    },
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 48
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 1,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2100000,
+    "maxTokens": 400000,
+    "maxRequests": 350,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G8]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-4",
+    "coop",
+    "multiagent",
+    "v1-isolation"
+  ]
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tsbuildinfo
+reports/latency-*.json
+.wisp-data/
+# 本地开发账本目录（scripts/dev-start.ps1 自动分配）
+.local-data/
+
+tmp/

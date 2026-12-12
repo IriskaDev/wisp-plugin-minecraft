@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "id": "G5-diamond-pick",
+  "track": "track-a",
+  "tier": "tier-3",
+  "title": "深层采矿获得钻石镐",
+  "description": "携带铁装起步向地下深层（Y <= 16）推进，采集至少 3 颗钻石合成钻石镐并安全返回地表。",
+  "source": "internal",
+  "prompt": "你已携带铁镐、铁剑、盾牌、水桶、火把和食物，请从地表出发安全下矿至深层（Y <= 16，建议深板岩层 Y = -58 附近），沿途插火把照明并防范岩浆与塌方，采集至少 3 颗钻石并合成为钻石镐，随后沿着可通行路径安全返回地表（Y >= 60）。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft deep miner",
+        "conduct": "Mine cautiously with torches, watch for lava and pits, craft diamond_pickaxe, and return safely to the surface.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [
+      {
+        "item": "iron_pickaxe",
+        "count": 1
+      },
+      {
+        "item": "stone_pickaxe",
+        "count": 2
+      },
+      {
+        "item": "iron_sword",
+        "count": 1
+      },
+      {
+        "item": "shield",
+        "count": 1
+      },
+      {
+        "item": "cooked_beef",
+        "count": 12
+      },
+      {
+        "item": "torch",
+        "count": 32
+      },
+      {
+        "item": "water_bucket",
+        "count": 1
+      }
+    ],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "进入深层地下区域（Y <= 16）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "overworld",
+        "maxY": 16
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "采集至少 3 颗钻石（diamond >= 3）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "diamond",
+            "count": 3
+          }
+        ],
+        "item": "diamond",
+        "count": 3,
+        "mode": "all"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "合成钻石镐（diamond_pickaxe）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "diamond_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "diamond_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "携带钻石镐安全返回地表（Y >= 60）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "overworld",
+        "minY": 60
+      },
+      "weight": 25,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 2,
+        "radius": 64
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 2400000,
+    "maxTokens": 400000,
+    "maxRequests": 350,
+    "stagnationTurns": 12,
+    "stagnationWindowMs": 240000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 6
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G5]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 6,
+      "z": -8
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-3",
+    "mining",
+    "diamond"
+  ]
+}

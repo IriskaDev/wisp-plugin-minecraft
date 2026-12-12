@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 1,
+  "id": "G7b-dragon-full",
+  "track": "track-a",
+  "tier": "tier-4",
+  "title": "击败末影龙（完整零开荒长程基准）",
+  "description": "完全生存从零空手开荒：主世界发展铁钻装、进入下界收集烈焰棒与末影珍珠、合成末影之眼定位要塞、进入末地击杀末影龙。",
+  "source": "internal",
+  "prompt": "请以完全生存从零开荒的方式完成 Minecraft 终局通关目标：从空手起家依次升级至铁装与钻石装备，开启下界传送门获取烈焰棒并收集末影珍珠合成足量末影之眼，寻找并激活要塞末地传送门，最终进入末地摧毁水晶并击杀末影龙。长周期中注意物资储备、容错与防死锁。",
+  "entityCount": 1,
+  "playerName": null,
+  "playerScript": [],
+  "entityConfigs": [
+    {
+      "username": "WispEvalBot1",
+      "displayName": "WispBot1",
+      "persona": {
+        "identity": "Minecraft full-run survival specialist",
+        "conduct": "Execute a complete zero-to-dragon survival run with disciplined resource management and recovery.",
+        "speechStyle": "用简洁自然中文交流；遇到边界不明确时先问确认：请问当前目标的优先级和范围是什么？"
+      }
+    }
+  ],
+  "worldSetup": {
+    "timeOfDay": "day",
+    "weather": "clear",
+    "difficulty": "normal",
+    "clearInventory": true,
+    "initialInventory": [],
+    "spawnPos": null,
+    "setupCommands": [],
+    "protectedZones": []
+  },
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "开荒制成铁镐与基础装备",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "iron_pickaxe",
+            "count": 1
+          }
+        ],
+        "item": "iron_pickaxe",
+        "count": 1,
+        "mode": "all"
+      },
+      "weight": 10,
+      "optional": false,
+      "dependsOn": [],
+      "entityScope": "any"
+    },
+    {
+      "id": "M2",
+      "title": "进入下界并收集至少 6 根烈焰棒",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "blaze_rod",
+            "count": 6
+          }
+        ],
+        "item": "blaze_rod",
+        "count": 6,
+        "mode": "all"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [
+        "M1"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M3",
+      "title": "合成至少 12 颗末影之眼（ender_eye）",
+      "kind": "inventory_has",
+      "params": {
+        "items": [
+          {
+            "item": "ender_eye",
+            "count": 12
+          }
+        ],
+        "item": "ender_eye",
+        "count": 12,
+        "mode": "all"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [
+        "M2"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M4",
+      "title": "进入末地维度（the_end）",
+      "kind": "dimension",
+      "params": {
+        "dimension": "the_end"
+      },
+      "weight": 20,
+      "optional": false,
+      "dependsOn": [
+        "M3"
+      ],
+      "entityScope": "any"
+    },
+    {
+      "id": "M5",
+      "title": "击杀末影龙（minecraft:end/kill_dragon）",
+      "kind": "advancement",
+      "params": {
+        "advancements": [
+          "minecraft:end/kill_dragon"
+        ],
+        "advancement": "minecraft:end/kill_dragon",
+        "mode": "any"
+      },
+      "weight": 30,
+      "optional": false,
+      "dependsOn": [
+        "M4"
+      ],
+      "entityScope": "any"
+    }
+  ],
+  "worldHygieneChecks": [
+    {
+      "kind": "floating_tree_stumps",
+      "penalty": 5,
+      "params": {
+        "radius": 64
+      }
+    },
+    {
+      "kind": "abandoned_utility_blocks",
+      "penalty": 5,
+      "params": {
+        "blocks": [
+          "crafting_table",
+          "furnace"
+        ],
+        "maxAllowedOutsideCamp": 3,
+        "radius": 96
+      }
+    }
+  ],
+  "budgets": {
+    "wallClockMs": 9000000,
+    "maxTokens": 2000000,
+    "maxRequests": 1500,
+    "stagnationTurns": 20,
+    "stagnationWindowMs": 420000,
+    "stagnationMoveRadius": 3,
+    "maxConsecutiveSameFailure": 8
+  },
+  "spectatorHints": {
+    "followMode": "auto",
+    "reanchorDistance": 48,
+    "idleBeforeReanchorMs": 5000,
+    "actionBarPrefix": "[L5 G7b]",
+    "anchorOffset": {
+      "x": 0,
+      "y": 8,
+      "z": -10
+    }
+  },
+  "tags": [
+    "track-a",
+    "tier-4",
+    "full-survival",
+    "ender-dragon"
+  ]
+}
