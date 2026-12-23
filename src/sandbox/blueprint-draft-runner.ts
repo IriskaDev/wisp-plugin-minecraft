@@ -5,18 +5,13 @@
 import { Worker } from 'node:worker_threads';
 import type { BlueprintDraftWorkerOutput } from './blueprint-draft-worker.js';
 
-const MAX_INPUT_JSON_BYTES = 524_288;
-const DEFAULT_TIMEOUT_MS = 2_000;
-const MIN_TIMEOUT_MS = 50;
-const MAX_TIMEOUT_MS = 4_000;
-const MAX_CONCURRENT_DRAFT_WORKERS = 4;
-
-let activeWorkers = 0;
-
 export interface RunBlueprintDraftJsInput {
   readonly code: string;
   readonly input?: Record<string, unknown>;
-  readonly timeoutMs?: number;
+  /** 可选超时（毫秒）；省略 / `null` / `<= 0` 表示后台 Worker 线程不限时运行。 */
+  readonly timeoutMs?: number | null;
+  /** 可选外部中止信号（取消设计或关机时立即终止 Worker 线程）。 */
+  readonly signal?: AbortSignal;
   /**
    * 可选脚本字符数上限。省略 / `0` / 负数表示不限制；
    * 仅显式有限正数时拦截。
@@ -35,11 +30,11 @@ export interface RunBlueprintDraftJsResult {
   readonly error?: string;
 }
 
-function clampTimeoutMs(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-    return DEFAULT_TIMEOUT_MS;
+function resolveOptionalTimeoutMs(raw: number | null | undefined): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return null;
   }
-  return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, Math.floor(raw)));
+  return Math.max(50, Math.floor(raw));
 }
 
 function errorResult(error: string, elapsedMs = 0): RunBlueprintDraftJsResult {
@@ -80,28 +75,31 @@ export async function runBlueprintDraftJs(
         `input 无法序列化为 JSON: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    if (Buffer.byteLength(inputJson, 'utf8') > MAX_INPUT_JSON_BYTES) {
-      return errorResult(`input 序列化体积超过 ${String(MAX_INPUT_JSON_BYTES)} 字节上限`);
-    }
   }
 
-  if (activeWorkers >= MAX_CONCURRENT_DRAFT_WORKERS) {
-    return errorResult('当前蓝图计算并发已达上限，请稍后重试');
+  if (args.signal?.aborted) {
+    return errorResult('蓝图计算已取消', Date.now() - startMs);
   }
 
-  const timeoutMs = clampTimeoutMs(args.timeoutMs);
+  const timeoutMs = resolveOptionalTimeoutMs(args.timeoutMs);
   const workerUrl = new URL('./blueprint-draft-worker.js', import.meta.url);
 
-  activeWorkers += 1;
   return await new Promise<RunBlueprintDraftJsResult>((resolve) => {
     let settled = false;
     let worker: Worker;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
+    const onAbort = (): void => {
+      void worker?.terminate().catch(() => {});
+      finish(errorResult('蓝图计算已取消', Date.now() - startMs));
+    };
+
     const finish = (out: RunBlueprintDraftJsResult): void => {
       if (settled) return;
       settled = true;
-      activeWorkers = Math.max(0, activeWorkers - 1);
+      if (args.signal !== undefined) {
+        args.signal.removeEventListener('abort', onAbort);
+      }
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
         killTimer = undefined;
@@ -111,14 +109,9 @@ export async function runBlueprintDraftJs(
 
     try {
       worker = new Worker(workerUrl, {
-        workerData: { code, inputJson, timeoutMs },
+        workerData: { code, inputJson, ...(timeoutMs !== null ? { timeoutMs } : {}) },
         env: {},
         execArgv: [],
-        resourceLimits: {
-          maxOldGenerationSizeMb: 64,
-          maxYoungGenerationSizeMb: 16,
-          codeRangeSizeMb: 16,
-        },
       });
     } catch (err) {
       finish(
@@ -130,16 +123,26 @@ export async function runBlueprintDraftJs(
       return;
     }
 
-    killTimer = setTimeout(() => {
-      void worker.terminate().catch(() => {});
-      finish(
-        errorResult(
-          `蓝图计算超时（超过 ${String(timeoutMs)}ms），请检查是否存在死循环`,
-          Date.now() - startMs,
-        ),
-      );
-    }, timeoutMs + 250);
-    killTimer.unref();
+    if (args.signal !== undefined) {
+      if (args.signal.aborted) {
+        onAbort();
+        return;
+      }
+      args.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (timeoutMs !== null) {
+      killTimer = setTimeout(() => {
+        void worker.terminate().catch(() => {});
+        finish(
+          errorResult(
+            `蓝图计算超时（超过 ${String(timeoutMs)}ms），请检查是否存在死循环`,
+            Date.now() - startMs,
+          ),
+        );
+      }, timeoutMs + 250);
+      killTimer.unref();
+    }
 
     worker.once('message', (rawMsg: unknown) => {
       const elapsedMs = Date.now() - startMs;

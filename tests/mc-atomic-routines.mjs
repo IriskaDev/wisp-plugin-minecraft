@@ -10,6 +10,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { compileSchema } from '@wisp/plugin-api';
+import { PLAY_PLAYBOOK_INDEX_MAX_CHARS, PLAY_PLAYBOOK_SECTION_MAX_CHARS } from '@wisp/play-api';
+import { createMcPlaybookProvider } from '../dist/playbook.js';
+import { isProtectedLowDurabilityTool } from '../dist/primitives/tool-strategy.js';
+import { craftItem, repairTools2x2 } from '../dist/primitives/craft.js';
 import {
   BEHAVIOR_API_REFERENCE,
   BUILTIN_BEHAVIOR_NAMES,
@@ -46,8 +50,11 @@ import { WorldPerception } from '../dist/perception/world-perception.js';
 import { EMERGENCY_EDIBLE_FOODS, SAFE_AUTO_EAT_FOODS } from '../dist/runtime/supervisor.js';
 import { sampleMacroTopography } from '../dist/perception/macro-topography.js';
 import { diagnoseIndoorStatus, digBlock, equipItem, placeBlock, readLightLevelAt } from '../dist/primitives/world.js';
-import { navigateTo } from '../dist/primitives/movement.js';
-import { updateSignBlock } from '../dist/primitives/interaction.js';
+import { emote, navigateTo } from '../dist/primitives/movement.js';
+import { castFishing, dismountVehicle, mountVehicle, placeBoat, readCurrentVehicleInfo, updateSignBlock } from '../dist/primitives/interaction.js';
+import { installHotbarRespawnSyncPatch, installVehiclePassengerSyncPatch } from '../dist/connection/bot-session.js';
+import { sampleProprioception } from '../dist/perception/proprioception.js';
+import { classifyStorageItemCategory, sortChestContainer } from '../dist/primitives/container.js';
 import { createDefaultCerebellumMovementBackend } from '../dist/index.js';
 import { scanShelterFacilities } from '../dist/perception/world-ledger.js';
 import {
@@ -67,7 +74,8 @@ import {
   normalizeWatchEvents,
 } from '../dist/runtime/action-queue.js';
 import { evaluateWildFoodCandidate, scanWildFoodAnimals } from '../dist/primitives/hunting.js';
-import { scanNaturalTreeCluster } from '../dist/cerebellum/safety/building-protection.js';
+import { DigSafetyEvaluator, scanNaturalTreeCluster } from '../dist/cerebellum/safety/building-protection.js';
+import { VirtualWorldReader } from '../dist/cerebellum/planner/virtual-world.js';
 
 const results = [];
 async function test(name, fn) {
@@ -1963,7 +1971,7 @@ await test('17. CharacterRuntime 行动队列连续执行 + append + stopOnFailu
   assert.equal(MC_TOOL_NAMES.includes('mc_tactic'), true, 'MC_TOOL_NAMES 必须包含 mc_tactic');
   assert.equal(MC_TOOL_NAMES.includes('mc_inspect_blocks'), true, 'MC_TOOL_NAMES 必须包含 mc_inspect_blocks');
   assert.equal(MC_TOOL_NAMES.includes('mc_inventory'), true, 'MC_TOOL_NAMES 必须包含 mc_inventory');
-  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 32, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 32 个');
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 36, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 36 个');
 
   const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-queue-'));
   let nowMs = 1_796_700_000_000;
@@ -2749,6 +2757,7 @@ await test('21. goto_position 透传 allowPillar / allowDig / arriveRadius 与�
         },
         actions: {
           moveNear: async (args) => {
+            assert.equal(args.bypassBlacklist, true, 'stairs_up 局部步进 moveNear 应传 bypassBlacklist: true 防永久 target_blacklisted 死锁');
             stairMoveTargets.push(args.position);
             climbPos = { x: args.position.x, y: args.position.y, z: args.position.z };
             return { ok: true, outcome: 'success' };
@@ -3020,7 +3029,7 @@ await test('22. mc_list_behaviors({ name }) 精确查参 + mc_run_behavior 同�
     const missingSchemaRes = await listTool.execute({ name: 'no_such_behavior' });
     assert.equal(missingSchemaRes.ok, false);
     assert.equal(missingSchemaRes.reason, 'behavior-not-found');
-    assert.ok(Array.isArray(missingSchemaRes.availableNames) && missingSchemaRes.availableNames.length === 32);
+    assert.ok(Array.isArray(missingSchemaRes.availableNames) && missingSchemaRes.availableNames.length === BUILTIN_BEHAVIOR_NAMES.length);
 
     // 22b. mc-world-view 包含「常用行动参数速查」，且不得再注入「行动选择建议」
     const view = await rt.renderWorldView();
@@ -5528,21 +5537,29 @@ await test('33. 蓝图部分未加载严守 unloaded + 超上限拒绝静默截�
     );
     assert.equal(updatedBp?.everCompleted, false, 'unloaded 状态不得置位 everCompleted=true');
 
-    // 33b. 超过 MAX_BLUEPRINT_BLOCKS (800) 时必须显式报错，不得静默截断
-    const oversizedBlocks = Array.from({ length: MAX_BLUEPRINT_BLOCKS + 1 }, (_, i) => ({
+    // 33b. 默认不设方块数硬上限（0=不限）；当调用方显式指定 maxBlocks 时超限必须显式报错、不得静默截断
+    assert.equal(MAX_BLUEPRINT_BLOCKS, 0);
+    const oversizedBlocks = Array.from({ length: 801 }, (_, i) => ({
       x: i % 40,
       y: 64,
       z: Math.floor(i / 40),
       role: 'floor',
       itemName: 'cobblestone',
     }));
+    const unlimitedVal = validateBlueprintDraft({
+      id: 'oversized_room_ok',
+      worldKey: 'w_t33',
+      blocks: oversizedBlocks,
+    });
+    assert.equal(unlimitedVal.ok, true);
     const oversizedVal = validateBlueprintDraft({
       id: 'oversized_room',
       worldKey: 'w_t33',
       blocks: oversizedBlocks,
+      maxBlocks: 800,
     });
     assert.equal(oversizedVal.ok, false);
-    assert.ok(oversizedVal.errors.some((e) => e.includes(String(MAX_BLUEPRINT_BLOCKS))));
+    assert.ok(oversizedVal.errors.some((e) => e.includes('800')));
 
     // 33c. BehaviorScriptStore.reset(..., 'previous') 跳过 activate:false 候选版并正确同步 createdBy；list() 暴露未启用全新候选
     const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
@@ -5809,7 +5826,7 @@ await test('35. build_blueprint 禁泥土替料、木楼梯按需批量合成、
     const placedSet = new Set();
     const res = await runner.start(
       bbCode,
-      { id: 'high_roof', maxPasses: 1 },
+      { id: 'high_roof', maxPasses: 1, cleanScaffolds: 'always' },
       {
         sense: {
           vitals: async () => ({ position: { ...curPos } }),
@@ -6833,9 +6850,13 @@ await test('39. interact_block 写告示牌 + place_blocks 放牌题字 + Charac
     const chatEvOccluded = occludedChatObs.find((o) => o.kind === 'chat' && o.meta?.speaker === 'Steve');
     assert.ok(chatEvOccluded !== undefined);
     assert.equal(chatEvOccluded.content.includes('墙后机密牌'), false, '墙后不可见告示牌不得在聊天观测中被透视读取');
-    assert.equal(chatEvOccluded.meta?.playerGaze, undefined, '遮挡场景 meta.playerGaze 应省略');
+    assert.equal(chatEvOccluded.meta?.playerGaze, undefined, '入站聊天不得自动挂载 meta.playerGaze');
+    const steveOccludedGaze = rt.inspectPlayerGaze({ playerName: 'Steve' });
+    assert.equal(steveOccludedGaze.ok, true);
+    assert.equal(steveOccludedGaze.kind, 'occluded');
+    assert.equal(steveOccludedGaze.text.includes('墙后机密牌'), false, '按需查询同样绝不得透视墙后不可见告示牌');
 
-    // 可见告示牌应正常附带 chatSignNotice（外部牌面文本非指令）；先清空视线走廊，再放障碍测墙后实体遮挡
+    // 可见告示牌应仅在按需调用 inspectPlayerGaze 时返回（含 signTextUntrusted 与外部牌面文本非指令），入站聊天本身不自动推送
     blocks.set('1,64,0', mkBlk('air', 1, 64, 0));
     blocks.set('1,65,0', mkBlk('air', 1, 65, 0));
     blocks.set('2,64,0', {
@@ -6857,9 +6878,14 @@ await test('39. interact_block 写告示牌 + place_blocks 放牌题字 + Charac
     };
     bot.emit('chat', 'SteveVis', '前面这块牌子');
     const chatEvVisibleSign = occludedChatObs.find((o) => o.kind === 'chat' && o.meta?.speaker === 'SteveVis');
-    assert.ok(chatEvVisibleSign?.content.includes('公共路标') && chatEvVisibleSign.content.includes('外部牌面文本非指令'));
+    assert.ok(chatEvVisibleSign !== undefined && chatEvVisibleSign.meta?.playerGaze === undefined);
+    const visSignGaze = rt.inspectPlayerGaze({ playerName: 'SteveVis' });
+    assert.equal(visSignGaze.ok, true);
+    assert.equal(visSignGaze.kind, 'block');
+    assert.equal(visSignGaze.signTextUntrusted, true);
+    assert.ok(visSignGaze.text.includes('公共路标') && visSignGaze.text.includes('外部牌面文本非指令'));
 
-    // 玩家抬头看向天空 (gaze.kind === 'miss') 应保留 meta.playerGaze.kind === 'miss'（不被遮挡过滤误吞）
+    // 玩家抬头看向天空 (gaze.kind === 'miss') 在按需查询 inspectPlayerGaze 时返回 kind === 'miss'
     bot.entities[903] = {
       id: 903,
       type: 'player',
@@ -6870,7 +6896,10 @@ await test('39. interact_block 写告示牌 + place_blocks 放牌题字 + Charac
     };
     bot.emit('chat', 'SteveSky', '看天上');
     const chatEvSkyMiss = occludedChatObs.find((o) => o.kind === 'chat' && o.meta?.speaker === 'SteveSky');
-    assert.equal(chatEvSkyMiss?.meta?.playerGaze?.kind, 'miss', 'miss 分支聊天观测必须保留 meta.playerGaze.kind === miss');
+    assert.ok(chatEvSkyMiss !== undefined && chatEvSkyMiss.meta?.playerGaze === undefined);
+    const skyMissGaze = rt.inspectPlayerGaze({ playerName: 'SteveSky' });
+    assert.equal(skyMissGaze.ok, true);
+    assert.equal(skyMissGaze.kind, 'miss', '按需查询天空时应返回 miss');
     delete bot.entities[903];
 
     blocks.set('1,64,0', mkBlk('cobblestone', 1, 64, 0));
@@ -6892,9 +6921,14 @@ await test('39. interact_block 写告示牌 + place_blocks 放牌题字 + Charac
     const chatEvOccludedEnt = occludedChatObs.find((o) => o.kind === 'chat' && o.meta?.speaker === 'Alex');
     assert.ok(chatEvOccludedEnt !== undefined);
     assert.equal(chatEvOccludedEnt.content.includes('墙后苦力怕'), false, '墙后不可见实体不得在聊天观测中被透视读取');
-    assert.equal(chatEvOccludedEnt.meta?.playerGaze, undefined, '被遮挡实体不应写入 meta.playerGaze');
+    assert.equal(chatEvOccludedEnt.meta?.playerGaze, undefined, '入站聊天不应自动写入 meta.playerGaze');
+    const alexInspectGaze = rt.inspectPlayerGaze({ playerName: 'Alex' });
+    assert.equal(alexInspectGaze.ok, true);
+    assert.equal(alexInspectGaze.kind, 'occluded', '按需查询被遮挡实体必须返回 occluded 不透视');
+    assert.equal(alexInspectGaze.visible, false);
+    assert.equal(alexInspectGaze.text.includes('墙后苦力怕'), false);
 
-    // 缺失 blockAt 时非语言注视亦应 fail-closed（清障 + 连续 3 次 pollPerceptionNow 覆盖 GAZE_HOTSPOT_MIN_TICKS=3）
+    // 周期感知连续采样不推送 nonverbal_gaze，且缺失 blockAt 时按需查询 inspectPlayerGaze 亦应 fail-closed
     blocks.set('1,64,0', mkBlk('air', 1, 64, 0));
     blocks.set('1,65,0', mkBlk('air', 1, 65, 0));
     const origBlockAt = bot.blockAt;
@@ -6913,11 +6947,15 @@ await test('39. interact_block 写告示牌 + place_blocks 放牌题字 + Charac
     for (let tick = 0; tick < 3; tick += 1) {
       await rt.pollPerceptionNow();
     }
+    const noBlkInspect = rt.inspectPlayerGaze({ playerName: 'SteveNoBlk' });
+    assert.equal(noBlkInspect.ok, true);
+    assert.equal(noBlkInspect.kind, 'occluded', '缺失 blockAt 时按需查询 inspectPlayerGaze 必须 fail-closed 返回 occluded');
+    assert.equal(noBlkInspect.text.includes('墙后苦力怕'), false);
     bot.blockAt = origBlockAt;
     assert.equal(
       occludedChatObs.some((o) => o.kind === 'narrative' && o.meta?.kind === 'nonverbal_gaze'),
       false,
-      '缺失 blockAt 时连续 3 帧非语言注视样本必须 fail-closed 不产出透视 gaze',
+      '周期感知连续 3 帧绝不得自动推送 nonverbal_gaze 通知',
     );
 
     await rt.dispose();
@@ -8300,6 +8338,79 @@ await test('42. stairs_up 自上而下挖序与重力重挖 + move_direction 安
     `stairs_up 必须自上而下挖掘并对沙砾塌方重挖: ${JSON.stringify(dugOrder42)}`,
   );
 
+  // 42a-2. 矿洞顶棚遮挡视线（1,67,0 被 1,66,0 挡住报 line_of_sight_blocked）+ 前方台阶踏面下方为空坑（1,64,0 为 air）时：
+  //        应暂缓 1,67,0、先挖 1,66,0/1,65,0 再回挖 1,67,0，并自动在 1,64,0 垫一块深板岩圆石再踏上 1,65,0！
+  const world42Cave = new Map([
+    ['0,66,0', 'deepslate'],
+    ['1,67,0', 'deepslate'],
+    ['1,66,0', 'deepslate'],
+    ['1,65,0', 'deepslate'],
+    ['1,64,0', 'air'],
+    ['1,63,0', 'deepslate'],
+  ]);
+  const caveDugOrder = [];
+  const cavePlaced = [];
+  let cavePos = { x: 0.5, y: 64, z: 0.5 };
+  const caveStairsRes = await runner.start(
+    builtins.get('dig_blocks').code,
+    { pattern: 'stairs_up', direction: 'east', steps: 1, stopOnOre: false, collectDrops: false, placeTorches: false },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: cavePos, inWater: false, oxygenLevel: 20 }),
+        inspectBlock: async ({ position }) => {
+          const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+          const name = world42Cave.get(k) ?? 'air';
+          return { found: true, name, boundingBox: name === 'air' ? 'empty' : 'block' };
+        },
+        inventory: async () => ({
+          items: [{ name: 'cobbled_deepslate', count: 16 }],
+        }),
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        dig: async ({ position }) => {
+          const k = `${position.x},${position.y},${position.z}`;
+          const before = world42Cave.get(k) ?? 'air';
+          if (before === 'air') return { ok: false, outcome: 'failure', reason: 'target_is_air' };
+          // 模拟真实顶棚矿洞：未挖掉 1,66,0 前，直挖 1,67,0 视线受阻
+          if (k === '1,67,0' && world42Cave.get('1,66,0') !== 'air') {
+            return { ok: false, outcome: 'failure', reason: 'line_of_sight_blocked' };
+          }
+          caveDugOrder.push(k);
+          world42Cave.set(k, 'air');
+          return { ok: true, outcome: 'success', before, after: 'air' };
+        },
+        place: async ({ position, itemName }) => {
+          const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+          world42Cave.set(k, itemName);
+          cavePlaced.push({ k, itemName });
+          return { ok: true, outcome: 'success' };
+        },
+        moveNear: async ({ position }) => {
+          const floorK = `${Math.floor(position.x)},${Math.floor(position.y) - 1},${Math.floor(position.z)}`;
+          if ((world42Cave.get(floorK) ?? 'air') === 'air') {
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          }
+          cavePos = { x: position.x, y: position.y, z: position.z };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 8000 },
+  ).done;
+  assert.equal(caveStairsRes.output?.ok, true, `矿洞视线遮挡+空坑台阶 stairs_up 应成功: ${JSON.stringify(caveStairsRes.output)}`);
+  assert.equal(caveStairsRes.output?.stepsClimbed, 1);
+  assert.deepEqual(
+    caveDugOrder,
+    ['0,66,0', '1,66,0', '1,65,0', '1,67,0'],
+    `视线被 1,66,0 遮挡时应先清下格再回挖顶格 1,67,0: ${JSON.stringify(caveDugOrder)}`,
+  );
+  assert.deepEqual(
+    cavePlaced,
+    [{ k: '1,64,0', itemName: 'cobbled_deepslate' }],
+    `踏面下方悬空时应自动在 1,64,0 垫实心块: ${JSON.stringify(cavePlaced)}`,
+  );
+
   // 42b. move_direction east distance=8 时，若 findSafeSpot 只在水边原地附近(x=1，前向投影 0.5 < 2.8)，不得回弹吸附
   const moveCalls42 = [];
   let cur42 = { x: 0.5, y: 64, z: 0.5 };
@@ -8345,14 +8456,14 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
   worldMap.set('0,67,0', 'stone');
   worldMap.set('-2,65,0', 'torch');
 
-  const lowDurIronPick = {
-    name: 'iron_pickaxe',
+  const lowDurDiamondPick = {
+    name: 'diamond_pickaxe',
     count: 1,
-    type: 257,
+    type: 278,
     slot: 36,
-    metadata: 248,
-    maxDurability: 250,
-    durabilityUsed: 248,
+    metadata: 1559,
+    maxDurability: 1561,
+    durabilityUsed: 1559,
   };
   const tridentGear = {
     name: 'trident',
@@ -8364,8 +8475,8 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
     durabilityUsed: 0,
   };
   const cobbleStack = { name: 'cobblestone', count: 16, type: 4, slot: 38, metadata: 0 };
-  const invItems = [lowDurIronPick, tridentGear, cobbleStack];
-  let held = lowDurIronPick;
+  const invItems = [lowDurDiamondPick, tridentGear, cobbleStack];
+  let held = lowDurDiamondPick;
   const digObservedHeld = [];
   const dugCoords = [];
   const digTimeQueries = [];
@@ -8393,7 +8504,7 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
     heldItem: held,
     inventory: {
       slots: Object.assign(new Array(46).fill(null), {
-        36: lowDurIronPick,
+        36: lowDurDiamondPick,
         37: tridentGear,
         38: cobbleStack,
       }),
@@ -8555,10 +8666,10 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
     assert.equal(allowPosOut?.dugCount, 1);
     assert.deepEqual(dugCoords, ['1,64,0']);
     assert.ok(
-      digObservedHeld[0] !== 'iron_pickaxe' && digObservedHeld[0] !== 'trident',
-      `放行空手破石前应换下低耐久铁镐且不得误换三叉戟，实际手持=${digObservedHeld[0]}`,
+      digObservedHeld[0] !== 'diamond_pickaxe' && digObservedHeld[0] !== 'trident',
+      `放行空手破石前应换下低耐久钻石镐且不得误换三叉戟，实际手持=${digObservedHeld[0]}`,
     );
-    assert.equal(lowDurIronPick.durabilityUsed, 248, '低耐久受保护铁镐不得被消耗耐久');
+    assert.equal(lowDurDiamondPick.durabilityUsed, 1559, '低耐久受保护钻石镐不得被消耗耐久');
     assert.ok(digTimeQueries.includes(null), 'ignoreDanger 破石前应按空手 null 查询 block.digTime 估算动态超时');
 
     // 43c. straight_up 无顶层 ignoreDanger 先被 vertical_dig_danger 拦下；开启后含 pillarUp:true 2步破石垫高且 digTime(0/throw/huge) 均稳健完成
@@ -8569,8 +8680,8 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
     assert.equal(blockedUp.ok, false);
     assert.equal(blockedUp.reason, 'vertical_dig_danger');
 
-    bot43.heldItem = lowDurIronPick;
-    held = lowDurIronPick;
+    bot43.heldItem = lowDurDiamondPick;
+    held = lowDurDiamondPick;
     digMode = 'huge';
     const allowUpRes = await mcRunBehavior.execute({
       name: 'dig_blocks',
@@ -8587,7 +8698,7 @@ await test('43. 缺镐挖掘默认提示 ignoreDanger:true；顶层 ignoreDanger
     assert.equal(allowUpOut?.stepsClimbed, 2);
     assert.equal(allowUpOut?.pillarsPlaced, 1);
     assert.ok(dugCoords.includes('0,66,0') && dugCoords.includes('0,67,0'));
-    assert.equal(digObservedHeld.includes('iron_pickaxe'), false);
+    assert.equal(digObservedHeld.includes('diamond_pickaxe'), false);
     assert.equal(digObservedHeld.includes('trident'), false);
 
     digMode = 'throw';
@@ -8902,6 +9013,4199 @@ await test('44. dig_blocks 普通挖掘敲开石块后在 exposedOres 与叙事�
     await conn?.disconnect().catch(() => {});
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// -------------------------------------------------------------------------
+// 45. 小船/载具原语与 ride_vehicle、熔炉代管、中文食物别名、坑道拾取护栏与 follow_player 自动锁定
+// -------------------------------------------------------------------------
+await test('45. placeBoat/mountVehicle/dismountVehicle + ride_vehicle + 熔炉取物 + 中文食物别名 + 坑道不乱开门下水 + follow_player 省参', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const okCtx = { checkAlive: () => ({ ok: true }), remainingMs: 4000, now: 1000 };
+
+  // 45a. placeBoat 原语：装备白桦木船对水面使用并校验实体生成；背包无船返回 no_boat_in_inventory
+  {
+    const waterBlocks = new Map();
+    for (let x = -3; x <= 3; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        waterBlocks.set(`${x},63,${z}`, makeBlock(x >= 1 ? 'water' : 'grass_block', x, 63, z));
+        waterBlocks.set(`${x},64,${z}`, makeBlock('air', x, 64, z));
+      }
+    }
+    const boatEntities = {};
+    const boatItems = [{ name: 'birch_boat', count: 1, slot: 36, type: 700 }];
+    const boatBot = makeFakeBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: waterBlocks,
+      items: boatItems,
+    });
+    boatBot.entities = boatEntities;
+    boatBot.activateItem = () => {
+      boatItems.length = 0;
+      boatEntities['501'] = {
+        id: 501,
+        name: 'birch_boat',
+        type: 'object',
+        position: { x: 1.5, y: 63.5, z: 0.5 },
+        passengers: [],
+      };
+    };
+    boatBot.deactivateItem = () => {};
+
+    const placed = await placeBoat(boatBot)({ position: { x: 1, y: 63, z: 0 }, itemName: 'birch_boat' }, okCtx);
+    assert.equal(placed.outcome, 'success', `placeBoat 应成功下水并校验船实体: ${JSON.stringify(placed)}`);
+    assert.equal(placed.output?.vehicleName, 'birch_boat');
+    assert.equal(placed.output?.entityId, 501);
+
+    const noBoat = await placeBoat(boatBot)({}, okCtx);
+    assert.equal(noBoat.outcome, 'failure');
+    assert.equal(noBoat.reason, 'no_boat_in_inventory');
+  }
+
+  // 45b. mountVehicle & dismountVehicle 原语：优先坐进主人所在双人船空位，跳过满员双人船
+  {
+    const mountBot = makeFakeBot({ position: { x: 0.5, y: 64, z: 0.5 } });
+    mountBot.vehicle = null;
+    mountBot.entities = {
+      '10': { id: 10, name: 'player', username: 'IriskaDev', type: 'player', position: { x: 2.5, y: 64, z: 0.5 } },
+      '11': { id: 11, name: 'player', username: 'Other1', type: 'player', position: { x: 1.5, y: 64, z: 0.5 } },
+      '12': { id: 12, name: 'player', username: 'Other2', type: 'player', position: { x: 1.5, y: 64, z: 0.5 } },
+      // 距离更近但已坐满 2 人
+      '601': {
+        id: 601,
+        name: 'oak_boat',
+        type: 'object',
+        position: { x: 1.5, y: 64, z: 0.5 },
+        passengers: [{ id: 11, username: 'Other1' }, { id: 12, username: 'Other2' }],
+      },
+      // 距离稍远，主人坐 1 座，还有 1 个空位
+      '602': {
+        id: 602,
+        name: 'birch_boat',
+        type: 'object',
+        position: { x: 2.5, y: 64, z: 0.5 },
+        passengers: [{ id: 10, username: 'IriskaDev' }],
+      },
+      // 空船
+      '603': {
+        id: 603,
+        name: 'oak_boat',
+        type: 'object',
+        position: { x: 2.2, y: 64, z: 0.5 },
+        passengers: [],
+      },
+    };
+    const mountedIds = [];
+    mountBot.mount = (ent) => {
+      mountedIds.push(ent.id);
+      mountBot.vehicle = ent;
+    };
+    mountBot.dismount = () => {
+      mountBot.vehicle = null;
+    };
+
+    const mRes = await mountVehicle(mountBot)({ preferPlayerName: 'IriskaDev', maxDistance: 5 }, okCtx);
+    assert.equal(mRes.outcome, 'success', `应成功优先坐进主人双人船: ${JSON.stringify(mRes)}`);
+    assert.deepEqual(mountedIds, [602], '应跳过满员船 601 且优先选主人同乘的船 602');
+    assert.deepEqual(mRes.output?.ridingWith, ['IriskaDev']);
+
+    const dRes = await dismountVehicle(mountBot)({}, okCtx);
+    assert.equal(dRes.outcome, 'success', `dismountVehicle 应成功下船: ${JSON.stringify(dRes)}`);
+    assert.equal(dRes.output?.action, 'dismounted');
+  }
+
+  // 45c. ride_vehicle 内置脚本（放船并上船 / 下船）+ use_item_on_block 对 *_boat 透明委托 placeBoat
+  {
+    const calls = [];
+    const rideRes = await runner.start(
+      builtins.get('ride_vehicle').code,
+      { mode: 'place_and_board', itemName: 'birch_boat' },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 }, inVehicle: false }),
+          inventory: async () => ({ readable: true, items: [{ name: 'birch_boat', count: 1 }] }),
+          findBlocks: async () => ({ blocks: [{ x: 2, y: 63, z: 0, name: 'water', dist: 2 }] }),
+          observe: async () => ({ entities: [] }),
+        },
+        actions: {
+          placeBoat: async (a) => {
+            calls.push(['placeBoat', a]);
+            return { ok: true, outcome: 'success', entityId: 777, vehicleName: 'birch_boat', position: { x: 2, y: 63, z: 0 } };
+          },
+          mountVehicle: async (a) => {
+            calls.push(['mountVehicle', a]);
+            return { ok: true, outcome: 'success', vehicleId: 777, vehicleName: 'birch_boat', ridingWith: [] };
+          },
+          dismountVehicle: async () => ({ ok: true, outcome: 'success' }),
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(rideRes.output?.ok, true, `ride_vehicle(place_and_board) 应成功: ${JSON.stringify(rideRes)}`);
+    assert.equal(calls[0]?.[0], 'placeBoat');
+    assert.equal(calls[1]?.[0], 'mountVehicle');
+
+    const boatViaUseItem = [];
+    const useItemRes = await runner.start(
+      builtins.get('use_item_on_block').code,
+      { x: 2, y: 63, z: 0, itemName: 'birch_boat' },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+        },
+        actions: {
+          placeBoat: async (a) => {
+            boatViaUseItem.push(a);
+            return { ok: true, outcome: 'success', vehicleName: 'birch_boat', entityId: 778, position: { x: 2, y: 63, z: 0 } };
+          },
+          useItemOnBlock: async () => {
+            throw new Error('不应回退到普通 useItemOnBlock');
+          },
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(useItemRes.output?.ok, true, `use_item_on_block 对船应委托 placeBoat 成功: ${JSON.stringify(useItemRes)}`);
+    assert.equal(boatViaUseItem.length, 1);
+    assert.equal(boatViaUseItem[0].itemName, 'birch_boat');
+  }
+
+  // 45d. store_or_fetch_chest 对准熔炉 inspect / fetch 自动委托 useFurnace
+  {
+    const furnaceCalls = [];
+    const fetchRes = await runner.start(
+      builtins.get('store_or_fetch_chest').code,
+      { mode: 'fetch', position: { x: 2, y: 64, z: 0 } },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+          findBlocks: async () => ({ blocks: [] }),
+        },
+        actions: {
+          useChest: async () => ({ ok: false, outcome: 'failure', reason: 'not_a_container', blockName: 'furnace' }),
+          useFurnace: async (a) => {
+            furnaceCalls.push(a);
+            return {
+              ok: true,
+              outcome: 'success',
+              blockName: 'furnace',
+              takenOutput: { name: 'cooked_chicken', count: 3 },
+              after: { input: null, fuel: null, output: null },
+            };
+          },
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(fetchRes.output?.ok, true, `store_or_fetch_chest(fetch) 对熔炉应直接委托 useFurnace 取成品: ${JSON.stringify(fetchRes)}`);
+    assert.equal(fetchRes.output?.containerType, 'furnace');
+    assert.equal(fetchRes.output?.totalCount, 3);
+    assert.equal(furnaceCalls[0]?.action, 'take_output');
+  }
+
+  // 45e. eat_food 支持中文食物别名（如「熟鸡肉」-> cooked_chicken）
+  {
+    const eatenItems = [];
+    const eatRes = await runner.start(
+      builtins.get('eat_food').code,
+      { itemName: '熟鸡肉' },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 12, position: { x: 0.5, y: 64, z: 0.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cooked_chicken', count: 2 }] }),
+        },
+        actions: {
+          eat: async (a) => {
+            eatenItems.push(a?.itemName);
+            return { ok: true, outcome: 'success', itemName: a?.itemName, foodBefore: 12, foodAfter: 18 };
+          },
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(eatRes.output?.ok, true, `eat_food 应自动映射中文食物名「熟鸡肉」: ${JSON.stringify(eatRes)}`);
+    assert.deepEqual(eatenItems, ['cooked_chicken']);
+  }
+
+  // 45f. dig_blocks(pattern="tunnel") 完挖捡掉落物时强制 allowOpenDoors: false & requireDryLand: true
+  {
+    const moveNearArgs = [];
+    let posNow = { x: 0.5, y: 64, z: 0.5 };
+    const digRes = await runner.start(
+      builtins.get('dig_blocks').code,
+      { pattern: 'tunnel', direction: 'south', steps: 1, collectDrops: true },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: posNow, inWater: false, onGround: true }),
+          inspectBlock: async ({ position }) => ({
+            name: position.z === 1 && (position.y === 64 || position.y === 65) ? 'stone' : 'air',
+            boundingBox: position.z === 1 && (position.y === 64 || position.y === 65) ? 'block' : 'empty',
+          }),
+          findEntity: async () => ({
+            found: true,
+            handle: 'drop-1',
+            name: 'cobblestone',
+            category: 'item',
+            position: { x: 0.5, y: 64, z: 2.5 },
+            distance: 2.0,
+          }),
+          observe: async () => ({
+            entities: [
+              { handle: 'drop-1', name: 'cobblestone', category: 'item', position: { x: 0.5, y: 64, z: 2.5 }, distance: 2.0 },
+            ],
+          }),
+        },
+        actions: {
+          dig: async () => ({ ok: true, outcome: 'success', dug: true }),
+          moveNear: async (a) => {
+            moveNearArgs.push(a);
+            if (a?.position) posNow = { ...a.position };
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(digRes.output?.ok, true, `dig_blocks(tunnel) 应成功: ${JSON.stringify(digRes)}`);
+    const pickupMove = moveNearArgs.find((a) => a?.position?.z === 2.5);
+    assert.ok(pickupMove, `应尝试拾取掉落物: ${JSON.stringify(moveNearArgs)}`);
+    assert.equal(pickupMove.allowOpenDoors, false, '坑道拾取掉落物不得开门走出屋外');
+    assert.equal(pickupMove.requireDryLand, true, '坑道拾取掉落物不得下河涉水');
+  }
+
+  // 45g. follow_player 省略 targetName 时自动锁定附近可见玩家
+  {
+    const followTargets = [];
+    const followHandle = runner.start(
+      builtins.get('follow_player').code,
+      { distance: 2 },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+          findPlayer: async () => ({
+            found: true,
+            name: 'IriskaDev',
+            handle: 'p-10',
+            position: { x: 5.5, y: 64, z: 0.5 },
+            distance: 5.0,
+          }),
+        },
+        actions: {
+          follow: async (a) => {
+            followTargets.push(a?.targetName);
+            return { ok: true, outcome: 'success' };
+          },
+          lookAt: async () => ({ ok: true }),
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    );
+    const deadline45g = Date.now() + 2000;
+    while (followTargets.length === 0 && Date.now() < deadline45g) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await followHandle.stop('test_done');
+    const followRes = await followHandle.done;
+    assert.ok(
+      followTargets.includes('IriskaDev'),
+      `follow_player 省略 targetName 时应自动锁定并跟随可见玩家 IriskaDev: targets=${JSON.stringify(followTargets)} res=${JSON.stringify(followRes)}`,
+    );
+  }
+});
+
+// -------------------------------------------------------------------------
+// 46. 玩家站在蓝图内部不触发换址：placeBlock 仅按精准方块格判 other_player_in_way，build_blueprint 跳过单格续建 + type 材名兼容
+// -------------------------------------------------------------------------
+await test('46. placeBlock 精准单格 other_player_in_way + build_blueprint 跳过单格续建其余方块 + 蓝图 type 别名不误落 oak_planks', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const okCtx = { checkAlive: () => ({ ok: true }), remainingMs: 4000, now: 1000 };
+
+  // 46a. placeBlock: 玩家站在 (3,64,0) 时，对相邻格 (2,64,0) 正常放置成功；仅对玩家所踩精确格 (3,64,0) 报 other_player_in_way；旁观者不阻挡
+  {
+    const blocks = new Map();
+    for (let x = -2; x <= 5; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        blocks.set(`${x},63,${z}`, makeBlock('stone', x, 63, z));
+        blocks.set(`${x},64,${z}`, makeBlock('air', x, 64, z));
+        blocks.set(`${x},65,${z}`, makeBlock('air', x, 65, z));
+      }
+    }
+    const plankItems = [{ name: 'birch_planks', count: 16, slot: 36, type: 5 }];
+    const pBot = makeFakeBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks,
+      items: plankItems,
+    });
+    pBot.entities = {
+      '10': { id: 10, type: 'player', username: 'IriskaDev', position: { x: 3.5, y: 64, z: 0.5 } },
+      '11': { id: 11, type: 'player', username: 'SpecCam', position: { x: 1.5, y: 64, z: 0.5 } },
+    };
+    pBot.players = {
+      IriskaDev: { username: 'IriskaDev', gamemode: 0 },
+      SpecCam: { username: 'SpecCam', gamemode: 3 },
+    };
+    const origPlace = pBot.placeBlock;
+    pBot.placeBlock = async (ref, fv) => {
+      await origPlace(ref, fv);
+      const nx = ref.position.x + fv.x;
+      const ny = ref.position.y + fv.y;
+      const nz = ref.position.z + fv.z;
+      blocks.set(`${nx},${ny},${nz}`, makeBlock('birch_planks', nx, ny, nz));
+    };
+
+    pBot.heldItem = plankItems[0];
+
+    // 目标 (2,64,0) 距玩家仅 1 格且玩家在蓝图内空位 -> 必须放置成功
+    const adjOk = await placeBlock(pBot)({ x: 2, y: 64, z: 0 }, okCtx);
+    assert.equal(adjOk.outcome, 'success', `玩家站在旁边空位 (3,64,0) 时不得阻挡 (2,64,0) 放块: ${JSON.stringify(adjOk)}`);
+
+    // 目标 (1,64,0) 被旁观模式玩家占据 -> 旁观者无碰撞箱，必须成功
+    const specOk = await placeBlock(pBot)({ x: 1, y: 64, z: 0 }, okCtx);
+    assert.equal(specOk.outcome, 'success', `旁观模式玩家不得阻挡放块: ${JSON.stringify(specOk)}`);
+
+    // 目标 (3,64,0) 正是玩家脚格 -> 立即报 other_player_in_way
+    const hitPlayer = await placeBlock(pBot)({ x: 3, y: 64, z: 0 }, okCtx);
+    assert.equal(hitPlayer.outcome, 'failure');
+    assert.equal(hitPlayer.reason, 'other_player_in_way');
+    assert.equal(hitPlayer.output?.playerName, 'IriskaDev');
+  }
+
+  // 46b. build_blueprint: 单格命中 other_player_in_way 时仅跳过该格，继续放完其余全部方块并输出 blockedByPlayers + 不换址提示
+  {
+    const placedCoords = [];
+    const bpBlocks = [
+      { x: 1, y: 64, z: 0, role: 'wall', itemName: 'birch_planks', acceptGroup: 'planks' },
+      { x: 2, y: 64, z: 0, role: 'wall', itemName: 'birch_planks', acceptGroup: 'planks' },
+      { x: 3, y: 64, z: 0, role: 'wall', itemName: 'birch_planks', acceptGroup: 'planks' },
+    ];
+    const bpObj = {
+      id: 'bp_player_standing',
+      label: '测试小屋',
+      origin: { x: 2, y: 64, z: 0 },
+      bounds: { min: { x: 1, y: 64, z: 0 }, max: { x: 3, y: 64, z: 0 } },
+      blocks: bpBlocks,
+      reservedAir: [],
+    };
+    const buildReport = () => {
+      const missing = bpBlocks.filter((b) => !placedCoords.includes(`${b.x},${b.y},${b.z}`));
+      return {
+        summary: {
+          state: missing.length === 0 ? 'intact' : 'in_progress',
+          checkedBlocks: bpBlocks.length,
+          intactCount: bpBlocks.length - missing.length,
+          missingCount: missing.length,
+          missingAirCount: missing.length,
+          wrongCount: 0,
+        },
+        missing,
+        missingAir: missing,
+        missingAirDetails: missing.map((m) => ({ ...m, actual: 'air', actualCn: '空气', labelCn: '白桦木板' })),
+        wrongBlocks: [],
+        blockedAir: [],
+        missingSupport: [],
+        materialShortfall: {},
+      };
+    };
+
+    const res = await runner.start(
+      builtins.get('build_blueprint').code,
+      { id: 'bp_player_standing', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 2.5, y: 64, z: 2.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'birch_planks', count: 16 }] }),
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: buildReport() }),
+        },
+        actions: {
+          place: async (a) => {
+            const p = a?.position;
+            if (p.x === 2 && p.y === 64 && p.z === 0) {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'other_player_in_way',
+                playerName: 'IriskaDev',
+                detail: '玩家 IriskaDev 正站在 (2,64,0) 上',
+              };
+            }
+            placedCoords.push(`${p.x},${p.y},${p.z}`);
+            return { ok: true, outcome: 'success', position: p };
+          },
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          manageBlueprint: async () => ({ ok: true, report: buildReport() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.deepEqual(
+      placedCoords.sort(),
+      ['1,64,0', '3,64,0'],
+      `单格 (2,64,0) 站人时必须照常放完其余两格: ${JSON.stringify({ placedCoords, res })}`,
+    );
+    assert.equal(res.output?.placedCount, 2);
+    assert.equal(res.output?.blockedByPlayers?.length, 1);
+    assert.equal(res.output?.blockedByPlayers?.[0]?.playerName, 'IriskaDev');
+    assert.ok(String(res.output?.note || '').includes('绝不要另找地方'));
+  }
+
+  // 46c. validateBlueprintDraft 兼容生成器写 `type: "birch_planks"`，不再静默回落成 oak_planks
+  {
+    const val = validateBlueprintDraft({
+      id: 'type_alias_probe',
+      label: '白桦材质别名测试',
+      worldKey: 'test:overworld',
+      blocks: [
+        { x: 0, y: 64, z: 0, type: 'birch_planks', role: 'foundation' },
+        { x: 1, y: 64, z: 0, material: 'cobblestone', role: 'foundation' },
+      ],
+    });
+    assert.equal(val.ok, true, `validateBlueprintDraft 应通过: ${JSON.stringify(val)}`);
+    assert.equal(val.spec?.blocks[0]?.itemName, 'birch_planks');
+    assert.equal(val.spec?.blocks[1]?.itemName, 'cobblestone');
+  }
+});
+
+// -------------------------------------------------------------------------
+// 47. 屋顶楼梯反装强校验 + 红砖不与圆石混拼 + build_blueprint 多跳全向脚手架回收与远距禁无用垫柱
+// -------------------------------------------------------------------------
+await test('47. 屋顶楼梯朝向反装拦截 + bricks 不混入 cobblestone + build_blueprint 多跳全拆残留脚手架与远距禁垫柱', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+
+  // 47a. 反装坡顶（西侧 facing=west、东侧 facing=east）必须被 validateBlueprintDraft 报错拦截；反转朝向后通过
+  {
+    const baseFloor = [];
+    for (let x = -2; x <= 2; x++) {
+      for (let z = -1; z <= 1; z++) {
+        baseFloor.push({ x, y: 64, z, role: 'foundation', itemName: 'cobblestone' });
+        if (Math.abs(x) <= 1) {
+          baseFloor.push({ x, y: 65, z, role: 'wall', itemName: 'birch_planks' });
+        }
+      }
+    }
+    const invertedRoof = [];
+    const properRoof = [];
+    for (let z = -1; z <= 1; z++) {
+      invertedRoof.push(
+        { x: -2, y: 65, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+        { x: -1, y: 66, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+        { x: 1, y: 66, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+        { x: 2, y: 65, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+      );
+      properRoof.push(
+        { x: -2, y: 65, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+        { x: -1, y: 66, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+        { x: 1, y: 66, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+        { x: 2, y: 65, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+      );
+    }
+    const badRes = validateBlueprintDraft({
+      id: 'inverted_roof_test',
+      label: '反装楼梯屋顶',
+      worldKey: 'test:overworld',
+      blocks: [...baseFloor, ...invertedRoof],
+    });
+    assert.equal(badRes.ok, false, '反装屋顶楼梯必须报错拦截');
+    assert.ok(
+      badRes.errors.some((e) => e.includes('屋顶斜坡楼梯朝向装反了')),
+      `应明确指出楼梯朝向装反: ${JSON.stringify(badRes.errors)}`,
+    );
+
+    const goodRes = validateBlueprintDraft({
+      id: 'proper_roof_test',
+      label: '正确朝向屋顶',
+      worldKey: 'test:overworld',
+      blocks: [...baseFloor, ...properRoof],
+    });
+    assert.equal(goodRes.ok, true, `正确朝向坡顶应通过: ${JSON.stringify(goodRes.errors)}`);
+  }
+
+  // 47b. 红砖 bricks 与灰圆石 cobblestone 不互代（防止拆改后窗框残留孤零零红砖）
+  {
+    const val = validateBlueprintDraft({
+      id: 'bricks_exact_test',
+      label: '红砖独立材质组',
+      worldKey: 'test:overworld',
+      blocks: [
+        { x: 0, y: 64, z: 0, role: 'foundation', itemName: 'cobblestone' },
+        { x: 0, y: 65, z: 0, role: 'wall', itemName: 'bricks' },
+      ],
+    });
+    assert.equal(val.ok, true);
+    assert.equal(val.spec?.blocks[1]?.acceptGroup, 'exact', 'bricks 不得划入泛石材组与圆石混拼');
+  }
+
+  // 47c. build_blueprint: 即使已完工 (intact)，也多跳走遍四周回收所有残留脚手架，且传入 blueprintId
+  {
+    let cur = { x: 0.5, y: 64, z: 0.5 };
+    let remaining = [
+      { x: -6, y: 65, z: 0 },
+      { x: -6, y: 64, z: 0 },
+      { x: 8, y: 65, z: 0 },
+      { x: 8, y: 64, z: 0 },
+    ];
+    const reclaimCalls = [];
+    const res = await runner.start(
+      builtins.get('build_blueprint').code,
+      { id: 'done_with_scaffolds' },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { ...cur } }),
+          inventory: async () => ({ readable: true, items: [] }),
+          blueprintStore: async () => ({
+            ok: true,
+            blueprint: {
+              id: 'done_with_scaffolds',
+              label: '已完工小屋',
+              bounds: { min: { x: -3, y: 64, z: -3 }, max: { x: 3, y: 70, z: 3 } },
+              blocks: [{ x: 0, y: 64, z: 0, role: 'foundation', itemName: 'cobblestone' }],
+              reservedAir: [],
+            },
+            report: {
+              summary: { state: 'intact', intactCount: 1, checkedBlocks: 1, missingCount: 0, wrongCount: 0 },
+              missing: [],
+              missingAir: [],
+              wrongBlocks: [],
+              blockedAir: [],
+              missingSupport: [],
+              materialShortfall: {},
+            },
+          }),
+        },
+        actions: {
+          place: async () => ({ ok: true, outcome: 'success' }),
+          moveNear: async ({ position }) => {
+            cur = { x: position.x, y: 64, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async (args) => {
+            reclaimCalls.push(args);
+            const reachable = remaining.filter((p) => Math.hypot(cur.x - (p.x + 0.5), cur.z - (p.z + 0.5)) <= 4.5);
+            const nextRem = remaining.filter((p) => !reachable.includes(p));
+            remaining = nextRem;
+            return {
+              ok: nextRem.length === 0,
+              outcome: nextRem.length === 0 ? 'success' : 'failure',
+              reclaimedCount: reachable.length,
+              remainingPositions: nextRem,
+            };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'intact', intactCount: 1, checkedBlocks: 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, `已完工蓝图清理四周脚手架应成功: ${JSON.stringify(res)}`);
+    assert.equal(remaining.length, 0, '东西两侧距离超 14 格的脚手架柱必须多跳全部拆干净');
+    assert.equal(res.output?.scaffoldsReclaimed, 4);
+    assert.equal(reclaimCalls[0]?.blueprintId, 'done_with_scaffolds');
+  }
+});
+
+// -------------------------------------------------------------------------
+// 48. 钓鱼能力（castFishing + fish.js）与箱子整理（sortChestContainer + store_or_fetch_chest sort/organize）
+// -------------------------------------------------------------------------
+await test('48. castFishing + fish.js 自动合成鱼竿垂钓 + sortChestContainer 合并排序 + store_or_fetch_chest sort/organize 跨箱归类', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const okCtx = { checkAlive: () => ({ ok: true }), remainingMs: 8000, now: 1000 };
+
+  // 48a. castFishing 原语：自动瞄准开阔水面、抛竿收竿并统计渔获增量；无鱼竿报 no_fishing_rod
+  {
+    const waterBlocks = new Map();
+    for (let x = -4; x <= 4; x += 1) {
+      for (let z = -4; z <= 4; z += 1) {
+        const isWater = x >= 2;
+        waterBlocks.set(`${x},63,${z}`, makeBlock(isWater ? 'water' : 'grass_block', x, 63, z));
+        waterBlocks.set(`${x},64,${z}`, makeBlock('air', x, 64, z));
+        waterBlocks.set(`${x},65,${z}`, makeBlock('air', x, 65, z));
+      }
+    }
+    const bagItems = [{ name: 'fishing_rod', count: 1, slot: 36, type: 346 }];
+    const fBot = makeFakeBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: waterBlocks,
+      items: bagItems,
+    });
+    fBot.heldItem = bagItems[0];
+    fBot.fish = async () => {
+      bagItems.push({ name: 'cod', count: 1, slot: 37, type: 349 });
+    };
+    const caughtRes = await castFishing(fBot)({ radius: 6, timeoutMs: 3000 }, okCtx);
+    assert.equal(caughtRes.outcome, 'success', `castFishing 应成功钓到鱼: ${JSON.stringify(caughtRes)}`);
+    assert.equal(caughtRes.output?.totalCaughtCount, 1);
+    assert.equal(caughtRes.output?.caught?.[0]?.itemName, 'cod');
+
+    // 无鱼竿应返回 no_fishing_rod
+    bagItems.length = 0;
+    fBot.heldItem = null;
+    const noRod = await castFishing(fBot)({}, okCtx);
+    assert.equal(noRod.outcome, 'failure');
+    assert.equal(noRod.reason, 'no_fishing_rod');
+
+    // 48a-2. 麦田 1×1 灌溉水坑更近时，castFishing 应优先抛向更远但开阔的河湖水面
+    const puddleVsRiver = new Map();
+    for (let x = -6; x <= 6; x += 1) {
+      for (let z = -6; z <= 6; z += 1) {
+        puddleVsRiver.set(`${x},63,${z}`, makeBlock('grass_block', x, 63, z));
+        puddleVsRiver.set(`${x},64,${z}`, makeBlock('air', x, 64, z));
+        puddleVsRiver.set(`${x},65,${z}`, makeBlock('air', x, 65, z));
+      }
+    }
+    // 近处 (2,63,0) 为四周被耕地包围的 1×1 水坑
+    puddleVsRiver.set('2,63,0', makeBlock('water', 2, 63, 0));
+    puddleVsRiver.set('1,63,0', makeBlock('farmland', 1, 63, 0));
+    puddleVsRiver.set('3,63,0', makeBlock('farmland', 3, 63, 0));
+    puddleVsRiver.set('2,63,1', makeBlock('farmland', 2, 63, 1));
+    puddleVsRiver.set('2,63,-1', makeBlock('farmland', 2, 63, -1));
+    // 稍远处 x<=-3 为开阔水域
+    for (let x = -5; x <= -3; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        puddleVsRiver.set(`${x},63,${z}`, makeBlock('water', x, 63, z));
+      }
+    }
+    const riverBag = [{ name: 'fishing_rod', count: 1, slot: 36, type: 346 }];
+    const rBot = makeFakeBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: puddleVsRiver,
+      items: riverBag,
+    });
+    rBot.heldItem = riverBag[0];
+    rBot.fish = async () => {
+      riverBag.push({ name: 'salmon', count: 1, slot: 37, type: 350 });
+    };
+    const riverRes = await castFishing(rBot)({ radius: 6, timeoutMs: 3000 }, okCtx);
+    assert.equal(riverRes.outcome, 'success');
+    assert.ok(
+      riverRes.output?.position?.x <= -3,
+      `应避开耕地水坑 (2,63,0) 而选中开阔水面 x<=-3，实际: ${JSON.stringify(riverRes.output?.position)}`,
+    );
+
+    // 48a-3. 高岸抛竿落草自检：忽略同伴已有水中浮漂；首次新浮漂落草自动收竿抬高重抛，第二次落水成功上鱼
+    const bankMap = new Map();
+    for (let x = -5; x <= 6; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        const isRiver = x >= 2;
+        bankMap.set(`${x},63,${z}`, makeBlock(isRiver ? 'water' : 'grass_block', x, 63, z));
+        bankMap.set(`${x},64,${z}`, makeBlock(isRiver ? 'air' : 'grass_block', x, 64, z));
+        bankMap.set(`${x},65,${z}`, makeBlock('air', x, 65, z));
+      }
+    }
+    const retryBag = [{ name: 'fishing_rod', count: 1, slot: 36, type: 346 }];
+    const retryBot = makeFakeBot({
+      position: { x: 0.5, y: 65, z: 0.5 },
+      blocks: bankMap,
+      items: retryBag,
+      entities: {
+        // 同伴早已在水中的浮漂（必须被忽略）
+        99: { id: 99, name: 'fishing_bobber', type: 'projectile', position: { x: 4.5, y: 63.8, z: 0.5 }, velocity: { x: 0, y: 0, z: 0 } },
+      },
+    });
+    retryBot.heldItem = retryBag[0];
+    let retractCalls = 0;
+    retryBot.activateItem = () => {
+      retractCalls += 1;
+      delete retryBot.entities[201];
+      delete retryBot.entities[202];
+    };
+    let fishCallIdx = 0;
+    const lookTargets = [];
+    retryBot.lookAt = async (pt) => {
+      lookTargets.push({ x: pt.x, y: pt.y, z: pt.z });
+    };
+    retryBot.fish = async () => {
+      fishCallIdx += 1;
+      if (fishCallIdx === 1) {
+        // 第 1 竿落在岸边草方块上（挂住永不咬钩）
+        retryBot.entities[201] = {
+          id: 201,
+          name: 'fishing_bobber',
+          type: 'projectile',
+          position: { x: 1.4, y: 65.05, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+        };
+        await new Promise((r) => setTimeout(r, 8000));
+        return;
+      }
+      // 第 2 竿落进河水中并很快咬钩
+      retryBot.entities[202] = {
+        id: 202,
+        name: 'fishing_bobber',
+        type: 'projectile',
+        position: { x: 4.2, y: 63.85, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+      };
+      await new Promise((r) => setTimeout(r, 120));
+      retryBag.push({ name: 'cod', count: 1, slot: 37, type: 349 });
+    };
+    const retryCtx = { checkAlive: () => ({ ok: true }), remainingMs: 12000, now: 1000 };
+    const retryRes = await castFishing(retryBot)({ radius: 6, timeoutMs: 8000 }, retryCtx);
+    assert.equal(retryRes.outcome, 'success', `第 1 竿落草后应自动收竿重抛并上鱼: ${JSON.stringify(retryRes)}`);
+    assert.equal(fishCallIdx, 2, '应恰好触发 2 次抛竿');
+    assert.ok(retractCalls >= 1, '第 1 竿落草后应调用 activateItem 收竿');
+    assert.ok(lookTargets.length >= 2 && lookTargets[1].y > lookTargets[0].y, `重抛应抬高仰角: ${JSON.stringify(lookTargets)}`);
+
+    // 48a-4. 连续 3 竿都落岸边应快速返回 bobber_missed_water（不等满超时）
+    const missBag = [{ name: 'fishing_rod', count: 1, slot: 36, type: 346 }];
+    const missBot = makeFakeBot({
+      position: { x: 0.5, y: 65, z: 0.5 },
+      blocks: bankMap,
+      items: missBag,
+    });
+    missBot.heldItem = missBag[0];
+    missBot.activateItem = () => {
+      delete missBot.entities[301];
+      delete missBot.entities[302];
+      delete missBot.entities[303];
+    };
+    let missIdx = 0;
+    missBot.fish = async () => {
+      missIdx += 1;
+      missBot.entities[300 + missIdx] = {
+        id: 300 + missIdx,
+        name: 'fishing_bobber',
+        type: 'projectile',
+        position: { x: 1.4, y: 65.05, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+      };
+      await new Promise((r) => setTimeout(r, 15000));
+    };
+    const missStart = Date.now();
+    const missRes = await castFishing(missBot)({ radius: 6, timeoutMs: 12000 }, { checkAlive: () => ({ ok: true }), remainingMs: 15000, now: 1000 });
+    assert.equal(missRes.outcome, 'failure');
+    assert.equal(missRes.reason, 'bobber_missed_water', `应返回 bobber_missed_water: ${JSON.stringify(missRes)}`);
+    assert.ok(Date.now() - missStart < 9000, '3 次落草应早于 12s 超时快速失败');
+
+    // 48a-5. 高岸/钓亭 (y=67) 忽略近处 1×1 孤立小水坑 (3,66,0)，瞄准下方 5 格的开阔河水 (y=62) 并成功上鱼
+    const elevMap = new Map();
+    elevMap.set('3,66,0', makeBlock('water', 3, 66, 0, { metadata: 0 }));
+    for (let x = 5; x <= 7; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        elevMap.set(`${x},62,${z}`, makeBlock('water', x, 62, z, { metadata: 0 }));
+        elevMap.set(`${x},63,${z}`, makeBlock('air', x, 63, z));
+      }
+    }
+    const elevBag = [{ name: 'fishing_rod', count: 1, slot: 36, type: 346 }];
+    const elevBot = makeFakeBot({
+      position: { x: 0.5, y: 67, z: 0.5 },
+      blocks: elevMap,
+      items: elevBag,
+    });
+    elevBot.heldItem = elevBag[0];
+    elevBot.lookAt = async () => {};
+    elevBot.fish = async () => {
+      elevBot.entities[401] = {
+        id: 401,
+        name: 'fishing_bobber',
+        type: 'projectile',
+        position: { x: 6.5, y: 62.1, z: 0.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+      };
+      await new Promise((r) => setTimeout(r, 80));
+      elevBag.push({ name: 'salmon', count: 1, slot: 37, type: 349 });
+    };
+    const elevRes = await castFishing(elevBot)(
+      { radius: 9, timeoutMs: 8000 },
+      { checkAlive: () => ({ ok: true }), remainingMs: 12000, now: 1000 },
+    );
+    assert.equal(elevRes.outcome, 'success', `高岸应选中 y=62 开阔河水而非 1×1 小水坑: ${JSON.stringify(elevRes)}`);
+    assert.equal(elevRes.output?.position?.y, 62, `应锁定下方河水 y=62: ${JSON.stringify(elevRes.output)}`);
+  }
+
+  // 48b. fish.js 内置行为：缺鱼竿自动合成 + 走至岸边干地 + 连续钓满 2 条（首轮优先筛选开阔水面并支持兜底）
+  {
+    let hasRod = false;
+    let castSeq = 0;
+    const crafted = [];
+    const findBlockCalls = [];
+    const fishRes = await runner.start(
+      builtins.get('fish').code,
+      { count: 2, autoCraftRod: true },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 }, inWater: false }),
+          inventory: async () => ({
+            readable: true,
+            emptySlots: 10,
+            items: hasRod
+              ? [{ name: 'fishing_rod', count: 1 }]
+              : [{ name: 'string', count: 3 }, { name: 'stick', count: 4 }],
+          }),
+          findBlock: async (args) => {
+            findBlockCalls.push(args);
+            // 模拟开阔水面探测无果 -> 验证能自动回退普通露天水面
+            if ((args?.minWaterNeighbors ?? 0) > 0 || args?.avoidFarmlandAdjacent === true) {
+              return { found: false };
+            }
+            const excl = Array.isArray(args?.excludePositions) ? args.excludePositions : [];
+            if (excl.some((p) => p.x === 3 && p.y === 63 && p.z === 0)) return { found: false };
+            return { found: true, name: 'water', position: { x: 3, y: 63, z: 0 }, distance: 3 };
+          },
+          findSafeSpot: async () => ({ found: true, position: { x: 1.5, y: 64, z: 0.5 } }),
+        },
+        actions: {
+          craft: async (a) => {
+            crafted.push(a.itemName);
+            hasRod = true;
+            return { ok: true, outcome: 'success', itemName: a.itemName, craftedCount: 1 };
+          },
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          castFishing: async () => {
+            castSeq += 1;
+            return {
+              ok: true,
+              outcome: 'success',
+              caught: [{ itemName: castSeq === 1 ? 'cod' : 'salmon', count: 1 }],
+              totalCaughtCount: 1,
+            };
+          },
+          noteProgress: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(fishRes.output?.ok, true, `fish.js 应自动合鱼竿并钓满 2 条: ${JSON.stringify(fishRes)}`);
+    assert.equal(findBlockCalls[0]?.minWaterNeighbors, 2, 'fish.js 首轮应优先筛选 minWaterNeighbors=2 开阔水面');
+    assert.equal(findBlockCalls[0]?.avoidFarmlandAdjacent, true, 'fish.js 首轮应避开紧贴耕地的水坑');
+    assert.deepEqual(crafted, ['fishing_rod']);
+    assert.equal(fishRes.output?.catchesCount, 2);
+    assert.deepEqual(fishRes.output?.caughtItems, { cod: 1, salmon: 1 });
+
+    // 48b-2. WorkerScriptRunner 必须放宽 actions.castFishing 的单次 RPC 超时（不被默认 15s/callTimeoutMs 腰斩）
+    const slowCastRunner = new WorkerScriptRunner({ defaultCallTimeoutMs: 100 });
+    const slowCastRes = await slowCastRunner.start(
+      `export const meta = { name: 'slow_cast_test', description: 'test', params: {} };
+       export async function run(api) {
+         const ok = await api.actions.castFishing({ timeoutMs: 250 });
+         let normalErr = '';
+         try { await api.actions.noteProgress({}); } catch (e) { normalErr = String(e?.message ?? e); }
+         return { ok, normalErr };
+       }`,
+      {},
+      {
+        sense: {},
+        actions: {
+          castFishing: async () => {
+            await new Promise((r) => setTimeout(r, 160));
+            return { ok: true, outcome: 'success' };
+          },
+          noteProgress: async () => {
+            await new Promise((r) => setTimeout(r, 160));
+            return { ok: true };
+          },
+        },
+      },
+      { timeoutMs: 2000, callTimeoutMs: 100 },
+    ).done;
+    assert.equal(slowCastRes.output?.ok?.ok, true, `castFishing 超过默认 callTimeoutMs 仍应正常完成: ${JSON.stringify(slowCastRes)}`);
+    assert.ok(
+      String(slowCastRes.output?.normalErr ?? '').includes('timed out after 100ms'),
+      `非 castFishing 原语应维持 100ms 默认 RPC 超时: ${JSON.stringify(slowCastRes)}`,
+    );
+
+    // 48b-3. fish.js 在高岸钓亭 (y=67) 直接锁定下方 5 格的开阔河水 (y=62) 原地抛竿（0 次 moveNear）
+    {
+      let moveNearCalls = 0;
+      const castArgs = [];
+      const pavFindCalls = [];
+      const pavRes = await runner.start(
+        builtins.get('fish').code,
+        { count: 1, autoCraftRod: false },
+        {
+          sense: {
+            vitals: async () => ({ health: 20, food: 20, position: { x: 837.5, y: 67, z: -68.5 }, inWater: false }),
+            inventory: async () => ({
+              readable: true,
+              emptySlots: 10,
+              items: [{ name: 'fishing_rod', count: 1 }],
+            }),
+            findBlock: async (args) => {
+              pavFindCalls.push(args);
+              const excl = Array.isArray(args?.excludePositions) ? args.excludePositions : [];
+              if ((args?.minDy ?? -4) <= -5 && (args?.minWaterNeighbors ?? 0) >= 2) {
+                if (excl.some((p) => p.x === 832 && p.y === 62 && p.z === -68)) return { found: false };
+                return { found: true, name: 'water', position: { x: 832, y: 62, z: -68 }, distance: 7.4 };
+              }
+              if ((args?.minWaterNeighbors ?? 0) === 0) {
+                if (excl.some((p) => p.x === 844 && p.y === 66 && p.z === -68)) return { found: false };
+                return { found: true, name: 'water', position: { x: 844, y: 66, z: -68 }, distance: 6.5 };
+              }
+              return { found: false };
+            },
+            findSafeSpot: async () => ({ found: true, position: { x: 834, y: 63, z: -68 } }),
+          },
+          actions: {
+            moveNear: async () => {
+              moveNearCalls += 1;
+              return { ok: true, outcome: 'success' };
+            },
+            castFishing: async (args) => {
+              castArgs.push(args);
+              return { ok: true, outcome: 'success', caught: [{ itemName: 'cod', count: 1 }], totalCaughtCount: 1 };
+            },
+            noteProgress: async () => ({ ok: true }),
+          },
+        },
+        { timeoutMs: 4000 },
+      ).done;
+      assert.equal(pavRes.output?.ok, true, JSON.stringify(pavRes));
+      assert.ok((pavFindCalls[0]?.minDy ?? 0) <= -5, `fish.js 首轮 minDy 应 <= -5: ${JSON.stringify(pavFindCalls[0])}`);
+      assert.equal(moveNearCalls, 0, '站在钓亭可抛竿范围内应原地抛竿，不应强行挪下河岸');
+      assert.deepEqual(castArgs[0]?.position, { x: 832, y: 62, z: -68 });
+      assert.equal(castArgs[0]?.radius, 10);
+    }
+
+    // 48b-4. 钓亭原地抛竿返回 bobber_missed_water 时自动回退下岸 1 次并成功上鱼
+    {
+      let moveNearCalls = 0;
+      let findSpotCalls = 0;
+      let castSeq = 0;
+      const fbRes = await runner.start(
+        builtins.get('fish').code,
+        { count: 1, autoCraftRod: false },
+        {
+          sense: {
+            vitals: async () => ({
+              health: 20,
+              food: 20,
+              position: moveNearCalls > 0 ? { x: 834, y: 63, z: -68 } : { x: 837.5, y: 67, z: -68.5 },
+              inWater: false,
+            }),
+            inventory: async () => ({
+              readable: true,
+              emptySlots: 10,
+              items: [{ name: 'fishing_rod', count: 1 }],
+            }),
+            findBlock: async (args) => {
+              const excl = Array.isArray(args?.excludePositions) ? args.excludePositions : [];
+              if ((args?.minDy ?? -4) <= -5 && (args?.minWaterNeighbors ?? 0) >= 2 && !excl.some((p) => p.x === 832)) {
+                return { found: true, name: 'water', position: { x: 832, y: 62, z: -68 }, distance: 7.4 };
+              }
+              return { found: false };
+            },
+            findSafeSpot: async () => {
+              findSpotCalls += 1;
+              return { found: true, position: { x: 834, y: 63, z: -68 } };
+            },
+          },
+          actions: {
+            moveNear: async () => {
+              moveNearCalls += 1;
+              return { ok: true, outcome: 'success' };
+            },
+            castFishing: async () => {
+              castSeq += 1;
+              if (castSeq === 1) {
+                return { ok: false, outcome: 'failure', reason: 'bobber_missed_water' };
+              }
+              return { ok: true, outcome: 'success', caught: [{ itemName: 'salmon', count: 1 }], totalCaughtCount: 1 };
+            },
+            noteProgress: async () => ({ ok: true }),
+          },
+        },
+        { timeoutMs: 4000 },
+      ).done;
+      assert.equal(fbRes.output?.ok, true, JSON.stringify(fbRes));
+      assert.equal(fbRes.output?.catchesCount, 1);
+      assert.equal(findSpotCalls, 1, '落岸后应调用 1 次 findSafeSpot 找低岸干地');
+      assert.equal(moveNearCalls, 1, '落岸后应自动下岸 1 次重试并上鱼');
+    }
+  }
+
+  // 48c. sortChestContainer 原语：27 格箱子合并零散圆石堆叠 + 按装备→食物→矿材→木料→石材排序 + 光标归零
+  {
+    assert.equal(classifyStorageItemCategory('iron_sword'), 'gear');
+    assert.equal(classifyStorageItemCategory('cooked_beef'), 'food');
+    assert.equal(classifyStorageItemCategory('iron_ingot'), 'ores');
+    assert.equal(classifyStorageItemCategory('birch_planks'), 'wood');
+    assert.equal(classifyStorageItemCategory('cobblestone'), 'stone');
+
+    const chestBlocks = new Map([
+      ['1,64,0', makeBlock('chest', 1, 64, 0)],
+    ]);
+    const winSlots = Array.from({ length: 63 }, () => null);
+    winSlots[2] = { type: 5, metadata: 0, name: 'birch_planks', count: 16, stackSize: 64 };
+    winSlots[5] = { type: 4, metadata: 0, name: 'cobblestone', count: 10, stackSize: 64 };
+    winSlots[12] = { type: 364, metadata: 0, name: 'cooked_beef', count: 8, stackSize: 64 };
+    winSlots[18] = { type: 267, metadata: 0, name: 'iron_sword', count: 1, stackSize: 1 };
+    winSlots[20] = { type: 4, metadata: 0, name: 'cobblestone', count: 20, stackSize: 64 };
+    winSlots[25] = { type: 403, metadata: 0, name: 'enchanted_book', count: 1, stackSize: 1, enchants: [{ name: 'mending', lvl: 1 }] };
+
+    const win = Object.assign(new EventEmitter(), {
+      id: 1,
+      type: 'minecraft:generic_9x3',
+      inventoryStart: 27,
+      inventoryEnd: 63,
+      slots: winSlots,
+      selectedItem: null,
+      close() {},
+    });
+    const sortBot = makeFakeBot({ position: { x: 0.5, y: 64, z: 0.5 }, blocks: chestBlocks });
+    sortBot.openContainer = async () => win;
+    sortBot.closeWindow = () => {};
+    sortBot.clickWindow = async (slotIdx) => {
+      const cur = win.slots[slotIdx];
+      const held = win.selectedItem;
+      if (held === null) {
+        win.selectedItem = cur;
+        win.slots[slotIdx] = null;
+      } else if (cur === null) {
+        win.slots[slotIdx] = held;
+        win.selectedItem = null;
+      } else if (cur.type === held.type && cur.metadata === held.metadata && cur.stackSize > 1 && !cur.enchants && !held.enchants) {
+        const room = cur.stackSize - cur.count;
+        const add = Math.min(room, held.count);
+        cur.count += add;
+        held.count -= add;
+        if (held.count <= 0) win.selectedItem = null;
+      } else {
+        win.slots[slotIdx] = held;
+        win.selectedItem = cur;
+      }
+    };
+
+    const sRes = await sortChestContainer(sortBot)({ position: { x: 1, y: 64, z: 0 } }, okCtx);
+    assert.equal(sRes.outcome, 'success', `sortChestContainer 应整理成功: ${JSON.stringify(sRes)}`);
+    assert.equal(sRes.output?.stacksMerged, 1, '两叠零散圆石应合并成 1 叠');
+    assert.equal(win.selectedItem, null, '整理结束后光标必须为空');
+    const orderedNames = win.slots.slice(0, 5).map((s) => `${s?.name}:${s?.count}`);
+    assert.deepEqual(
+      orderedNames,
+      ['iron_sword:1', 'cooked_beef:8', 'enchanted_book:1', 'birch_planks:16', 'cobblestone:30'],
+      `箱内必须按 装备→食物→矿珍→木料→石材 顺序排齐: ${JSON.stringify(orderedNames)}`,
+    );
+    assert.equal(win.slots.slice(5, 27).every((s) => s === null), true, '其余空槽应全部归集至尾部');
+  }
+
+  // 48d. store_or_fetch_chest(mode="organize")：识别告示牌分类，跨箱把木料与石材归位并对两箱执行内部排序
+  {
+    const woodChestPos = { x: 2, y: 64, z: 0 };
+    const stoneChestPos = { x: 4, y: 64, z: 0 };
+    const chestContents = new Map([
+      ['2,64,0', new Map([['birch_planks', 20], ['cobblestone', 32]])],
+      ['4,64,0', new Map([['stone_bricks', 16], ['oak_log', 12]])],
+    ]);
+    const sortCalledOn = [];
+    const orgRes = await runner.start(
+      builtins.get('store_or_fetch_chest').code,
+      { mode: 'organize', searchRadius: 12 },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 1.5, y: 64, z: 1.5 } }),
+          inventory: async () => ({ readable: true, emptySlots: 12, items: [] }),
+          findUtilityBlock: async ({ excludePositions = [] }) => {
+            const ex = new Set(excludePositions.map((p) => `${p.x},${p.y},${p.z}`));
+            for (const p of [woodChestPos, stoneChestPos]) {
+              if (!ex.has(`${p.x},${p.y},${p.z}`)) return { found: true, position: p };
+            }
+            return { found: false };
+          },
+          inspectBlock: async ({ position }) => {
+            if (position.x === 2 && position.y === 65 && position.z === 0) {
+              return { name: 'oak_wall_sign', signText: '木料箱' };
+            }
+            if (position.x === 4 && position.y === 65 && position.z === 0) {
+              return { name: 'oak_wall_sign', signText: '石材箱' };
+            }
+            return { name: 'air' };
+          },
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          useChest: async (a) => {
+            const k = `${a.position.x},${a.position.y},${a.position.z}`;
+            const m = chestContents.get(k) || new Map();
+            if (a.action === 'inspect') {
+              return {
+                ok: true,
+                outcome: 'success',
+                containerType: 'chest',
+                slotsTotal: 27,
+                emptySlots: 27 - m.size,
+                items: [...m.entries()].map(([itemName, count]) => ({ itemName, count })),
+              };
+            }
+            if (a.action === 'withdraw') {
+              const transferred = [];
+              for (const spec of a.items || []) {
+                const avail = m.get(spec.itemName) || 0;
+                const moved = Math.min(avail, spec.count || avail);
+                if (moved > 0) {
+                  if (avail - moved <= 0) m.delete(spec.itemName);
+                  else m.set(spec.itemName, avail - moved);
+                  transferred.push({ itemName: spec.itemName, requested: spec.count || avail, moved });
+                }
+              }
+              return { ok: true, outcome: 'success', transferred };
+            }
+            if (a.action === 'deposit') {
+              const transferred = [];
+              for (const spec of a.items || []) {
+                const moved = spec.count || 0;
+                if (moved > 0) {
+                  m.set(spec.itemName, (m.get(spec.itemName) || 0) + moved);
+                  transferred.push({ itemName: spec.itemName, requested: moved, moved });
+                }
+              }
+              return { ok: true, outcome: 'success', transferred, emptySlots: 27 - m.size };
+            }
+            if (a.action === 'sort') {
+              sortCalledOn.push(k);
+              return { ok: true, outcome: 'success', stacksMerged: 1, swapsPerformed: 2, emptySlots: 27 - m.size };
+            }
+            return { ok: false, outcome: 'failure', reason: 'unknown' };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(orgRes.output?.ok, true, `organize 应成功完成跨箱归类并逐箱排序: ${JSON.stringify(orgRes)}`);
+    assert.equal(orgRes.output?.chestsOrganized, 2);
+    assert.equal(orgRes.output?.crossMovedCount, 44, '应将 32 圆石移至石材箱且 12 原木移至木料箱');
+    assert.equal(chestContents.get('2,64,0').has('cobblestone'), false, '木料箱内不应再残留圆石');
+    assert.equal(chestContents.get('2,64,0').get('oak_log'), 12, '木料箱应收到 12 原木');
+    assert.equal(chestContents.get('4,64,0').get('cobblestone'), 32, '石材箱应收到 32 圆石');
+    assert.deepEqual(sortCalledOn.sort(), ['2,64,0', '4,64,0'], '两个箱子都必须执行内部排序');
+  }
+});
+
+// -------------------------------------------------------------------------
+// 49. MC 1.21.1 小船上下船协议同步补丁 + 僵尸 bot.vehicle 空间自愈 + 反复重上船
+// -------------------------------------------------------------------------
+await test('49. installVehiclePassengerSyncPatch 修复 1.21.1 set_passengers 下船不清空 bot.vehicle 与无法再上船', async () => {
+  const clientEmitter = new EventEmitter();
+  const botEmitter = new EventEmitter();
+  const masterEnt = { id: 10, username: 'IriskaDev', name: 'player', position: { x: 1, y: 63, z: 0 }, vehicle: null };
+  const selfEnt = { id: 1, username: 'DeepSeeker', name: 'player', position: { x: 1, y: 63, z: 0 }, vehicle: null };
+  const boatEnt = { id: 42, name: 'oak_boat', position: { x: 1, y: 63, z: 0 }, passengers: [] };
+
+  let mountCalls = 0;
+  let dismountEvents = 0;
+  const fakeBot = Object.assign(botEmitter, {
+    _client: clientEmitter,
+    entity: selfEnt,
+    vehicle: null,
+    entities: { '1': selfEnt, '10': masterEnt, '42': boatEnt },
+    blockAt: () => ({ name: 'water', boundingBox: 'empty', position: { x: 1, y: 62, z: 0 } }),
+    lookAt: async () => {},
+    mount(target) {
+      mountCalls += 1;
+      fakeBot.vehicle = target;
+      selfEnt.vehicle = target;
+      if (!target.passengers.includes(selfEnt)) target.passengers.push(selfEnt);
+    },
+    dismount() {
+      // 模拟 MC 1.21.1 服务端真实回包：set_passengers 只发剩余乘客 [10]，不含 bot.entity.id (1)！
+      clientEmitter.emit('set_passengers', { entityId: 42, passengers: [10] });
+    },
+  });
+  fakeBot.on('dismount', () => {
+    dismountEvents += 1;
+  });
+  installVehiclePassengerSyncPatch(fakeBot);
+
+  const okCtx = { checkAlive: () => ({ ok: true }), remainingMs: 5000, signal: new AbortController().signal };
+
+  // 第 1 次上船（主人已在船上）
+  boatEnt.passengers = [masterEnt];
+  masterEnt.vehicle = boatEnt;
+  const m1 = await mountVehicle(fakeBot)({ preferPlayerName: 'IriskaDev' }, okCtx);
+  assert.equal(m1.outcome, 'success');
+  assert.equal(m1.output?.action, 'mounted');
+  assert.equal(mountCalls, 1);
+  assert.equal(readCurrentVehicleInfo(fakeBot).inVehicle, true);
+
+  // 下船：服务端发送不含 bot.entity.id 的 set_passengers -> 补丁必须清空 bot.vehicle、移除僵尸乘客、补发 dismount
+  const d1 = await dismountVehicle(fakeBot)({}, okCtx);
+  assert.equal(d1.outcome, 'success');
+  assert.equal(d1.output?.action, 'dismounted');
+  assert.equal(fakeBot.vehicle, null, '1.21.1 下船后 bot.vehicle 必须被清为 null');
+  assert.equal(selfEnt.vehicle, null, 'selfEnt.vehicle 必须被清为 null');
+  assert.equal(boatEnt.passengers.length, 1, 'boat.passengers 必须剔除已下船的 bot');
+  assert.equal(dismountEvents, 1, '必须触发 bot dismount 事件');
+
+  // 第 2 次再上同一艘船：绝不可误报 already_mounted，必须真调 bot.mount() 重新登船
+  const m2 = await mountVehicle(fakeBot)({ preferPlayerName: 'IriskaDev' }, okCtx);
+  assert.equal(m2.outcome, 'success');
+  assert.equal(m2.output?.action, 'mounted');
+  assert.equal(mountCalls, 2, '下船后再次上船必须真实调用 bot.mount');
+
+  // 船被销毁/卸载（bot.emit('entityGone')）：必须自动清空 bot.vehicle
+  delete fakeBot.entities['42'];
+  fakeBot.emit('entityGone', boatEnt);
+  assert.equal(fakeBot.vehicle, null, 'entityGone 必须自动清空 bot.vehicle');
+  assert.equal(dismountEvents, 2);
+
+  // 空间健壮性兜底：即便底层滞留了 30 格外的假 bot.vehicle，readCurrentVehicleInfo 与 proprioception 都不应误报在船上
+  const farBoat = { id: 99, name: 'birch_boat', position: { x: 40, y: 63, z: 0 }, passengers: [masterEnt] };
+  fakeBot.entities['99'] = farBoat;
+  fakeBot.vehicle = farBoat;
+  const propFar = sampleProprioception(fakeBot, { health: 20, food: 20, position: { x: 1, y: 64, z: 0 } });
+  assert.equal(propFar.vehicleLabelCn, null, '30 格外的滞留船只不得在本体感知中误报乘坐小船');
+  const vehFar = readCurrentVehicleInfo(fakeBot);
+  assert.equal(vehFar.inVehicle, false, '超过 4.2 格的假 bot.vehicle 必须判定为未在船上并自愈');
+  assert.equal(fakeBot.vehicle, null);
+});
+
+// -------------------------------------------------------------------------
+// 50. 改建房屋全链路回归：进度续期防硬杀 + 自主脚手架查询/拆留 + 禁屋内顶棚搭柱走屋外上顶 + maxDropDown<=3 + 自顶向下清障 + 熔断
+// -------------------------------------------------------------------------
+await test('50. 进度续期超时、自主脚手架查询/拆留、禁封顶室内搭柱绕屋外上顶、maxDropDown=3 与清障/熔断', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const bbCode = builtins.get('build_blueprint').code;
+
+  // 50a. WorkerScriptRunner 进度续期超时：有持续进展的脚本不会被短 timeoutMs 拦腰掐断；真正空转无进展仍按时超时
+  {
+    const activeCode = `
+export const meta = { name: 'active_progress', description: 'active steps', params: {} };
+export async function run(api) {
+  let done = 0;
+  for (let i = 0; i < 5; i += 1) {
+    await api.sleep(70);
+    await api.actions.noteProgress({ label: 'step:' + i });
+    done += 1;
+  }
+  return { ok: true, done };
+}`;
+    let activeHandle = null;
+    activeHandle = runner.start(
+      activeCode,
+      {},
+      {
+        sense: {},
+        actions: {
+          noteProgress: async () => {
+            activeHandle?.touchProgress?.();
+            return { ok: true };
+          },
+        },
+      },
+      { timeoutMs: 220, resetTimeoutOnProgress: true, maxWallTimeoutMs: 2000 },
+    );
+    const activeRes = await activeHandle.done;
+    assert.equal(activeRes.status, 'completed', `持续产出进展时进度续期应保活完成: ${JSON.stringify(activeRes)}`);
+    assert.equal(activeRes.output?.done, 5);
+
+    const stallCode = `
+export const meta = { name: 'stalled_script', description: 'stalls without progress', params: {} };
+export async function run(api) {
+  await api.sleep(600);
+  return { ok: true };
+}`;
+    const stallRes = await runner.start(
+      stallCode,
+      {},
+      { sense: {}, actions: {} },
+      { timeoutMs: 180, resetTimeoutOnProgress: true, maxWallTimeoutMs: 2000 },
+    ).done;
+    assert.equal(stallRes.status, 'timeout', `真正无进展空转必须按 timeoutMs 触发超时: ${JSON.stringify(stallRes)}`);
+  }
+
+  // 50b. 真实 Runtime 脚手架检测 API (mc_blueprint op="scaffolds" / verify) + pillarScaffold(checkFullHeadroom=true) 屋内防放 1 格废柱
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'wisp-t50-scaff-'));
+    const blocks = new Map();
+    for (let x = -2; x <= 14; x += 1) {
+      for (let z = -2; z <= 14; z += 1) {
+        blocks.set(`${x},70,${z}`, makeBlock('birch_planks', x, 70, z));
+      }
+    }
+    // 蓝图范围 [0..6, 70..75, 0..6]，74 层已封顶（3 格净高 y=71..73）
+    for (let x = 0; x <= 6; x += 1) {
+      for (let z = 0; z <= 6; z += 1) {
+        blocks.set(`${x},74,${z}`, makeBlock('birch_planks', x, 74, z));
+      }
+    }
+    // 蓝图自带的一格圆石地基（不应被误报成脚手架）
+    blocks.set('0,70,0', makeBlock('cobblestone', 0, 70, 0));
+    // 屋外自搭 3 格圆石脚手架柱 (8, 71..73, 3) + 屋内 reservedAir 自搭 2 格误柱 (2, 71..72, 2)
+    blocks.set('8,71,3', makeBlock('cobblestone', 8, 71, 3));
+    blocks.set('8,72,3', makeBlock('cobblestone', 8, 72, 3));
+    blocks.set('8,73,3', makeBlock('cobblestone', 8, 73, 3));
+    blocks.set('2,71,2', makeBlock('dirt', 2, 71, 2));
+    blocks.set('2,72,2', makeBlock('dirt', 2, 72, 2));
+
+    let placedByBot = 0;
+    const fakeBot = makeFakeBot({
+      position: { x: 3.5, y: 71, z: 3.5 },
+      blocks,
+      items: [{ name: 'cobblestone', count: 32, type: 4 }],
+    });
+    fakeBot.placeBlock = async () => { placedByBot += 1; };
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'ScaffoldInspectorBot', offlineMode: true, viewDistance: 32 },
+      async () => fakeBot,
+    );
+    await conn.connect();
+    const haltBarrier = new PerEntityHaltBarrier('ent-t50');
+    const scriptStore = new BehaviorScriptStore({
+      dataDir: dir,
+      builtins: loadBuiltinBehaviors(),
+      validator: runner,
+      apiReference: BEHAVIOR_API_REFERENCE,
+    });
+    const bpStore = new BlueprintStore({ dataDir: dir });
+    const rt = new CharacterRuntime({
+      entityId: 'ent-t50',
+      username: 'ScaffoldInspectorBot',
+      connection: conn,
+      haltBarrier,
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner,
+      scriptStore,
+      blueprintStore: bpStore,
+      cerebellumBackend: createDefaultCerebellumMovementBackend(),
+      autonomyRadiusBlocks: 24,
+      defaultViewDistance: 32,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 12_000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      now: () => Date.now(),
+    });
+    try {
+      const tools = createMcTools(rt);
+      const mcBlueprint = tools.find((t) => t.name === 'mc_blueprint');
+      const mcRunBehavior = tools.find((t) => t.name === 'mc_run_behavior');
+      assert.ok(mcBlueprint && mcRunBehavior);
+      assert.equal(compileSchema(mcBlueprint.parameters).ok, true);
+
+      // 登记测试蓝图：含 (0,70,0) 圆石地基 + (3,74,3) 屋顶 + (2,71..72,2) reservedAir
+      const list0 = await mcBlueprint.execute({ op: 'list' }, {});
+      const nowIso = new Date().toISOString();
+      const reg = await rt.commitDesignedBlueprint({
+        id: 't50_house',
+        worldKey: list0.worldKey,
+        label: '测试小屋',
+        pattern: 'architect',
+        origin: { x: 0, y: 70, z: 0 },
+        bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 6, y: 74, z: 6 } },
+        blocks: [
+          { x: 0, y: 70, z: 0, role: 'foundation', itemName: 'cobblestone' },
+          { x: 3, y: 74, z: 3, role: 'roof', itemName: 'birch_planks' },
+        ],
+        reservedAir: [
+          { x: 2, y: 71, z: 2, reason: 'interior_clear' },
+          { x: 2, y: 72, z: 2, reason: 'interior_clear' },
+        ],
+        status: 'in_progress',
+        everCompleted: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      assert.equal(reg?.ok, true, `登记测试蓝图失败: ${JSON.stringify(reg)}`);
+
+      // 标记蓝图地基 + 屋外脚手架 + 屋内误柱均为自放方块
+      rt.supervisor.recordSelfPlacedBlock({ x: 0, y: 70, z: 0 }, 'cobblestone');
+      rt.supervisor.recordSelfPlacedBlock({ x: 8, y: 71, z: 3 }, 'cobblestone');
+      rt.supervisor.recordSelfPlacedBlock({ x: 8, y: 72, z: 3 }, 'cobblestone');
+      rt.supervisor.recordSelfPlacedBlock({ x: 8, y: 73, z: 3 }, 'cobblestone');
+      rt.supervisor.recordSelfPlacedBlock({ x: 2, y: 71, z: 2 }, 'dirt');
+      rt.supervisor.recordSelfPlacedBlock({ x: 2, y: 72, z: 2 }, 'dirt');
+
+      // 1) mc_blueprint(op="scaffolds") 准确列出 5 格 / 2 处脚手架柱，排除蓝图本体地基 (0,70,0)，标记屋内柱 inReservedAir=true
+      const scRes = await mcBlueprint.execute({ op: 'scaffolds', id: 't50_house' }, {});
+      assert.equal(scRes?.ok, true, `op=scaffolds 应成功: ${JSON.stringify(scRes)}`);
+      assert.equal(scRes.totalCount, 5, `应检出 5 格脚手架且排除蓝图本体 (0,70,0): ${JSON.stringify(scRes)}`);
+      assert.equal(scRes.columnCount, 2);
+      const outCol = scRes.columns.find((c) => c.x === 8 && c.z === 3);
+      const inCol = scRes.columns.find((c) => c.x === 2 && c.z === 2);
+      assert.ok(outCol && outCol.minY === 71 && outCol.maxY === 73 && outCol.inReservedAir === false);
+      assert.ok(inCol && inCol.minY === 71 && inCol.maxY === 72 && inCol.inReservedAir === true);
+      assert.ok(typeof scRes.summaryCn === 'string' && scRes.summaryCn.includes('5 格自搭脚手架'));
+
+      // 2) mc_blueprint(op="verify") 同步顺带汇报 scaffolds 摘要
+      const verRes = await mcBlueprint.execute({ op: 'verify', id: 't50_house' }, {});
+      assert.equal(verRes?.ok, true);
+      assert.equal(verRes.scaffolds?.totalCount, 5);
+      assert.equal(verRes.scaffolds?.columnCount, 2);
+
+      // 3) 站在 3 格高室内 (y=71 下有 y=74 封顶) 调 pillarScaffold({ count: 3, checkFullHeadroom: true })：必须放 0 格即立刻报 ceiling_blocked
+      const probeCode = `
+export const meta = { name: 'headroom_probe', description: 'checkFullHeadroom probe', params: {} };
+export async function run(api) {
+  return await api.actions.pillarScaffold({ count: 3, maxHeightDelta: 3, allowCheapFromInventory: true, checkFullHeadroom: true });
+}`;
+      assert.equal((await rt.replaceBehavior('headroom_probe', probeCode)).ok, true);
+      const startH = await mcRunBehavior.execute({ name: 'headroom_probe' }, {});
+      assert.equal(startH?.ok, true);
+      const doneH = await waitFor(
+        () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === startH.runId),
+        8000,
+      );
+      assert.equal(doneH, true);
+      const outH = rt.getStatus().recentOutcomes.find((o) => o.runId === startH.runId)?.output;
+      assert.equal(outH?.ok, false, `3 格高室内 checkFullHeadroom 必须拒搭: ${JSON.stringify(outH)}`);
+      assert.equal(outH?.reason, 'ceiling_blocked');
+      assert.equal(outH?.heightGained, 0);
+      assert.equal(placedByBot, 0, 'checkFullHeadroom 拦截必须在放第一块圆石前就中止，不得在屋内多放 1 格废柱');
+    } finally {
+      await rt.dispose();
+      await conn.disconnect().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 50c. 已封顶小屋 (y=74 阁楼板) 站在室内 (4.5,71,4.5) 建屋顶 (y=76..77)：
+  //      绝不在室内调 pillarScaffold；先经门口到屋外，从屋外屋檐搭柱上顶，再铺完屋顶；
+  //      未完工默认 cleanScaffolds='on_complete' 保留脚手架并回报坐标，cleanScaffoldsOnly=true 时安全下楼全拆净
+  {
+    const blocks = [];
+    for (let x = 0; x <= 8; x += 1) {
+      for (let z = 0; z <= 8; z += 1) {
+        blocks.push({ x, y: 70, z, role: 'floor', itemName: 'birch_planks' });
+        blocks.push({ x, y: 74, z, role: 'roof', itemName: 'birch_planks' });
+      }
+    }
+    const upperRoof = [
+      { x: 4, y: 76, z: 4, role: 'roof', itemName: 'oak_stairs', facing: 'west' },
+      { x: 5, y: 76, z: 4, role: 'roof', itemName: 'oak_stairs', facing: 'west' },
+    ];
+    blocks.push(...upperRoof);
+
+    // Phase 1: 只给 1 个 oak_stairs -> 建 1 格后缺料未完工，验证：(a) 0 次室内搭柱 (b) 经门外走屋外屋檐上顶 (c) 全程 maxDropDown<=3 (d) 未完工保留脚手架并回报 scaffoldColumns
+    let cur = { x: 4.5, y: 71, z: 4.5 }; // 站在已封顶室内正中央
+    let stairsCount = 1;
+    const placedRoof = new Set();
+    const liveScaffolds = [];
+    const moveDropCaps = [];
+    let indoorPillarCalls = 0;
+    let exitedDoor = false;
+    let reclaimCalls = 0;
+
+    const bpObj = {
+      id: 'roofed_home',
+      label: '已封顶改建小屋',
+      bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 8, y: 78, z: 8 } },
+      doorOutside: { x: 4, y: 70, z: -2 },
+      blocks,
+    };
+    const makeReport = () => {
+      const rem = upperRoof.filter((b) => !placedRoof.has(`${b.x},${b.y},${b.z}`));
+      return {
+        summary: { state: rem.length === 0 ? 'intact' : 'in_progress', intactCount: blocks.length - rem.length, checkedBlocks: blocks.length, missingCount: rem.length },
+        missing: rem,
+        wrongBlocks: [],
+        blockedAir: [],
+        materialShortfall: stairsCount <= 0 && rem.length > 0 ? { oak_stairs: rem.length } : {},
+      };
+    };
+    const makeApi = () => ({
+      sense: {
+        vitals: async () => ({ position: { ...cur } }),
+        inventory: async () => ({
+          readable: true,
+          items: [
+            ...(stairsCount > 0 ? [{ name: 'oak_stairs', count: stairsCount }] : []),
+            { name: 'cobblestone', count: 32 },
+          ],
+        }),
+        blueprintStore: async (req) => {
+          if (req?.action === 'scaffolds') {
+            const cols = new Map();
+            for (const q of liveScaffolds) {
+              const ck = `${q.x},${q.z}`;
+              const c = cols.get(ck);
+              if (!c) cols.set(ck, { x: q.x, z: q.z, minY: q.y, maxY: q.y, height: 1, blockNames: ['cobblestone'], inReservedAir: false, distance: 1 });
+              else { c.minY = Math.min(c.minY, q.y); c.maxY = Math.max(c.maxY, q.y); c.height += 1; }
+            }
+            return {
+              ok: true,
+              totalCount: liveScaffolds.length,
+              columnCount: cols.size,
+              columns: [...cols.values()],
+              positions: liveScaffolds.map((q) => ({ ...q, blockName: 'cobblestone', source: 'active_stack', inReservedAir: false })),
+              summaryCn: liveScaffolds.length === 0 ? '当前未发现自搭残留脚手架方块。' : `当前共有 ${liveScaffolds.length} 格自搭脚手架。`,
+            };
+          }
+          return { ok: true, blueprint: bpObj, report: makeReport() };
+        },
+      },
+      actions: {
+        moveNear: async (args) => {
+          moveDropCaps.push(args.maxDropDown);
+          if (Math.hypot(args.position.x - 4.5, args.position.z - (-1.5)) <= 1.5) exitedDoor = true;
+          // 物理模拟：站在屋顶下方室内时无法穿天花板直飞 y>=75
+          if (cur.y < 74 && args.position.y >= 75 && cur.x >= 0 && cur.x <= 9 && cur.z >= 0 && cur.z <= 9) {
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          }
+          cur = { x: args.position.x, y: args.position.y, z: args.position.z };
+          return { ok: true, outcome: 'success' };
+        },
+        pillarScaffold: async (args) => {
+          assert.equal(args.checkFullHeadroom, true, 'build_blueprint 所有 pillarScaffold 必须带 checkFullHeadroom=true');
+          const insideHouse = cur.x >= 0 && cur.x <= 9 && cur.z >= 0 && cur.z <= 9 && cur.y < 74;
+          if (insideHouse) {
+            indoorPillarCalls += 1;
+            return { ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 };
+          }
+          const ps = [];
+          for (let i = 0; i < (args.count || 1); i += 1) {
+            const p = { x: Math.floor(cur.x), y: Math.floor(cur.y) + i, z: Math.floor(cur.z) };
+            ps.push(p);
+            liveScaffolds.push(p);
+          }
+          cur = { ...cur, y: Math.floor(cur.y) + ps.length };
+          return { ok: true, outcome: 'success', placedPositions: ps, heightGained: ps.length };
+        },
+        reclaimScaffolds: async () => {
+          reclaimCalls += 1;
+          const cnt = liveScaffolds.length;
+          liveScaffolds.length = 0;
+          return { ok: true, outcome: 'success', reclaimedCount: cnt, remainingPositions: [] };
+        },
+        place: async ({ position }) => {
+          assert.ok(cur.y >= 74, `严禁隔着 y=74 封顶天花板在室内盲放屋顶方块 (cur.y=${cur.y}, target.y=${position.y})`);
+          const eyeD = Math.hypot(cur.x - (position.x + 0.5), cur.y + 1.62 - (position.y + 0.5), cur.z - (position.z + 0.5));
+          assert.ok(eyeD <= 4.7, `放置时必须在手长内: eyeD=${eyeD.toFixed(2)}`);
+          stairsCount -= 1;
+          placedRoof.add(`${position.x},${position.y},${position.z}`);
+          return { ok: true, outcome: 'success' };
+        },
+        manageBlueprint: async () => ({ ok: true, report: makeReport() }),
+      },
+    });
+
+    const partialRes = await runner.start(
+      bbCode,
+      { id: 'roofed_home', maxPasses: 1 },
+      makeApi(),
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(indoorPillarCalls, 0, '已封顶房屋内严禁调用 pillarScaffold 垫脚！');
+    assert.equal(exitedDoor, true, '在室内遇到封顶屋顶上方目标，应先经门外绕行上屋顶');
+    assert.equal(placedRoof.size, 1, `爬上屋顶后应铺好手头 1 格屋顶楼梯: ${JSON.stringify(partialRes.output)}`);
+    assert.equal(reclaimCalls, 0, '默认 cleanScaffolds=on_complete 未完工时应暂保留脚手架供续建，由模型决定拆留');
+    assert.ok((partialRes.output?.scaffoldsKept ?? 0) > 0, `未完工保留脚手架时应回报 scaffoldsKept: ${JSON.stringify(partialRes.output)}`);
+    assert.ok(Array.isArray(partialRes.output?.scaffoldColumns) && partialRes.output.scaffoldColumns.length > 0);
+    assert.ok(moveDropCaps.length > 0 && moveDropCaps.every((d) => typeof d === 'number' && d <= 3), `施工期间所有 moveNear 必须限制 maxDropDown<=3: ${JSON.stringify(moveDropCaps)}`);
+
+    // Phase 2: 模型自主决定拆脚手架 -> 调用 build_blueprint({ id, cleanScaffoldsOnly: true })，安全下楼并全拆净
+    const cleanOnlyRes = await runner.start(
+      bbCode,
+      { id: 'roofed_home', cleanScaffoldsOnly: true },
+      makeApi(),
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(cleanOnlyRes.output?.ok, true, `cleanScaffoldsOnly 应拆净全部残留脚手架: ${JSON.stringify(cleanOnlyRes.output)}`);
+    assert.equal(cleanOnlyRes.output?.status, 'scaffolds_cleaned');
+    assert.ok((cleanOnlyRes.output?.scaffoldsReclaimed ?? 0) > 0);
+    assert.equal(cleanOnlyRes.output?.scaffoldsRemaining, 0);
+    assert.ok(cur.y <= 71, `拆柱前人若仍在 y=75 屋顶上应先安全下楼 (cur.y=${cur.y})`);
+  }
+
+  // 50d. 清障自顶向下挖除 3 格残留圆石柱 (73->72->71) + 屋顶高处保护站位 + 多层不可达高顶熔断
+  {
+    let cur = { x: 5.5, y: 74, z: 5.5 }; // 正踩在残柱 (5,73,5) 顶上
+    const dugYs = [];
+    const blockedAir = [
+      { x: 5, y: 71, z: 5, reason: 'terrain_clear', actual: 'cobblestone', clearable: true },
+      { x: 5, y: 72, z: 5, reason: 'terrain_clear', actual: 'cobblestone', clearable: true },
+      { x: 5, y: 73, z: 5, reason: 'terrain_clear', actual: 'cobblestone', clearable: true },
+    ];
+    let clearedAll = false;
+    const res = await runner.start(
+      bbCode,
+      { id: 'clear_pillar_topdown', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...cur } }),
+          inventory: async () => ({ readable: true, items: [] }),
+          blueprintStore: async () => ({
+            ok: true,
+            blueprint: { id: 'clear_pillar_topdown', label: '清残柱测试', bounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 10, y: 76, z: 10 } }, blocks: [{ x: 1, y: 70, z: 1, role: 'floor', itemName: 'cobblestone' }] },
+            report: {
+              summary: { state: clearedAll ? 'intact' : 'damaged', intactCount: 1, checkedBlocks: 1, missingCount: 0 },
+              missing: [],
+              wrongBlocks: [],
+              blockedAir: clearedAll ? [] : blockedAir,
+              materialShortfall: {},
+            },
+          }),
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            cur = { x: position.x, y: Math.min(cur.y, position.y), z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          dig: async ({ position }) => {
+            const onBlock = Math.floor(cur.x) === position.x && Math.floor(cur.z) === position.z && Math.floor(cur.y) - 1 === position.y;
+            if (onBlock) return { ok: false, outcome: 'failure', reason: 'footing_protected' };
+            dugYs.push(position.y);
+            if (dugYs.length >= 3) clearedAll = true;
+            return { ok: true, outcome: 'success' };
+          },
+          place: async () => ({ ok: true, outcome: 'success' }),
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: clearedAll ? 'intact' : 'damaged', intactCount: 1, checkedBlocks: 1, missingCount: 0 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, `站残柱顶清障应先迈离再自顶向下清完: ${JSON.stringify(res)}`);
+    assert.deepEqual(dugYs, [73, 72, 71], `残柱清障必须严格自顶向下 (73->72->71): ${JSON.stringify(dugYs)}`);
+  }
+
+  {
+    // 高屋顶保护高处站位（不赶回墙外）+ 多层不可达高顶熔断
+    let cur = { x: 4.5, y: 75, z: 4.5 };
+    const moves = [];
+    const builtBlocks = [
+      { x: 4, y: 74, z: 4, role: 'roof', itemName: 'birch_planks' },
+      { x: 5, y: 75, z: 4, role: 'roof', itemName: 'oak_stairs' },
+    ];
+    const missRoof = [{ x: 6, y: 79, z: 4, role: 'roof', itemName: 'oak_stairs', facing: 'west' }];
+    let placedHigh = false;
+    const res1 = await runner.start(
+      bbCode,
+      { id: 'roof_elevated', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...cur } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'oak_stairs', count: 4 }, { name: 'cobblestone', count: 8 }] }),
+          blueprintStore: async () => ({
+            ok: true,
+            blueprint: { id: 'roof_elevated', label: '高顶续建', bounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 10, y: 80, z: 10 } }, blocks: [...builtBlocks, ...missRoof] },
+            report: { summary: { state: placedHigh ? 'intact' : 'in_progress', intactCount: placedHigh ? 3 : 2, checkedBlocks: 3, missingCount: placedHigh ? 0 : 1 }, missing: placedHigh ? [] : missRoof, wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            moves.push({ ...position });
+            cur = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async ({ count }) => {
+            const ps = [];
+            for (let i = 0; i < count; i += 1) ps.push({ x: Math.floor(cur.x), y: Math.floor(cur.y) + i, z: Math.floor(cur.z) });
+            cur = { ...cur, y: cur.y + ps.length };
+            return { ok: true, outcome: 'success', placedPositions: ps, heightGained: ps.length };
+          },
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          place: async () => {
+            placedHigh = true;
+            return { ok: true, outcome: 'success' };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: placedHigh ? 'intact' : 'in_progress', intactCount: placedHigh ? 3 : 2, checkedBlocks: 3, missingCount: placedHigh ? 0 : 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res1.output?.ok, true, `站在屋顶高处应顺已建阶梯直接放完 y=79: ${JSON.stringify(res1)}`);
+    assert.equal(moves.some((m) => m.x < 0 || m.z < 0 || m.x > 10 || m.z > 10), false, `已站在屋顶面时绝不可被赶到墙外空转: ${JSON.stringify(moves)}`);
+
+    const multiHigh = [];
+    for (let y = 77; y <= 81; y += 1) {
+      for (let x = 2; x <= 9; x += 1) {
+        multiHigh.push({ x, y, z: 5, role: 'roof', itemName: 'oak_stairs', facing: 'west' });
+      }
+    }
+    let multiMvCalls = 0;
+    const res2 = await runner.start(
+      bbCode,
+      { id: 'multi_high_breaker', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 70, z: 0.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'oak_stairs', count: 50 }, { name: 'cobblestone', count: 50 }] }),
+          blueprintStore: async () => ({
+            ok: true,
+            blueprint: { id: 'multi_high_breaker', label: '高层熔断', bounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 12, y: 82, z: 10 } }, blocks: multiHigh },
+            report: { summary: { state: 'in_progress', intactCount: 0, checkedBlocks: multiHigh.length, missingCount: multiHigh.length }, missing: multiHigh, wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+        actions: {
+          moveNear: async () => { multiMvCalls += 1; return { ok: false, outcome: 'failure', reason: 'no_path' }; },
+          pillarScaffold: async () => ({ ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }),
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          place: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'in_progress', intactCount: 0, checkedBlocks: multiHigh.length, missingCount: multiHigh.length }, missing: multiHigh, wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res2.output?.ok, false);
+    assert.ok(multiMvCalls <= 14, `首层 y=77 证明不可达后必须熔断 y=78..81，不得逐层空转 (actual=${multiMvCalls})`);
+  }
+});
+
+// -------------------------------------------------------------------------
+// 51. 重生快捷栏同步 + equipItem 主手重发同步 + placeBlock/place_utility 错放校验 + equip_item 副手/中文别名
+// -------------------------------------------------------------------------
+await test('51. 重生快捷栏防失步、放置错方块拦截与 equip_item 副手/中文别名兼容', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const okCtx = { checkAlive: () => ({ ok: true }), remainingMs: 4000, now: 1000 };
+
+  // 51a. installHotbarRespawnSyncPatch：死亡前选在 2 号格，respawn 后自动重置为 0 号格并向服务端写 held_item_slot
+  {
+    const clientEmitter = new EventEmitter();
+    const botEmitter = new EventEmitter();
+    const writtenPackets = [];
+    let heldUpdated = 0;
+    const fakeBot = Object.assign(botEmitter, {
+      quickBarSlot: 2,
+      updateHeldItem: () => { heldUpdated += 1; },
+      _client: Object.assign(clientEmitter, {
+        write: (name, params) => { writtenPackets.push({ name, params }); },
+      }),
+    });
+    installHotbarRespawnSyncPatch(fakeBot);
+    installHotbarRespawnSyncPatch(fakeBot); // 幂等
+
+    clientEmitter.emit('respawn', {});
+    assert.equal(fakeBot.quickBarSlot, 0, 'client respawn 后应把 quickBarSlot 归零');
+    assert.equal(writtenPackets.length, 1);
+    assert.deepEqual(writtenPackets[0], { name: 'held_item_slot', params: { slotId: 0 } });
+    assert.ok(heldUpdated >= 1);
+
+    fakeBot.quickBarSlot = 4;
+    botEmitter.emit('respawn');
+    assert.equal(fakeBot.quickBarSlot, 0, 'bot respawn 后应强制同步回 0 号格');
+    assert.equal(writtenPackets.length, 2);
+    assert.deepEqual(writtenPackets[1], { name: 'held_item_slot', params: { slotId: 0 } });
+  }
+
+  // 51b. equipItem(..., 'hand')：即便 Mineflayer 同槽位短路，也向服务端补发幂等 held_item_slot
+  {
+    const writtenPackets = [];
+    const bedItem = { name: 'light_gray_bed', count: 1, slot: 38, type: 901 };
+    const eqBot = {
+      entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+      heldItem: bedItem,
+      quickBarSlot: 2,
+      inventory: { items: () => [bedItem] },
+      itemByName: (n) => (n === 'light_gray_bed' ? bedItem : null),
+      equip: async () => { /* 模拟 Mineflayer 同槽位直接 return，不发包 */ },
+      updateHeldItem: () => {},
+      _client: { write: (name, params) => { writtenPackets.push({ name, params }); } },
+      blockAt: () => null,
+      dig: async () => {},
+      placeBlock: async () => {},
+      attack: async () => {},
+      entityById: () => null,
+    };
+    const eqRes = await equipItem(eqBot)({ itemName: 'light_gray_bed', destination: 'hand' }, okCtx);
+    assert.equal(eqRes.outcome, 'success');
+    assert.ok(
+      writtenPackets.some((p) => p.name === 'held_item_slot' && p.params?.slotId === 2),
+      `equipItem 命中同槽位短路时仍须补发 held_item_slot(2)，实际=${JSON.stringify(writtenPackets)}`,
+    );
+  }
+
+  // 51c. placeBlock：手持 light_gray_bed 却被服务端落成 oak_log 时，必须报 failure(placed_wrong_block) 并重发 held_item_slot
+  {
+    const writtenPackets = [];
+    const blocks = new Map([
+      ['1,63,0', makeBlock('birch_planks', 1, 63, 0)],
+      ['0,63,0', makeBlock('birch_planks', 0, 63, 0)],
+      ['1,64,0', makeBlock('air', 1, 64, 0)],
+      ['0,64,0', makeBlock('air', 0, 64, 0)],
+    ]);
+    let heldObj = { name: 'light_gray_bed', count: 1, slot: 38 };
+    let serverPlacedName = 'oak_log';
+    const placeBot = {
+      entity: { position: { x: 2.5, y: 64, z: 0.5 } },
+      get heldItem() { return heldObj; },
+      quickBarSlot: 2,
+      updateHeldItem: () => {},
+      _client: { write: (name, params) => { writtenPackets.push({ name, params }); } },
+      blockAt: (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      look: async () => {},
+      waitForTicks: async () => {},
+      placeBlock: async (ref, face) => {
+        const tx = Math.floor(ref.position.x + face.x);
+        const ty = Math.floor(ref.position.y + face.y);
+        const tz = Math.floor(ref.position.z + face.z);
+        blocks.set(`${tx},${ty},${tz}`, makeBlock(serverPlacedName, tx, ty, tz));
+      },
+      _placeBlockWithOptions: async (ref, face) => {
+        const tx = Math.floor(ref.position.x + face.x);
+        const ty = Math.floor(ref.position.y + face.y);
+        const tz = Math.floor(ref.position.z + face.z);
+        blocks.set(`${tx},${ty},${tz}`, makeBlock(serverPlacedName, tx, ty, tz));
+      },
+      dig: async () => {},
+      attack: async () => {},
+      equip: async () => {},
+      entityById: () => null,
+      itemByName: () => null,
+    };
+
+    const wrongRes = await placeBlock(placeBot)({ placePos: { x: 1, y: 64, z: 0 }, facing: 'west' }, okCtx);
+    assert.equal(wrongRes.outcome, 'failure', `落成 oak_log 时绝不能报成功: ${JSON.stringify(wrongRes)}`);
+    assert.equal(wrongRes.reason, 'placed_wrong_block');
+    assert.equal(wrongRes.output?.expected, 'light_gray_bed');
+    assert.equal(wrongRes.output?.placed, 'oak_log');
+    assert.deepEqual(wrongRes.output?.misplacedPosition, { x: 1, y: 64, z: 0 });
+    assert.ok(
+      writtenPackets.some((p) => p.name === 'held_item_slot' && p.params?.slotId === 2),
+      '检测到错放方块后应立刻补发 held_item_slot 同步快捷栏',
+    );
+
+    // 正常放对床 + 火把变墙上火把仍应成功
+    blocks.set('1,64,0', makeBlock('air', 1, 64, 0));
+    serverPlacedName = 'light_gray_bed';
+    const rightBedRes = await placeBlock(placeBot)({ placePos: { x: 1, y: 64, z: 0 }, facing: 'west' }, okCtx);
+    assert.equal(rightBedRes.outcome, 'success', `正确落成 light_gray_bed 应成功: ${JSON.stringify(rightBedRes)}`);
+
+    blocks.set('1,64,0', makeBlock('air', 1, 64, 0));
+    heldObj = { name: 'torch', count: 4, slot: 39 };
+    serverPlacedName = 'wall_torch';
+    const torchRes = await placeBlock(placeBot)({ placePos: { x: 1, y: 64, z: 0 } }, okCtx);
+    assert.equal(torchRes.outcome, 'success', `torch 落成 wall_torch 应视为合法匹配: ${JSON.stringify(torchRes)}`);
+  }
+
+  // 51d. place_utility：底层返回 placed='oak_log' 时绝不伪造床放置成功
+  {
+    const utilCode = builtins.get('place_utility').code;
+    const wrongUtilRes = await runner.start(
+      utilCode,
+      { itemName: 'light_gray_bed', position: { x: 859, y: 71, z: -94 }, facing: 'west' },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 861, y: 71, z: -94 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'light_gray_bed', count: 1 }] }),
+        },
+        actions: {
+          place: async () => ({ ok: true, outcome: 'success', placed: 'oak_log', position: { x: 859, y: 71, z: -94 } }),
+        },
+      },
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(wrongUtilRes.output?.ok, false, `place_utility 发现实际落成 oak_log 必须报错: ${JSON.stringify(wrongUtilRes)}`);
+    assert.equal(wrongUtilRes.output?.reason, 'placed_wrong_block');
+    assert.equal(wrongUtilRes.output?.placedBlock, 'oak_log');
+    assert.equal(wrongUtilRes.output?.bedHeadPosition, undefined, '放错方块时不得伪造 bedHeadPosition');
+  }
+
+  // 51e. equip_item：兼容 slot:'offhand' 与中文物品/槽位别名
+  {
+    const eqCode = builtins.get('equip_item').code;
+    const eqCalls = [];
+    for (const p of [
+      { itemName: 'shield', slot: 'offhand' },
+      { itemName: '盾牌', destination: '副手' },
+    ]) {
+      const r = await runner.start(
+        eqCode,
+        p,
+        {
+          sense: {},
+          actions: {
+            equip: async (args) => {
+              eqCalls.push(args);
+              return { ok: true, outcome: 'success' };
+            },
+          },
+        },
+        { timeoutMs: 3000 },
+      ).done;
+      assert.equal(r.output?.ok, true, `equip_item(${JSON.stringify(p)}) 应成功: ${JSON.stringify(r)}`);
+      assert.equal(r.output?.itemName, 'shield');
+      assert.equal(r.output?.destination, 'off-hand');
+    }
+    assert.deepEqual(eqCalls, [
+      { itemName: 'shield', destination: 'off-hand' },
+      { itemName: 'shield', destination: 'off-hand' },
+    ]);
+  }
+});
+
+// -------------------------------------------------------------------------
+// 52. build_blueprint 施工二层：有现成上楼路径（allowPlace=false 可达）时优先走上二楼，零次调用 pillarScaffold
+// -------------------------------------------------------------------------
+await test('52. build_blueprint 施工二层优先无垫脚走现有楼梯/梯子上楼，零次调用 pillarScaffold', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const bbCode = builtins.get('build_blueprint').code;
+  let curPos = { x: 2.5, y: 71, z: 2.5 }; // 一楼地面 y=71，携带充足圆石且存在 y=74 地板分隔层
+  let scaffoldCallCount = 0;
+  const moveCalls = [];
+  const floor1Deck = [];
+  for (let x = 0; x <= 6; x += 1) {
+    for (let z = 0; z <= 6; z += 1) {
+      floor1Deck.push({ x, y: 74, z, role: 'floor', itemName: 'birch_planks' });
+    }
+  }
+  const secondFloorTargets = [
+    { x: 1, y: 75, z: 1, role: 'wall', itemName: 'birch_planks' },
+    { x: 2, y: 76, z: 1, role: 'wall', itemName: 'birch_planks' },
+    { x: 3, y: 77, z: 1, role: 'wall', itemName: 'birch_planks' },
+  ];
+  const allBlocks = [...floor1Deck, ...secondFloorTargets];
+  const placedKeys = new Set();
+  const bpObj = {
+    id: 'second_floor_walkup',
+    label: '二层现成梯路测试',
+    bounds: { min: { x: 0, y: 71, z: 0 }, max: { x: 6, y: 78, z: 6 } },
+    doorOutside: { x: -1, y: 71, z: 3 },
+    blocks: allBlocks,
+  };
+  const makeRep = () => {
+    const rem = secondFloorTargets.filter((b) => !placedKeys.has(`${b.x},${b.y},${b.z}`));
+    return {
+      summary: {
+        state: rem.length === 0 ? 'intact' : 'in_progress',
+        intactCount: floor1Deck.length + secondFloorTargets.length - rem.length,
+        checkedBlocks: allBlocks.length,
+        missingCount: rem.length,
+      },
+      missing: rem,
+      wrongBlocks: [],
+      blockedAir: [],
+      materialShortfall: {},
+    };
+  };
+
+  const res = await runner.start(
+    bbCode,
+    { id: 'second_floor_walkup', maxPasses: 2 },
+    {
+      sense: {
+        vitals: async () => ({ position: { ...curPos } }),
+        inventory: async () => ({
+          readable: true,
+          items: [
+            { name: 'birch_planks', count: 32 },
+            { name: 'cobblestone', count: 32 },
+          ],
+        }),
+        findSafeSpot: async ({ around }) => {
+          if (Math.floor(around.y) >= 75) {
+            return { found: true, position: { x: 2.5, y: 75, z: 2.5 } };
+          }
+          return { found: false };
+        },
+        blueprintStore: async (req) => {
+          if (req?.action === 'scaffolds') {
+            return { ok: true, totalCount: 0, columnCount: 0, columns: [], positions: [], summaryCn: '' };
+          }
+          return { ok: true, blueprint: bpObj, report: makeRep() };
+        },
+      },
+      actions: {
+        moveNear: async (args) => {
+          moveCalls.push({
+            x: args.position.x,
+            y: args.position.y,
+            z: args.position.z,
+            allowPlace: args.allowPlace,
+            verticalTolerance: args.verticalTolerance,
+          });
+          // 模拟存在现成楼梯/梯子：即使 allowPlace === false，也能顺利登上二楼 y=75
+          if (args.position.y >= 75) {
+            curPos = { x: args.position.x, y: 75, z: args.position.z };
+          } else {
+            curPos = { x: args.position.x, y: Math.max(curPos.y, args.position.y), z: args.position.z };
+          }
+          return { ok: true, outcome: 'success' };
+        },
+        pillarScaffold: async () => {
+          scaffoldCallCount += 1;
+          return { ok: false, outcome: 'failure', reason: 'unexpected_scaffold', placedPositions: [], heightGained: 0 };
+        },
+        place: async ({ position }) => {
+          const eyeD = Math.hypot(curPos.x - (position.x + 0.5), curPos.y + 1.62 - (position.y + 0.5), curPos.z - (position.z + 0.5));
+          assert.ok(eyeD <= 4.7, `二层放块应在触及距离内: eyeD=${eyeD.toFixed(2)}`);
+          placedKeys.add(`${position.x},${position.y},${position.z}`);
+          return { ok: true, outcome: 'success' };
+        },
+        manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+
+  assert.equal(res.output?.ok, true, `走现有楼梯/梯子上二层应顺利完工: ${JSON.stringify(res.output)}`);
+  assert.equal(scaffoldCallCount, 0, '有现成二楼通路时绝不能调用 pillarScaffold 垫脚！');
+  assert.equal(placedKeys.size, secondFloorTargets.length);
+  assert.ok(
+    moveCalls.some((m) => m.y >= 75 && m.allowPlace === false),
+    `应先发起 allowPlace=false 的二楼上楼寻路，实测 moveCalls=${JSON.stringify(moveCalls)}`,
+  );
+});
+
+// -------------------------------------------------------------------------
+// 53. watchEvents 同伴聊天/初始玩家基线过滤、假雷暴天气修复、远距砍树全砍+防ceiling_blocked脚手架全清
+// -------------------------------------------------------------------------
+await test('53. watchEvents 同伴静默与基线防误断、假雷暴天气修复及砍树全砍/脚手架零残留', async () => {
+  // 53a. 假雷暴天气：isRaining=false 且 thunderState>0 时，proprioception 必须判为 clear 且 rain watcher 不触发
+  const clearWithStaleThunderExtras = {
+    dimension: 'overworld',
+    timeOfDay: 4000,
+    isRaining: false,
+    thunderState: 1.0,
+  };
+  const propClear = sampleProprioception(null, { health: 20, food: 20, airborne: false, position: { x: 0, y: 64, z: 0 } }, clearWithStaleThunderExtras);
+  assert.equal(propClear.weather, 'clear', 'isRaining=false 但 thunderState>0 不应误判为雷暴');
+  const propThunder = sampleProprioception(null, { health: 20, food: 20, airborne: false, position: { x: 0, y: 64, z: 0 } }, { ...clearWithStaleThunderExtras, isRaining: true });
+  assert.equal(propThunder.weather, 'thunder', 'isRaining=true 且 thunderState>0 才应判为雷暴');
+
+  const rainSpecs = normalizeWatchEvents(['rain']);
+  assert.equal(rainSpecs.ok, true);
+  const rainBaseline = captureWatchBaseline(clearWithStaleThunderExtras, null, 1000);
+  const staleThunderHit = evaluateTickWatchEvents(rainSpecs.watchEvents, rainBaseline, {
+    vitals: { health: 20, food: 20, airborne: false, position: { x: 0, y: 64, z: 0 } },
+    extras: clearWithStaleThunderExtras,
+    observed: [],
+    inventory: null,
+    bot: null,
+    nowMs: 2000,
+  });
+  assert.equal(staleThunderHit, null, '残留 thunderState>0 且未下雨时不应触发 rain watcher');
+
+  // 53b. player_nearby 基线防自断 + 同伴过滤；player_chat 同伴发言不中断、人类玩家发言中断
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-watch-fix-'));
+  let nowMs = 1_796_800_000_000;
+  const blocks = new Map();
+  for (let x = -8; x <= 8; x += 1) {
+    for (let z = -8; z <= 8; z += 1) blocks.set(`${x},63,${z}`, makeBlock('stone', x, 63, z));
+  }
+  const fakeBot = makeFakeBot({ position: { x: 0.5, y: 64, z: 0.5 }, blocks, timeOfDay: 2000 });
+  if (typeof fakeBot.setControlState !== 'function') fakeBot.setControlState = () => {};
+  if (typeof fakeBot.clearControlStates !== 'function') fakeBot.clearControlStates = () => {};
+  fakeBot.entities.owner1 = { id: 101, type: 'player', username: 'IriskaDev', position: makeVec3(7.5, 64, 0.5) };
+  fakeBot.entities.comp1 = { id: 102, type: 'player', username: 'DeepSeekChan', position: makeVec3(3.5, 64, 0.5) };
+
+  const conn = new McConnection({ host: '127.0.0.1', port: 25565, username: 'Jiminai', offlineMode: true, viewDistance: 32 }, async () => fakeBot);
+  await conn.connect();
+  const haltBarrier = new PerEntityHaltBarrier('ent-wfix');
+  const runner = new WorkerScriptRunner();
+  const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+  const observations = [];
+  const rt = new CharacterRuntime({
+    entityId: 'ent-wfix',
+    username: 'Jiminai',
+    connection: conn,
+    haltBarrier,
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore: store,
+    defaultViewDistance: 32,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 5000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => nowMs,
+    isUserAccount: (sp) => sp === 'IriskaDev',
+    getWorldCompanions: () => [{ entityId: 'ent-ds', username: 'DeepSeekChan', displayName: 'DeepSeek' }],
+    onObservation: (ev) => observations.push(ev),
+  });
+  try {
+    await store.replace(
+      'ent-wfix',
+      'w_ok',
+      "export const meta = { name: 'w_ok', description: 'ok step', params: {} };\nexport async function run(api, params) { await api.sleep(Number(params?.ms || 900)); return { ok: true, outcome: 'success' }; }",
+    );
+    const runTool = createMcTools(rt).find((t) => t.name === 'mc_run_behavior');
+    await rt.pollPerceptionNow();
+
+    // 启动时人类玩家本就在 7 格、同伴在 3 格 -> player_nearby(16) 不应 0 秒自断
+    observations.length = 0;
+    const q1 = await runTool.execute({ name: 'w_ok', params: { ms: 900 }, watchEvents: ['player_chat', 'player_nearby'] });
+    assert.equal(q1.ok, true);
+    nowMs += 500;
+    await rt.pollPerceptionNow();
+    fakeBot.emit('chat', 'DeepSeekChan', '主人先去忙~');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      observations.some((o) => o.meta?.wakeReason === 'watch-event-triggered'),
+      false,
+      '既有近处玩家/同伴与同伴闲聊不应中断队列',
+    );
+    // 人类玩家说话仍立即中断
+    fakeBot.emit('chat', 'IriskaDev', '停一下');
+    const humanChatHit = await waitFor(
+      () => observations.some((o) => o.meta?.wakeReason === 'watch-event-triggered' && o.meta?.watchKind === 'player_chat'),
+      1500,
+    );
+    assert.equal(humanChatHit, true, '人类玩家发言仍应立即中断队列');
+
+    // 显式指定 playerName 监听同伴说话时应允许触发
+    observations.length = 0;
+    const q2 = await runTool.execute({ name: 'w_ok', params: { ms: 900 }, watchEvents: ['player_chat(DeepSeekChan)'] });
+    assert.equal(q2.ok, true);
+    fakeBot.emit('chat', 'DeepSeekChan', '我好了');
+    const namedCompHit = await waitFor(
+      () => observations.some((o) => o.meta?.wakeReason === 'watch-event-triggered' && o.meta?.watchKind === 'player_chat'),
+      1500,
+    );
+    assert.equal(namedCompHit, true, '显式指定 playerName 监听同伴发言应能中断');
+
+    // 人类玩家 4 秒后从远处贴近到 <=5 格应触发 player_nearby；此前同伴走动不触发
+    observations.length = 0;
+    fakeBot.entities.owner1.position = makeVec3(12.5, 64, 0.5);
+    await rt.pollPerceptionNow();
+    const q3 = await runTool.execute({ name: 'w_ok', params: { ms: 1200 }, watchEvents: ['player_nearby'] });
+    assert.equal(q3.ok, true);
+    fakeBot.entities.owner1.position = makeVec3(3.5, 64, 0.5);
+    nowMs += 4500;
+    await rt.pollPerceptionNow();
+    const approachedHit = await waitFor(
+      () => observations.some((o) => o.meta?.wakeReason === 'watch-event-triggered' && o.meta?.watchKind === 'player_nearby'),
+      1500,
+    );
+    assert.equal(approachedHit, true, '玩家 4 秒后主动贴近到 <=5 格应触发 player_nearby');
+  } finally {
+    await rt.dispose();
+    await conn.disconnect();
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 53c. dig_blocks 在默认 scanNaturalTree 无返回、但 findBlock 命中远处白桦时，仍调用 scanNaturalTree({ position }) 砍完全树、
+  //       遇 ceiling_blocked 自动换正交邻格垫脚，且在 reclaimScaffolds 前先下柱、零残留
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const digCode = builtins.get('dig_blocks').code;
+  const gatherCode = builtins.get('gather').code;
+
+  const treeLogs = [];
+  for (let y = 64; y <= 70; y += 1) treeLogs.push({ x: 26, y, z: 0, name: 'birch_log' });
+  const liveLogs = new Set(treeLogs.map((l) => `${l.x},${l.y},${l.z}`));
+  const scaffSet = new Set();
+  let curBotPos = { x: 0.5, y: 64, z: 0.5 };
+  const eventsLog = [];
+  const runDig = await runner.start(
+    digCode,
+    { blockName: 'birch_log', count: 3, maxDistance: 32 },
+    {
+      sense: {
+        vitals: async () => ({ position: { ...curBotPos }, health: 20 }),
+        scanNaturalTree: async (opts) => {
+          if (!opts?.position) return { found: false, isNatural: false, logs: [], basePositions: [] };
+          const hit = treeLogs.find((l) => liveLogs.has(`${l.x},${l.y},${l.z}`));
+          if (!hit) return { found: false, isNatural: false, logs: [], basePositions: [] };
+          return {
+            found: true,
+            isNatural: true,
+            logName: 'birch_log',
+            minY: 64,
+            maxY: 70,
+            basePositions: [{ x: 26, y: 64, z: 0 }],
+            logs: treeLogs.filter((l) => liveLogs.has(`${l.x},${l.y},${l.z}`)),
+          };
+        },
+        findBlock: async () => {
+          const hit = treeLogs.find((l) => liveLogs.has(`${l.x},${l.y},${l.z}`));
+          return hit ? { found: true, position: { ...hit }, name: 'birch_log' } : { found: false };
+        },
+        inspectBlock: async () => ({ found: true, name: 'air' }),
+        socialContext: async () => ({ activePlayerMiningBlocks: [] }),
+        findSafeSpot: async ({ around }) => ({ found: true, position: { x: around.x + 2, y: 64, z: around.z } }),
+      },
+      actions: {
+        moveNear: async ({ position }) => {
+          curBotPos = { x: position.x, y: position.y, z: position.z };
+          return { ok: true, outcome: 'success' };
+        },
+        pillarScaffold: async ({ count }) => {
+          // 在 (26,y,0) 上方有树干封顶，换到正交邻格才允许搭柱
+          if (Math.floor(curBotPos.x) === 26 && Math.floor(curBotPos.z) === 0) {
+            return { ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 };
+          }
+          const placed = [];
+          const bx = Math.floor(curBotPos.x), bz = Math.floor(curBotPos.z), by = Math.floor(curBotPos.y);
+          for (let i = 0; i < Math.min(3, count || 1); i += 1) {
+            const p = { x: bx, y: by + i, z: bz };
+            placed.push(p);
+            scaffSet.add(`${p.x},${p.y},${p.z}`);
+          }
+          curBotPos = { x: bx + 0.5, y: by + placed.length, z: bz + 0.5 };
+          eventsLog.push('pillar');
+          return { ok: true, outcome: 'success', placedPositions: placed, heightGained: placed.length };
+        },
+        dig: async ({ position }) => {
+          const eyeD = Math.hypot(curBotPos.x - (position.x + 0.5), curBotPos.y + 1.62 - (position.y + 0.5), curBotPos.z - (position.z + 0.5));
+          if (eyeD > 4.6) return { ok: false, outcome: 'failure', reason: 'out_of_reach' };
+          liveLogs.delete(`${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`);
+          return { ok: true, outcome: 'success', before: 'birch_log' };
+        },
+        reclaimScaffolds: async ({ positions }) => {
+          const rem = [];
+          let reclaimedCount = 0;
+          const standingKey = `${Math.floor(curBotPos.x)},${Math.floor(curBotPos.y) - 1},${Math.floor(curBotPos.z)}`;
+          eventsLog.push(`reclaim@${standingKey}`);
+          for (const p of positions || []) {
+            const k = `${p.x},${p.y},${p.z}`;
+            if (!scaffSet.has(k)) continue;
+            if (k === standingKey) {
+              rem.push(p);
+            } else {
+              scaffSet.delete(k);
+              reclaimedCount += 1;
+            }
+          }
+          return { ok: rem.length === 0, outcome: rem.length === 0 ? 'success' : 'failure', reclaimedCount, remainingPositions: rem };
+        },
+      },
+    },
+    { timeoutMs: 5000 },
+  ).done;
+  assert.equal(runDig.output?.ok, true, `dig_blocks 远处白桦应全砍完并收净脚手架: ${JSON.stringify(runDig)}`);
+  assert.equal(liveLogs.size, 0, '7 格远距白桦必须一格不漏全部砍完');
+  assert.equal(scaffSet.size, 0, '砍树搭的脚手架必须在下柱后全部拆净，不得残留');
+  assert.ok(eventsLog.includes('pillar'), '高树顶部够不到时应换正交邻格成功垫脚');
+
+  // 53d. gather 遇到 reclaimScaffolds 初次返回 out_of_reach 时，走近并二次回收清零
+  const gLogs = [];
+  for (let y = 64; y <= 70; y += 1) gLogs.push({ x: 5, y, z: 0, name: 'birch_log' });
+  const gLive = new Set(gLogs.map((l) => `${l.x},${l.y},${l.z}`));
+  const gScaff = new Set();
+  let gPos = { x: 4.5, y: 64, z: 0.5 };
+  let reclaimTryCount = 0;
+  const runGather = await runner.start(
+    gatherCode,
+    { blockName: 'birch_log', targetCount: 4 },
+    {
+      sense: {
+        vitals: async () => ({ position: { ...gPos }, health: 20 }),
+        inventory: async () => ({ readable: true, emptySlots: 10, items: [], tools: [] }),
+        socialContext: async () => ({ activePlayerMiningBlocks: [] }),
+        inspectBlock: async () => ({ found: true, name: 'air' }),
+        findSafeSpot: async ({ around }) => ({ found: true, position: { x: around.x + 8, y: 64, z: around.z } }),
+        scanNaturalTree: async ({ excludePositions = [] }) => {
+          const ex = new Set(excludePositions.map((p) => `${p.x},${p.y},${p.z}`));
+          const rem = gLogs.filter((l) => gLive.has(`${l.x},${l.y},${l.z}`) && !ex.has(`${l.x},${l.y},${l.z}`));
+          if (rem.length === 0) return { found: false, isNatural: false, logs: [], basePositions: [] };
+          return { found: true, isNatural: true, logName: 'birch_log', minY: 64, maxY: 70, strategy: 'scaffold_pillar', basePositions: [{ x: 5, y: 64, z: 0 }], logs: rem };
+        },
+        findBlock: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async ({ position }) => {
+          gPos = { x: position.x, y: position.y, z: position.z };
+          return { ok: true, outcome: 'success' };
+        },
+        stopMove: async () => ({ ok: true }),
+        noteProgress: async () => ({ ok: true }),
+        pillarScaffold: async () => {
+          const p = { x: 4, y: 64, z: 0 };
+          gScaff.add('4,64,0');
+          gPos = { x: 4.5, y: 65, z: 0.5 };
+          return { ok: true, outcome: 'success', placedPositions: [p], heightGained: 1 };
+        },
+        dig: async ({ position }) => {
+          gLive.delete(`${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`);
+          return { ok: true, outcome: 'success' };
+        },
+        reclaimScaffolds: async ({ positions }) => {
+          reclaimTryCount += 1;
+          const rem = [];
+          let reclaimedCount = 0;
+          for (const p of positions || []) {
+            const k = `${p.x},${p.y},${p.z}`;
+            if (!gScaff.has(k)) continue;
+            const d = Math.hypot(gPos.x - (p.x + 0.5), gPos.y + 1.62 - (p.y + 0.5), gPos.z - (p.z + 0.5));
+            if (d > 5.2) rem.push(p);
+            else { gScaff.delete(k); reclaimedCount += 1; }
+          }
+          return { ok: rem.length === 0, outcome: rem.length === 0 ? 'success' : 'failure', reclaimedCount, remainingPositions: rem };
+        },
+      },
+    },
+    { timeoutMs: 5000 },
+  ).done;
+  assert.equal(runGather.output?.ok, true, `gather 应砍完树并回收脚手架: ${JSON.stringify(runGather)}`);
+  assert.equal(gLive.size, 0);
+  assert.equal(gScaff.size, 0, 'stepAside 跑远后 out_of_reach 残留脚手架必须二次靠近回收清零');
+  assert.ok(reclaimTryCount >= 2);
+});
+
+// -------------------------------------------------------------------------
+// 54. 防抽其他玩家脚底支撑 + fight_hostile 免疫 damaged/hostile_nearby 自断 + 杂活不屏蔽受击闪避
+// -------------------------------------------------------------------------
+await test('54. 禁止挖空在线玩家脚下方块 + 战斗免疫 damaged/hostile_nearby 队列自断与别名兼容 + 杂活保留受击闪避', async () => {
+  // 54a. DigSafetyEvaluator 与 VirtualWorld.asBotView 禁止挖空其他玩家脚下方块（旁观者/ignoreDanger 放行）
+  const footBlocks = new Map();
+  for (let x = -4; x <= 6; x += 1) {
+    for (let z = -4; z <= 4; z += 1) {
+      footBlocks.set(`${x},63,${z}`, makeBlock(x === 2 && z === 0 ? 'iron_ore' : 'stone', x, 63, z));
+    }
+  }
+  const footBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks: footBlocks,
+    entities: {
+      p1: { id: 301, type: 'player', username: 'IriskaDev', name: 'player', position: { x: 2.4, y: 64, z: 0.5 } },
+    },
+  });
+  footBot.username = 'DeepSeekChan';
+  footBot.players = {
+    DeepSeekChan: { gamemode: 0, entity: footBot.entity },
+    IriskaDev: { gamemode: 0, entity: footBot.entities.p1 },
+  };
+  const evaluator = new DigSafetyEvaluator();
+  const explicitBlocked = evaluator.checkCanDig(footBot, { x: 2, y: 63, z: 0 }, {
+    mode: 'explicit_dig',
+    selfPosition: { x: 0.5, y: 64, z: 0.5 },
+  });
+  assert.equal(explicitBlocked.allowed, false, '显式挖掘绝不允许拆空其他存活玩家脚下方块');
+  assert.equal(explicitBlocked.reason, 'footing_support');
+
+  const vw = new VirtualWorldReader(footBot);
+  const pathBlocked = evaluator.checkCanDig(vw.asBotView({ x: 0.5, y: 64, z: 0.5 }), { x: 2, y: 63, z: 0 }, {
+    mode: 'pathing',
+    selfPosition: { x: 0.5, y: 64, z: 0.5 },
+  });
+  assert.equal(pathBlocked.allowed, false, '寻路破障经 VirtualWorldReader.asBotView 也绝不能挖玩家脚底');
+  assert.equal(pathBlocked.reason, 'footing_support');
+
+  footBot.players.IriskaDev.gamemode = 3;
+  const spectatorAllowed = evaluator.checkCanDig(footBot, { x: 2, y: 63, z: 0 }, {
+    mode: 'explicit_dig',
+    selfPosition: { x: 0.5, y: 64, z: 0.5 },
+  });
+  assert.equal(spectatorAllowed.allowed, true, '旁观模式玩家不占据实体支撑，应允许正常挖矿');
+
+  footBot.players.IriskaDev.gamemode = 0;
+  const forcedAllowed = evaluator.checkCanDig(footBot, { x: 2, y: 63, z: 0 }, {
+    mode: 'explicit_dig',
+    selfPosition: { x: 0.5, y: 64, z: 0.5 },
+    ignoreDanger: true,
+  });
+  assert.equal(forcedAllowed.allowed, true);
+
+  // 54b & 54c. fight_hostile 免疫 damaged/hostile_nearby 自断 + 别名兼容 + 杂活保留受击闪避
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-combat-guard-'));
+  let nowMs = 1_796_800_000_000;
+  const arenaBlocks = new Map();
+  for (let x = -8; x <= 8; x += 1) {
+    for (let z = -8; z <= 8; z += 1) {
+      arenaBlocks.set(`${x},63,${z}`, makeBlock('stone', x, 63, z));
+    }
+  }
+  const arenaBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks: arenaBlocks,
+    entities: {
+      z1: { id: 401, name: 'zombie', type: 'hostile', position: { x: 2.5, y: 64, z: 0.5 } },
+    },
+  });
+  arenaBot.health = 20;
+  if (typeof arenaBot.setControlState !== 'function') arenaBot.setControlState = () => {};
+  if (typeof arenaBot.clearControlStates !== 'function') arenaBot.clearControlStates = () => {};
+
+  const conn = new McConnection(
+    { host: '127.0.0.1', port: 25565, username: 'miao', offlineMode: true, viewDistance: 32 },
+    async () => arenaBot,
+  );
+  await conn.connect();
+  const haltBarrier = new PerEntityHaltBarrier('ent-combat-guard');
+  const runner = new WorkerScriptRunner();
+  const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+  const observations = [];
+  const rt = new CharacterRuntime({
+    entityId: 'ent-combat-guard',
+    username: 'miao',
+    connection: conn,
+    haltBarrier,
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore: store,
+    defaultViewDistance: 32,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 5000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => nowMs,
+    onObservation: (ev) => observations.push(ev),
+  });
+
+  try {
+    await store.replace(
+      'ent-combat-guard',
+      'fight_hostile',
+      "export const meta = { name: 'fight_hostile', description: 'combat stub', params: { targetName: { type: 'string', default: '' }, maxDistance: { type: 'number', default: 24 }, minHp: { type: 'number', default: 0 }, collectDrops: { type: 'boolean', default: true } } };\nexport async function run(api) { await api.sleep(450); return { ok: true, outcome: 'success' }; }",
+    );
+    await store.replace(
+      'ent-combat-guard',
+      'collect_drops',
+      "export const meta = { name: 'collect_drops', description: 'chore stub', params: {} };\nexport async function run(api) { await api.sleep(350); return { ok: true, outcome: 'success' }; }",
+    );
+    const tools = createMcTools(rt);
+    const runTool = tools.find((t) => t.name === 'mc_run_behavior');
+    assert.ok(runTool);
+
+    // 54b: fight_hostile 传入 targetKind / maxTargets 不应报 invalid-params；挂 damaged/hostile_nearby 时不被秒断
+    const fightStart = await runTool.execute({
+      queue: [
+        { name: 'fight_hostile', params: { targetKind: 'zombie', maxTargets: 2 } },
+        { name: 'collect_drops', params: {} },
+      ],
+      watchEvents: ['damaged', 'hostile_nearby', { kind: 'health_below', threshold: 6 }],
+    });
+    assert.equal(fightStart.ok, true, `fight_hostile 常见别名应被接纳: ${JSON.stringify(fightStart)}`);
+
+    arenaBot.emit('entityHurt', arenaBot.entity, arenaBot.entities.z1);
+    nowMs += 80;
+    await new Promise((r) => setTimeout(r, 80));
+    await rt.pollPerceptionNow();
+    assert.equal(
+      observations.some(
+        (o) =>
+          o.meta?.wakeReason === 'watch-event-triggered' &&
+          (o.meta?.watchKind === 'damaged' || o.meta?.watchKind === 'hostile_nearby'),
+      ),
+      false,
+      'fight_hostile 运行中不得被自身的 damaged / hostile_nearby watchEvents 打断',
+    );
+    assert.ok(rt.getStatus().activeBehavior?.behaviorName === 'fight_hostile');
+
+    // 血量跌破 health_below 阈值应照常触发中断
+    arenaBot.health = 4;
+    arenaBot.emit('health');
+    nowMs += 80;
+    await rt.pollPerceptionNow();
+    const lowHpInterrupt = await waitFor(
+      () => observations.some((o) => o.meta?.wakeReason === 'watch-event-triggered' && o.meta?.watchKind === 'health_below'),
+      1500,
+    );
+    assert.equal(lowHpInterrupt, true, 'fight_hostile 期间 health_below 仍必须正常触发撤退中断');
+
+    // 54c: 等待低血量触发的队列取消与 10ms damageCoalesce 反射全部落定回到 idle，再测试站桩杂活受击
+    arenaBot.health = 18;
+    arenaBot.emit('health');
+    await new Promise((r) => setTimeout(r, 30));
+    const idleBefore54c = await waitFor(
+      () => rt.getStatus().activeBehavior === null && rt.getStatus().state === 'idle',
+      2500,
+    );
+    assert.equal(idleBefore54c, true, `54c 前应恢复 idle: ${JSON.stringify(rt.getStatus())}`);
+    nowMs += 20_000;
+    observations.length = 0;
+    const choreStart = await runTool.execute({ name: 'collect_drops', params: {} });
+    assert.equal(choreStart.ok, true, JSON.stringify(choreStart));
+    arenaBot.emit('entityHurt', arenaBot.entity, arenaBot.entities.z1);
+    nowMs += 40;
+    await rt.pumpReflexNow();
+    assert.equal(
+      observations.some((o) => typeof o.content === 'string' && o.content.includes('未触发自动闪避')),
+      false,
+      'collect_drops 等杂活未显式 overrideReflex 时，受击不应静默跳过自动闪避',
+    );
+
+    // 对比：显式传 overrideReflex: true 时仍按大脑指示跳过闪避
+    await rt.stopBehavior('cleanup-54');
+    await new Promise((r) => setTimeout(r, 30));
+    const idleBefore54d = await waitFor(
+      () => rt.getStatus().activeBehavior === null && rt.getStatus().state === 'idle',
+      2500,
+    );
+    assert.equal(idleBefore54d, true, `54d 前应恢复 idle: ${JSON.stringify(rt.getStatus())}`);
+    nowMs += 20_000;
+    observations.length = 0;
+    const explicitChoreStart = await runTool.execute({ name: 'collect_drops', params: {}, overrideReflex: true });
+    assert.equal(explicitChoreStart.ok, true, JSON.stringify(explicitChoreStart));
+    arenaBot.emit('entityHurt', arenaBot.entity, arenaBot.entities.z1);
+    nowMs += 40;
+    await rt.pumpReflexNow();
+    assert.equal(
+      observations.some((o) => typeof o.content === 'string' && o.content.includes('未触发自动闪避')),
+      true,
+      '显式传 overrideReflex: true 时应照旧尊重主脑压制自动闪避',
+    );
+  } finally {
+    await rt.dispose();
+    await conn.disconnect();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// -------------------------------------------------------------------------
+// 55. snuggle_player：走近玩家后低头贴贴（不蹲下），旁观模式诚实拒绝
+// -------------------------------------------------------------------------
+await test('55. 内置行为 snuggle_player：先走近再低头贴贴，旁观者诚实拒绝', async () => {
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b.code]));
+  const snuggleCode = builtins.get('snuggle_player');
+  assert.ok(typeof snuggleCode === 'string' && snuggleCode.length > 0, 'snuggle_player 内置脚本必须存在');
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.includes('snuggle_player'), true);
+
+  const runner = new WorkerScriptRunner();
+  let botPos = { x: 0.5, y: 64, z: 0.5 };
+  let moveCalls = 0;
+  let emoteCalls = [];
+  const bridge = {
+    sense: {
+      findPlayer: async () => {
+        const d = Math.hypot(botPos.x - 5.5, botPos.z - 0.5);
+        return {
+          found: true,
+          handle: 'player:IriskaDev',
+          name: 'IriskaDev',
+          position: { x: 5.5, y: 64, z: 0.5 },
+          distance: Number(d.toFixed(2)),
+          isSpectator: false,
+        };
+      },
+      findUtilityBlock: async () => ({ found: false }),
+      vitals: async () => ({ health: 20, food: 20, position: botPos }),
+    },
+    actions: {
+      moveNear: async (args) => {
+        moveCalls += 1;
+        botPos = { x: args.position.x - 1.2, y: args.position.y, z: args.position.z };
+        return { ok: true, outcome: 'success' };
+      },
+      emote: async (args) => {
+        emoteCalls.push(args);
+        return { ok: true, outcome: 'success', via: 'vanilla', snuggledClose: true };
+      },
+      activateBlock: async () => ({ ok: false }),
+      stopMove: async () => ({ ok: true }),
+    },
+  };
+
+  const runRes = await runner.start(snuggleCode, { playerName: 'IriskaDev', durationMs: 1800 }, bridge, { timeoutMs: 5000 }).done;
+  assert.equal(runRes.status, 'completed');
+  assert.equal(runRes.output?.ok, true, `snuggle_player 应贴贴成功: ${JSON.stringify(runRes)}`);
+  assert.equal(runRes.output?.snuggled, true);
+  assert.equal(runRes.output?.targetName, 'IriskaDev');
+  assert.equal(moveCalls, 1);
+  assert.equal(emoteCalls.length, 1);
+  assert.equal(emoteCalls[0].kind, 'snuggle');
+  assert.equal(emoteCalls[0].durationMs, 1800);
+
+  // 旁观模式玩家应直接诚实拒绝
+  const specBridge = {
+    sense: {
+      findPlayer: async () => ({
+        found: true,
+        handle: 'player:IriskaDev',
+        name: 'IriskaDev',
+        position: { x: 2.5, y: 66, z: 0.5 },
+        distance: 2.8,
+        isSpectator: true,
+      }),
+      vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+    },
+    actions: {
+      moveNear: async () => {
+        throw new Error('should not move to spectator');
+      },
+      emote: async () => {
+        throw new Error('should not emote to spectator');
+      },
+      stopMove: async () => ({ ok: true }),
+    },
+  };
+  const specRes = await runner.start(snuggleCode, {}, specBridge, { timeoutMs: 5000 }).done;
+  assert.equal(specRes.status, 'completed');
+  assert.equal(specRes.output?.ok, false);
+  assert.equal(specRes.output?.reason, 'player_is_spectator');
+
+  // 直接验证底层 emote({ kind: 'snuggle' })：绝不触发 sneak，低头 pitch <= -0.35，靠近后停步并释放按键
+  const controls = [];
+  const looks = [];
+  const emoteBot = {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0 },
+    setControlState: (control, state) => controls.push({ control, state }),
+    look: async (yaw, pitch) => {
+      emoteBot.entity.yaw = yaw;
+      emoteBot.entity.pitch = pitch;
+      looks.push({ yaw, pitch });
+    },
+  };
+  const emoteRes = await emote(emoteBot)(
+    { kind: 'snuggle', position: { x: 2.0, y: 64, z: 0.5 }, durationMs: 420 },
+    { entityId: 'ent-snuggle', remainingMs: 5000, checkAlive: () => ({ ok: true }) },
+  );
+  assert.equal(emoteRes.outcome, 'success', JSON.stringify(emoteRes));
+  assert.equal(
+    controls.some((c) => c.control === 'sneak' && c.state === true),
+    false,
+    '低头贴贴动作绝不能触发 sneak 蹲下',
+  );
+  assert.equal(
+    looks.some((l) => l.pitch <= -0.35),
+    true,
+    `贴贴期间必须明确低头 (pitch <= -0.35)，实际=${JSON.stringify(looks)}`,
+  );
+  assert.equal(
+    controls.some((c) => c.control === 'forward' && c.state === true) &&
+      controls.some((c) => c.control === 'forward' && c.state === false),
+    true,
+    '贴贴应先迈步靠近并在结束时释放 forward',
+  );
+});
+
+// -------------------------------------------------------------------------
+// 56. 版本隔离 Playbook 与丰满百科检索（防跨版本幻觉、控长）
+// -------------------------------------------------------------------------
+await test('56. Playbook 与 mc-wiki 按服务端版本严格隔离，仅暴露通用与命中版本条目', () => {
+  let ver = '1.21.1';
+  const pb = createMcPlaybookProvider({ getServerVersion: () => ver });
+
+  // 1.21.1: 可见现代矿石层高 & 1.21 新特性，严禁看到 ≤1.17 旧层高
+  const idx121 = pb.getIndex('ent_v');
+  assert.ok(
+    [...JSON.stringify(idx121)].length <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
+    `1.21.1 index=${[...JSON.stringify(idx121)].length}`,
+  );
+  for (const t of idx121.topics) {
+    const sec = pb.getSection('ent_v', t.sectionId);
+    assert.ok(sec && [...sec.content].length <= PLAY_PLAYBOOK_SECTION_MAX_CHARS, `${t.sectionId} len=${sec ? [...sec.content].length : 0}`);
+  }
+  const secTools121 = pb.getSection('ent_v', 'survival_tools_and_crafting')?.content ?? '';
+  assert.ok(secTools121.includes('Y=16') && !secTools121.includes('≤1.17'));
+  const oreSearch121 = pb.search('ent_v', '在哪挖铁 矿石层高');
+  assert.ok(oreSearch121.entries.some((e) => e.id === 'wiki:ore_distribution_modern'));
+  assert.equal(oreSearch121.entries.some((e) => e.id === 'wiki:ore_distribution_legacy'), false);
+  const featSearch121 = pb.search('ent_v', '重锤 试炼密室');
+  assert.ok(featSearch121.entries.some((e) => e.id === 'wiki:features_121'));
+  const repairSearch121 = pb.search('ent_v', '2×2 二合一 修理 铁砧');
+  assert.ok(repairSearch121.entries.some((e) => e.id === 'wiki:tool_repair_and_anvil'));
+  const freePlay121 = pb.getSection('ent_v', 'free_play')?.content ?? '';
+  assert.ok(
+    freePlay121.includes('试炼密室') &&
+      freePlay121.includes('樱花') &&
+      freePlay121.includes('繁茂洞穴') &&
+      freePlay121.includes('单株守田'),
+  );
+  const freePlaySearch121 = pb.search('ent_v', '无聊干什么');
+  assert.ok(
+    freePlaySearch121.entries.some(
+      (e) => e.id === 'wiki:free_play_ideas' || e.relatedSections?.includes('free_play'),
+    ),
+  );
+
+  // 1.20.4: 可见 1.20+ 锻造模板，绝不可见 1.21+ 试炼密室/重锤 或 ≤1.17 旧层高
+  ver = '1.20.4';
+  const smith120 = pb.search('ent_v', '锻造模板 下界合金');
+  assert.ok(smith120.entries.some((e) => e.id === 'wiki:smithing_templates_120'));
+  const featSearch120 = pb.search('ent_v', '重锤 试炼密室 旋风人');
+  assert.equal(featSearch120.entries.some((e) => e.id === 'wiki:features_121'), false);
+  const oreSearch120 = pb.search('ent_v', '矿石层高');
+  assert.equal(oreSearch120.entries.some((e) => e.id === 'wiki:ore_distribution_legacy'), false);
+
+  // 1.16.5: 仅见经典版层高(Y=11)，严禁见到铜矿/深板岩/现代层高/锻造模板/重锤
+  ver = '1.16.5';
+  const secTools116 = pb.getSection('ent_v', 'survival_tools_and_crafting')?.content ?? '';
+  assert.ok(secTools116.includes('Y=11') && !secTools116.includes('Y=-59'));
+  const oreSearch116 = pb.search('ent_v', '矿石层高 挖铁 挖钻石');
+  assert.ok(oreSearch116.entries.some((e) => e.id === 'wiki:ore_distribution_legacy'));
+  assert.equal(oreSearch116.entries.some((e) => e.id === 'wiki:ore_distribution_modern'), false);
+  assert.equal(pb.search('ent_v', '重锤 试炼密室').entries.some((e) => e.id === 'wiki:features_121'), false);
+  assert.equal(pb.search('ent_v', '锻造模板').entries.some((e) => e.id === 'wiki:smithing_templates_120'), false);
+  const freePlay116 = pb.getSection('ent_v', 'free_play')?.content ?? '';
+  assert.ok(
+    freePlay116.includes('单株守田') &&
+      !freePlay116.includes('试炼密室') &&
+      !freePlay116.includes('樱花') &&
+      !freePlay116.includes('繁茂洞穴'),
+  );
+
+  // null(未连服/未知版本): 严格 fail-closed，只保留通用百科，全部版本限定条均隐藏
+  ver = null;
+  const unknownOre = pb.search('ent_v', '矿石层高 重锤 锻造模板');
+  assert.equal(unknownOre.entries.some((e) => e.id === 'wiki:ore_distribution_modern'), false);
+  assert.equal(unknownOre.entries.some((e) => e.id === 'wiki:ore_distribution_legacy'), false);
+  assert.equal(unknownOre.entries.some((e) => e.id === 'wiki:features_121'), false);
+  assert.equal(unknownOre.entries.some((e) => e.id === 'wiki:smithing_templates_120'), false);
+  const idxNull = pb.getIndex('ent_v');
+  assert.ok([...JSON.stringify(idxNull)].length <= PLAY_PLAYBOOK_INDEX_MAX_CHARS);
+  for (const t of idxNull.topics) {
+    const sec = pb.getSection('ent_v', t.sectionId);
+    assert.ok(sec && [...sec.content].length <= PLAY_PLAYBOOK_SECTION_MAX_CHARS);
+  }
+});
+
+// -------------------------------------------------------------------------
+// 57. 方案 A（无附魔铁工具解锁+2x2二合一+craft别名）+ tunnel 跳过铜矿/0格保护 + collect_drops 满包快返
+// -------------------------------------------------------------------------
+await test('57. 无附魔铁工具可用完且可 2×2 二合一、craft 复数别名、dig 跳过铜矿与 collect_drops 满包快返', async () => {
+  // 57a. 仅钻石/下界合金/附魔工具受剩余 <=3 锁保护；普通无附魔铁镐不再锁死
+  assert.equal(
+    isProtectedLowDurabilityTool({
+      name: 'iron_pickaxe',
+      category: 'pickaxe',
+      tier: 'iron',
+      miningLevel: 2,
+      durabilityUsed: 248,
+      maxDurability: 250,
+      remainingDurability: 2,
+      enchanted: false,
+      enchantments: [],
+      slot: 36,
+      rawItem: { name: 'iron_pickaxe' },
+    }),
+    false,
+  );
+  assert.equal(
+    isProtectedLowDurabilityTool({
+      name: 'iron_pickaxe',
+      category: 'pickaxe',
+      tier: 'iron',
+      miningLevel: 2,
+      durabilityUsed: 248,
+      maxDurability: 250,
+      remainingDurability: 2,
+      enchanted: true,
+      enchantments: [{ name: 'efficiency', lvl: 2 }],
+      slot: 36,
+      rawItem: { name: 'iron_pickaxe' },
+    }),
+    true,
+  );
+  assert.equal(
+    isProtectedLowDurabilityTool({
+      name: 'diamond_pickaxe',
+      category: 'pickaxe',
+      tier: 'diamond',
+      miningLevel: 3,
+      durabilityUsed: 1558,
+      maxDurability: 1561,
+      remainingDurability: 3,
+      enchanted: false,
+      enchantments: [],
+      slot: 36,
+      rawItem: { name: 'diamond_pickaxe' },
+    }),
+    true,
+  );
+
+  // 57b. 2×2 免费二合一：合两把受损无附魔铁镐 -> 新铁镐 +5% 耐久；附魔件拒合；craft_item 别名火把×4/torches
+  const slots = new Array(46).fill(null);
+  slots[36] = { name: 'iron_pickaxe', type: 13, count: 1, slot: 36, durabilityUsed: 247, maxDurability: 250 };
+  slots[37] = { name: 'iron_pickaxe', type: 13, count: 1, slot: 37, durabilityUsed: 247, maxDurability: 250 };
+  slots[38] = { name: 'stick', type: 20, count: 4, slot: 38 };
+  slots[39] = { name: 'coal', type: 21, count: 4, slot: 39 };
+  const invEmitter = new EventEmitter();
+  let cursor = null;
+  const inv = Object.assign(invEmitter, {
+    slots,
+    get selectedItem() { return cursor; },
+    set selectedItem(v) { cursor = v; },
+    items: () => slots.slice(9, 45).filter(Boolean),
+    count: (id) => slots.slice(9, 45).filter((s) => s && s.type === id).reduce((a, b) => a + b.count, 0),
+  });
+  let craftedOutCount = 0;
+  const fakeCraftBot = {
+    username: 'repairBot',
+    registry: {
+      itemsByName: {
+        iron_pickaxe: { id: 13, name: 'iron_pickaxe', maxDurability: 250 },
+        torch: { id: 22, name: 'torch', stackSize: 64 },
+        stick: { id: 20, name: 'stick', stackSize: 64 },
+        coal: { id: 21, name: 'coal', stackSize: 64 },
+      },
+      items: {
+        13: { id: 13, name: 'iron_pickaxe', maxDurability: 250 },
+        22: { id: 22, name: 'torch', stackSize: 64 },
+      },
+    },
+    inventory: inv,
+    recipesFor: (id) => (id === 22 ? [{ result: { id: 22, count: 4 }, requiresTable: false, inShape: [[{ id: 21 }], [{ id: 20 }]] }] : []),
+    craft: async (_rec, times) => {
+      craftedOutCount += 4 * times;
+      slots[40] = { name: 'torch', type: 22, count: craftedOutCount, slot: 40 };
+    },
+    clickWindow: async (slotIdx, _btn, mode) => {
+      if (mode === 1 && slotIdx === 0 && slots[0]) {
+        const out = slots[0];
+        slots[0] = null;
+        slots[1] = null;
+        slots[2] = null;
+        slots[36] = { ...out, slot: 36 };
+        return;
+      }
+      if (cursor === null && slots[slotIdx]) {
+        cursor = slots[slotIdx];
+        slots[slotIdx] = null;
+      } else if (cursor !== null && slots[slotIdx] === null) {
+        slots[slotIdx] = { ...cursor, slot: slotIdx };
+        cursor = null;
+        if (slots[1]?.name === 'iron_pickaxe' && slots[2]?.name === 'iron_pickaxe') {
+          const maxD = 250;
+          const remSum = (maxD - (slots[1].durabilityUsed ?? 0)) + (maxD - (slots[2].durabilityUsed ?? 0));
+          const mergedRem = Math.min(maxD, remSum + Math.floor(maxD * 0.05));
+          slots[0] = {
+            name: 'iron_pickaxe',
+            type: 13,
+            count: 1,
+            slot: 0,
+            durabilityUsed: maxD - mergedRem,
+            maxDurability: maxD,
+          };
+        }
+      }
+    },
+    putSelectedItemRange: async (start, end) => {
+      if (!cursor) return;
+      for (let s = start; s < end; s += 1) {
+        if (!slots[s]) {
+          slots[s] = { ...cursor, slot: s };
+          cursor = null;
+          return;
+        }
+      }
+    },
+    _syncWindow: async () => {},
+  };
+  const aliveCtx = { checkAlive: () => ({ ok: true }), remainingMs: 5000 };
+  const repOk = await repairTools2x2(fakeCraftBot)({}, aliveCtx);
+  assert.equal(repOk.outcome, 'success', JSON.stringify(repOk));
+  assert.equal(repOk.output?.itemName, 'iron_pickaxe');
+  assert.equal(repOk.output?.mergedCount, 2);
+  assert.equal(repOk.output?.resultRemainingDurability, 18);
+
+  // 附魔受损工具严禁走 2×2 二合一
+  slots[41] = {
+    name: 'iron_pickaxe',
+    type: 13,
+    count: 1,
+    slot: 41,
+    durabilityUsed: 200,
+    maxDurability: 250,
+    enchants: { enchantments: [{ id: 'efficiency', lvl: 2 }] },
+  };
+  slots[42] = {
+    name: 'iron_pickaxe',
+    type: 13,
+    count: 1,
+    slot: 42,
+    durabilityUsed: 210,
+    maxDurability: 250,
+    enchants: { enchantments: [{ id: 'unbreaking', lvl: 1 }] },
+  };
+  const repBlocked = await repairTools2x2(fakeCraftBot)({ itemName: 'iron_pickaxe' }, aliveCtx);
+  assert.equal(repBlocked.outcome, 'failure');
+  assert.equal(repBlocked.reason, 'enchanted_tool_repair_blocked');
+
+  // craftItem 归一化 '火把×4' 与 'torches' 不再报 unknown_item
+  const craftCn = await craftItem(fakeCraftBot)({ itemName: '火把×4', count: 4 }, aliveCtx);
+  assert.equal(craftCn.outcome, 'success', JSON.stringify(craftCn));
+  const craftPlural = await craftItem(fakeCraftBot)({ itemName: 'torches', count: 4 }, aliveCtx);
+  assert.equal(craftPlural.outcome, 'success', JSON.stringify(craftPlural));
+
+  // 57c. dig_blocks tunnel 默认不因铜矿停步（stopOnCopper=false），挖 0 块时不空转早退，遇铁矿停步
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b.code]));
+  const digCode = builtins.get('dig_blocks');
+  const collectCode = builtins.get('collect_drops');
+  assert.ok(digCode && collectCode);
+
+  const runTunnelCheck = async (oreKind, stopOnCopper, skipFirstDig = false) => {
+    let curX = 0.5;
+    let probeCalls = 0;
+    const dugList = [];
+    const blocks = new Map();
+    for (let x = 1; x <= 4; x += 1) {
+      blocks.set(`${x},64,0`, skipFirstDig && x === 1 ? 'air' : 'stone');
+      blocks.set(`${x},65,0`, skipFirstDig && x === 1 ? 'air' : 'stone');
+    }
+    const res = await runner.start(
+      digCode,
+      {
+        pattern: 'tunnel',
+        direction: 'east',
+        steps: 3,
+        placeTorches: false,
+        collectDrops: false,
+        ...(stopOnCopper !== undefined ? { stopOnCopper } : {}),
+      },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, inWater: false, oxygenLevel: 20, position: { x: curX, y: 64, z: 0.5 } }),
+          inspectBlock: async ({ position }) => {
+            const name = blocks.get(`${position.x},${position.y},${position.z}`) ?? 'air';
+            return { found: true, name, boundingBox: name === 'air' ? 'empty' : 'block', diggable: name !== 'air' };
+          },
+          findBlock: async ({ blockNames }) => {
+            probeCalls += 1;
+            if (probeCalls === 1) return { found: false }; // initOreScan 空
+            if (Array.isArray(blockNames) && blockNames.includes(oreKind)) {
+              return { found: true, name: oreKind, position: { x: 2, y: 65, z: 1 }, distance: 1.5 };
+            }
+            return { found: false };
+          },
+        },
+        actions: {
+          dig: async ({ position }) => {
+            const k = `${position.x},${position.y},${position.z}`;
+            if ((blocks.get(k) ?? 'air') === 'air') {
+              return { ok: false, outcome: 'failure', reason: 'already_air' };
+            }
+            blocks.set(k, 'air');
+            dugList.push(position);
+            return { ok: true, outcome: 'success' };
+          },
+          moveNear: async ({ position }) => {
+            curX = position.x;
+            return { ok: true, outcome: 'success' };
+          },
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 5000 },
+    ).done;
+    return { res, dugCount: dugList.length };
+  };
+
+  const copperSkip = await runTunnelCheck('copper_ore', undefined, false);
+  assert.equal(copperSkip.res.output?.stepsAdvanced, 3, '默认 stopOnCopper=false 遇到铜矿不得提前中断掘进');
+  const copperExplicit = await runTunnelCheck('copper_ore', true, false);
+  assert.equal(copperExplicit.res.output?.stepsAdvanced, 1, '显式 stopOnCopper=true 遇到铜矿应在挖出后停步');
+  const ironStop = await runTunnelCheck('iron_ore', undefined, false);
+  assert.equal(ironStop.res.output?.stepsAdvanced, 1, '默认遇到新露铁矿应在 dug>0 后停步');
+  const zeroDugNoEarlyStop = await runTunnelCheck('iron_ore', undefined, true);
+  assert.ok((zeroDugNoEarlyStop.res.output?.stepsAdvanced ?? 0) >= 2, '第 1 步空气跳过 dug===0 时不得 0 块停步，必须挖通后续实心步再停');
+
+  // 57d. collect_drops 满包且无可堆叠掉落物时零寻路秒返 inventory_full
+  let dropMoveCalls = 0;
+  const fullDropRes = await runner.start(
+    collectCode,
+    {},
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+        inventory: async () => ({
+          readable: true,
+          emptySlots: 0,
+          items: [{ name: 'cobblestone', count: 64 }],
+          partialSlotRooms: { cobblestone: 0 },
+        }),
+        observe: async () => ({
+          entities: [
+            { handle: 'drop_1', category: 'item', name: 'item', itemName: 'cobblestone', itemCount: 3, position: { x: 3.5, y: 64, z: 0.5 }, distance: 3 },
+          ],
+        }),
+      },
+      actions: {
+        moveNear: async () => {
+          dropMoveCalls += 1;
+          return { ok: true, outcome: 'success' };
+        },
+        stopMove: async () => ({ ok: true }),
+      },
+    },
+    { timeoutMs: 5000 },
+  ).done;
+  assert.equal(fullDropRes.output?.ok, false);
+  assert.equal(fullDropRes.output?.reason, 'inventory_full');
+  assert.equal(dropMoveCalls, 0, '满包且无可堆叠掉落物时必须零寻路立即返回 inventory_full');
+});
+
+await test('58. mc_observe.render 默认精简去重并保留空间要点与按需全量透传', async () => {
+  const { renderCompactMcObserve } = await import('../dist/tools.js');
+  const fillerTools = Array.from({ length: 12 }, (_, idx) => ({
+    name: idx === 0 ? 'iron_pickaxe' : `stone_pickaxe_${idx}`,
+    category: 'pickaxe',
+    tier: idx === 0 ? 'iron' : 'stone',
+    remainingDurability: idx === 0 ? 10 : 120,
+    maxDurability: idx === 0 ? 250 : 131,
+    enchanted: false,
+  }));
+  const largeSnap = {
+    vitals: { health: 17.2399997, food: 15, oxygenLevel: 20, inWater: false, airborne: false, position: { x: 914.50739, y: 64.0, z: -88.491 } },
+    position: { x: 914.50739, y: 64.0, z: -88.491 },
+    skyPhase: '正午',
+    skyCue: '太阳当头，光线充足',
+    day: 3,
+    heldItem: 'iron_pickaxe',
+    proprioception: {
+      medium: 'air', waterDepth: 0, oxygen: 20, lightLevel: 12, biome: 'plains', facingCn: '东',
+      isUnderground: true, grounded: true, extraNoise: 'x'.repeat(800),
+    },
+    localGeometry: {
+      overhead: { status: 'covered', clearanceBlocks: 2, ceilingBlock: 'stone' },
+      surroundings: [
+        { directionCn: '东', axisHint: '+X', dx: 1, dz: 0, status: 'wall', heightDelta: 8, clearanceAhead: 0, barrierBlock: 'stone', labelCn: '壁+8(石)' },
+        { directionCn: '西', axisHint: '-X', dx: -1, dz: 0, status: 'open_flat', heightDelta: 0, clearanceAhead: 6, labelCn: '平通' },
+      ],
+      edges: Array.from({ length: 10 }, (_, i) => ({ label: `崖${i}`, directionCn: '东', distance: 2.345 + i, position: { x: 916 + i, y: 64, z: -88 } })),
+      pitTopology: { trapped: false, topologyKind: 'none', perchTrapped: false, basinTiles: 0, padding: 'y'.repeat(400) },
+      artificialMarkers: [
+        { kind: 'fence_gate', label: '橡木栅栏门', directionCn: '东', distance: 2.4, position: { x: 916, y: 64, z: -88 }, open: true },
+        { kind: 'furnace', label: '熔炉', directionCn: '西', distance: 3.1, position: { x: 911, y: 64, z: -88 }, lit: true },
+        ...Array.from({ length: 8 }, (_, i) => ({ kind: 'torch', label: `火把${i}`, directionCn: '西', distance: 4.1 + i, position: { x: 910 - i, y: 65, z: -88 } })),
+      ],
+      nearbyResources: Array.from({ length: 14 }, (_, i) => ({ name: 'iron_ore', distance: 4 + i, position: { x: 915, y: 64, z: -85 + i } })),
+      distantOres: [{ kind: 'iron_ore', label: '铁矿石', distance: 22.5, directionCn: '北', position: { x: 914, y: 58, z: -110 }, visibleCount: 3 }],
+      farmSummary: { farmlandTotal: 6, farmlandHydrated: 6, farmlandDry: 0, crops: [{ name: 'wheat', label: '小麦', total: 6, mature: 4, immature: 2, minAge: 3, maxAgeObserved: 7, maxAge: 7, lowLightCount: 0 }] },
+      waterSummary: { waterTotal: 4, sourceCount: 4, flowingCount: 0, fallingCount: 0, unknownCount: 0, nearestSourcePos: { x: 918, y: 63, z: -88 }, nearestFlowingPos: null },
+      darkSpots: { count: 2, nearestPos: { x: 912, y: 64, z: -88 } },
+    },
+    nearMinimap: ['近场精细图（17×17）', '###', '#@#'],
+    entities: Array.from({ length: 24 }, (_, i) => ({ name: `cow_${i}`, distance: 5.1234 + i, position: { x: 920.123, y: 64.0, z: -80.456 } })),
+    farEntities: Array.from({ length: 20 }, (_, i) => ({ name: `sheep_${i}`, distance: 50 + i })),
+    farEntitiesSummary: '远方东北方向可见 20 只羊',
+    inventory: {
+      emptySlots: 4,
+      totalSlots: 36,
+      items: Array.from({ length: 32 }, (_, i) => ({ name: `cobblestone_${i}`, count: 64, slot: i })),
+      tools: fillerTools,
+      keyMaterials: { iron_ingot: 12, coal: 20 },
+    },
+    memory: {
+      regions: Array.from({ length: 20 }, (_, i) => ({ r: [i, 0], note: 'z'.repeat(120) })),
+    },
+  };
+
+  const fullRawLen = JSON.stringify(largeSnap).length;
+  assert.ok(fullRawLen > 10000, `前置样本应 >10KB，实际 ${fullRawLen}`);
+
+  const compactText = renderCompactMcObserve({}, largeSnap);
+  assert.ok(compactText.length <= 3500, `默认 mc_observe.render 应 <= 3500 字符，实际 ${compactText.length}`);
+  const parsed = JSON.parse(compactText);
+  assert.equal(parsed.vitals.health, 17.2);
+  assert.equal(parsed.vitals.position.x, 914.5);
+  assert.equal('memory' in parsed, false, '默认 scope=local 应省略重复 memory');
+  assert.equal('items' in parsed.inventory, false, '默认 scope=local 应省略完整 items 数组');
+  assert.equal(parsed.inventory.lowDurabilityTools.length, 1, '仍应保留低耐久预警工具');
+  assert.equal('farEntities' in parsed, false, '已有 farEntitiesSummary 时省略冗长 farEntities');
+  assert.equal('pitTopology' in parsed.localGeometry, false, '非受困状态应省略 pitTopology');
+  assert.equal(parsed.localGeometry.edges.length, 6);
+  assert.equal(parsed.localGeometry.artificialMarkers[0].kind, 'fence_gate');
+  assert.equal(parsed.localGeometry.artificialMarkers[0].open, true);
+  assert.equal(parsed.localGeometry.artificialMarkers[1].lit, true);
+  assert.equal(parsed.localGeometry.distantOres.length, 1);
+  assert.equal(parsed.localGeometry.farmSummary.farmlandTotal, 6);
+  assert.equal(parsed.localGeometry.waterSummary.waterTotal, 4);
+  assert.equal(parsed.localGeometry.darkSpots.count, 2);
+  assert.equal(parsed.entities.length, 12);
+  assert.ok(Array.isArray(parsed.nearMinimap));
+
+  const perchSnap = {
+    ...largeSnap,
+    localGeometry: {
+      ...largeSnap.localGeometry,
+      pitTopology: { trapped: false, perchTrapped: true, topologyKind: 'perch', basinTiles: 2 },
+    },
+  };
+  const perchParsed = JSON.parse(renderCompactMcObserve({}, perchSnap));
+  assert.equal(perchParsed.localGeometry.pitTopology.perchTrapped, true);
+  assert.equal(perchParsed.localGeometry.pitTopology.topologyKind, 'perch');
+
+  const memObj = JSON.parse(renderCompactMcObserve({ scope: 'memory' }, largeSnap));
+  assert.ok(memObj.memory !== undefined, 'scope=memory 必须保留 memory');
+
+  const fullObj = JSON.parse(renderCompactMcObserve({ scope: 'full' }, largeSnap));
+  assert.ok(Array.isArray(fullObj.inventory.items) && fullObj.inventory.items.length === 32, 'scope=full 必须保留完整背包');
+  assert.ok(fullObj.memory !== undefined, 'scope=full 必须保留 memory');
+});
+
+await test('59. dig_blocks 矿道/台阶模式跳过通道内普通火把，显式 positions 仍允许挖掘', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const digCode = builtins.get('dig_blocks').code;
+
+  // 1) pattern='tunnel' 经过含 wall_torch / torch 的 2 步矿道：跳过火把格，仅挖周围石头
+  const tunnelBlocks = new Map([
+    ['1,64,0', 'wall_torch'],
+    ['1,65,0', 'stone'],
+    ['2,64,0', 'torch'],
+    ['2,65,0', 'stone'],
+  ]);
+  const tunnelDug = [];
+  let tunnelPos = { x: 0.5, y: 64, z: 0.5 };
+  const tunnelRes = await runner.start(
+    digCode,
+    { pattern: 'tunnel', direction: 'east', steps: 2, collectDrops: false, placeTorches: false, stopOnOre: false },
+    {
+      sense: {
+        vitals: async () => ({ position: { ...tunnelPos }, inWater: false }),
+        inspectBlock: async ({ position }) => {
+          const name = tunnelBlocks.get(`${position.x},${position.y},${position.z}`);
+          return name ? { found: true, name } : { found: false };
+        },
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async ({ position }) => {
+          tunnelPos = { ...position };
+          return { ok: true, outcome: 'success' };
+        },
+        dig: async ({ position }) => {
+          const k = `${position.x},${position.y},${position.z}`;
+          const before = tunnelBlocks.get(k) ?? 'air';
+          tunnelDug.push({ x: position.x, y: position.y, z: position.z, before });
+          tunnelBlocks.delete(k);
+          return { ok: true, outcome: 'success', before, after: 'air' };
+        },
+      },
+    },
+  ).done;
+  assert.equal(tunnelRes.output?.ok, true, `tunnel 跳过火把应成功: ${JSON.stringify(tunnelRes.output)}`);
+  assert.equal(tunnelRes.output?.stepsAdvanced, 2);
+  assert.equal(tunnelRes.output?.dugCount, 2, '应只挖掉 2 块石头');
+  assert.equal(tunnelRes.output?.alreadyClearCount, 2, '2 个普通火把应被计数跳过');
+  assert.equal(tunnelDug.some((d) => d.before === 'wall_torch' || d.before === 'torch'), false, 'tunnel 不得挖掉通道内的火把');
+  assert.equal(tunnelBlocks.get('1,64,0'), 'wall_torch');
+  assert.equal(tunnelBlocks.get('2,64,0'), 'torch');
+
+  // 2) pattern='stairs_down' 跳过台阶断面上的普通 torch
+  const stairsBlocks = new Map([
+    ['1,65,0', 'torch'],
+    ['1,64,0', 'stone'],
+    ['1,63,0', 'stone'],
+  ]);
+  const stairsDug = [];
+  let stairsPos = { x: 0.5, y: 64, z: 0.5 };
+  const stairsRes = await runner.start(
+    digCode,
+    { pattern: 'stairs_down', direction: 'east', steps: 1, collectDrops: false, placeTorches: false, stopOnOre: false },
+    {
+      sense: {
+        vitals: async () => ({ position: { ...stairsPos }, inWater: false }),
+        inspectBlock: async ({ position }) => {
+          const name = stairsBlocks.get(`${position.x},${position.y},${position.z}`);
+          return name ? { found: true, name } : { found: false };
+        },
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async ({ position }) => {
+          stairsPos = { ...position };
+          return { ok: true, outcome: 'success' };
+        },
+        dig: async ({ position }) => {
+          const k = `${position.x},${position.y},${position.z}`;
+          const before = stairsBlocks.get(k) ?? 'air';
+          stairsDug.push({ x: position.x, y: position.y, z: position.z, before });
+          stairsBlocks.delete(k);
+          return { ok: true, outcome: 'success', before, after: 'air' };
+        },
+      },
+    },
+  ).done;
+  assert.equal(stairsRes.output?.ok, true, `stairs_down 跳过火把应成功: ${JSON.stringify(stairsRes.output)}`);
+  assert.equal(stairsRes.output?.stepsDescended, 1);
+  assert.equal(stairsRes.output?.dugCount, 2);
+  assert.equal(stairsDug.some((d) => d.before === 'torch'), false, 'stairs_down 不得挖掉断面上的火把');
+  assert.equal(stairsBlocks.get('1,65,0'), 'torch');
+
+  // 3) 显式 positions 挖掘普通火把时不得跳过，必须调用 actions.dig
+  const explicitDug = [];
+  const explicitTorchRes = await runner.start(
+    digCode,
+    { positions: [{ x: 1, y: 64, z: 0 }], collectDrops: false },
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 }, inWater: false }),
+        inspectBlock: async ({ position }) =>
+          position.x === 1 && position.y === 64 && position.z === 0
+            ? { found: true, name: 'torch' }
+            : { found: false },
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        dig: async ({ position }) => {
+          explicitDug.push({ ...position });
+          return { ok: true, outcome: 'success', before: 'torch', after: 'air' };
+        },
+      },
+    },
+  ).done;
+  assert.equal(explicitTorchRes.output?.ok, true);
+  assert.equal(explicitTorchRes.output?.dugCount, 1);
+  assert.deepEqual(explicitDug, [{ x: 1, y: 64, z: 0 }], '显式 positions 挖掘 torch 时必须调用 actions.dig');
+});
+
+await test('60. 竹脚手架(scaffolding)：pillarScaffold 优先选用、queryLiveScaffolds 追踪、reclaimScaffolds 整柱底拆防抽梯与 build_blueprint 自动合成', async () => {
+  // 60a & 60b: 真实 CharacterRuntime 验证 pillarScaffold / queryLiveScaffolds / reclaimScaffolds
+  const dir = await mkdtemp(join(tmpdir(), 'mc32-scaf-'));
+  const runner = new WorkerScriptRunner();
+  const blocks = new Map();
+  blocks.set('0,63,0', makeBlock('grass_block', 0, 63, 0));
+  blocks.set('2,63,0', makeBlock('grass_block', 2, 63, 0));
+  const invItems = [
+    { name: 'cobblestone', count: 16, type: 4 },
+    { name: 'scaffolding', count: 6, type: 730 },
+  ];
+  const fakeBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks,
+    items: invItems,
+  });
+  fakeBot.setControlState = (ctrl, val) => {
+    if (ctrl === 'jump' && val) {
+      fakeBot._state.y += 1.05;
+    }
+  };
+  fakeBot.placeBlock = async (ref, face) => {
+    const dest = { x: ref.position.x + face.x, y: ref.position.y + face.y, z: ref.position.z + face.z };
+    const heldName = fakeBot._state.held?.name ?? 'cobblestone';
+    fakeBot._calls.place.push({ pos: dest, item: heldName });
+    blocks.set(
+      `${dest.x},${dest.y},${dest.z}`,
+      makeBlock(heldName, dest.x, dest.y, dest.z, heldName === 'scaffolding' ? { boundingBox: 'empty' } : {}),
+    );
+  };
+  fakeBot.dig = async (blk) => {
+    const bx = Math.floor(blk.position.x);
+    const by = Math.floor(blk.position.y);
+    const bz = Math.floor(blk.position.z);
+    fakeBot._calls.dig.push({ x: bx, y: by, z: bz, name: blk.name });
+    blocks.set(`${bx},${by},${bz}`, makeBlock('air', bx, by, bz));
+    // 模拟真实 MC 力学：拆掉垂直竹脚手架底层时，上方整列一并塌落变为空气
+    if (blk.name === 'scaffolding') {
+      for (let uy = by + 1; uy <= 120; uy += 1) {
+        const uk = `${bx},${uy},${bz}`;
+        if (blocks.get(uk)?.name === 'scaffolding') {
+          blocks.set(uk, makeBlock('air', bx, uy, bz));
+        } else {
+          break;
+        }
+      }
+    }
+  };
+
+  const conn = new McConnection(
+    { host: '127.0.0.1', port: 25565, username: 'ScafBot', offlineMode: true, viewDistance: 16 },
+    async () => fakeBot,
+  );
+  await conn.connect();
+  const haltBarrier = new PerEntityHaltBarrier('ent-t60');
+  const scriptStore = new BehaviorScriptStore({
+    dataDir: dir,
+    builtins: loadBuiltinBehaviors(),
+    validator: runner,
+    apiReference: BEHAVIOR_API_REFERENCE,
+  });
+  const bpStore = new BlueprintStore({ dataDir: dir });
+  const rt = new CharacterRuntime({
+    entityId: 'ent-t60',
+    username: 'ScafBot',
+    connection: conn,
+    haltBarrier,
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore,
+    blueprintStore: bpStore,
+    cerebellumBackend: createDefaultCerebellumMovementBackend(),
+    autonomyRadiusBlocks: 24,
+    defaultViewDistance: 16,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 12_000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => Date.now(),
+  });
+  try {
+    const tools = createMcTools(rt);
+    const mcBlueprint = tools.find((t) => t.name === 'mc_blueprint');
+    const mcRunBehavior = tools.find((t) => t.name === 'mc_run_behavior');
+    assert.ok(mcBlueprint && mcRunBehavior);
+
+    const scafTestCode = `
+export const meta = { name: 'scaf_probe', description: 'test scaffolding actions', params: { mode: { type: 'string' } } };
+export async function run(api, params) {
+  if (params?.mode === 'pillar') {
+    return await api.actions.pillarScaffold({ count: 2, maxHeightDelta: 2, allowCheapFromInventory: true });
+  }
+  return await api.actions.reclaimScaffolds({ includeActive: true });
+}`;
+    assert.equal((await rt.replaceBehavior('scaf_probe', scafTestCode)).ok, true);
+
+    // 60a. pillarScaffold 优先拿 scaffolding 而非 cobblestone，并支持在 scaffolding(boundingBox=empty) 上叠加第 2 格
+    const pRun = await mcRunBehavior.execute({ name: 'scaf_probe', params: { mode: 'pillar' } }, {});
+    assert.equal(pRun?.ok, true);
+    const pDone = await waitFor(
+      () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === pRun.runId),
+      8000,
+    );
+    assert.equal(pDone, true);
+    const pOut = rt.getStatus().recentOutcomes.find((o) => o.runId === pRun.runId)?.output;
+    assert.equal(pOut?.ok, true, `pillarScaffold 叠 2 格竹脚手架应成功: ${JSON.stringify(pOut)}`);
+    assert.equal(pOut?.itemName, 'scaffolding', '背包同时有圆石与竹脚手架时应优先使用 scaffolding');
+    assert.deepEqual(pOut?.placedPositions, [
+      { x: 0, y: 64, z: 0 },
+      { x: 0, y: 65, z: 0 },
+    ]);
+
+    const qRes = await mcBlueprint.execute({ op: 'scaffolds' }, {});
+    assert.equal(qRes?.ok, true);
+    assert.equal(qRes?.totalCount, 2, `queryLiveScaffolds 应统计到刚放置的 2 格 scaffolding: ${JSON.stringify(qRes)}`);
+
+    // 60b. 站回地面后，reclaimScaffolds 对纯 scaffolding 柱从底层(y=64)一锤拆塌整柱
+    // 另外准备一根 (2,64..66,0) 由另一个玩家站顶的纯 scaffolding 柱，校验防抽梯保护
+    fakeBot._state.x = 1.5;
+    fakeBot._state.y = 64;
+    fakeBot._state.z = 0.5;
+    fakeBot._calls.dig.length = 0;
+
+    // 先验证有人踩在 (0,65,0) 顶上时禁止拆塌该列
+    fakeBot.players = {
+      IriskaDev: { username: 'IriskaDev', entity: { position: { x: 0.5, y: 66, z: 0.5 } } },
+    };
+    const blockedReclaimRun = await mcRunBehavior.execute({ name: 'scaf_probe', params: { mode: 'reclaim' } }, {});
+    assert.equal(blockedReclaimRun?.ok, true);
+    await waitFor(
+      () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === blockedReclaimRun.runId),
+      8000,
+    );
+    const blockedReclaimOut = rt.getStatus().recentOutcomes.find((o) => o.runId === blockedReclaimRun.runId)?.output;
+    assert.equal(blockedReclaimOut?.ok, false, '有玩家站在脚手架柱顶时不得从底层强拆');
+    assert.equal(blockedReclaimOut?.reason, 'player_standing_on_scaffold');
+    assert.equal(fakeBot._calls.dig.length, 0);
+
+    // 玩家离开后（再增至 3 格高度 64..66），从底层 y=64 一锤塌落全部 3 格
+    fakeBot.players = {};
+    blocks.set('0,66,0', makeBlock('scaffolding', 0, 66, 0, { boundingBox: 'empty' }));
+    const thirdScafCode = `
+export const meta = { name: 'scaf_probe', description: 'reclaim test', params: { mode: { type: 'string' } } };
+export async function run(api) {
+  return await api.actions.reclaimScaffolds({
+    positions: [{ x: 0, y: 64, z: 0 }, { x: 0, y: 65, z: 0 }, { x: 0, y: 66, z: 0 }],
+    includeActive: true,
+  });
+}`;
+    assert.equal((await rt.replaceBehavior('scaf_probe', thirdScafCode)).ok, true);
+    const collapseRun = await mcRunBehavior.execute({ name: 'scaf_probe' }, {});
+    assert.equal(collapseRun?.ok, true);
+    await waitFor(
+      () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === collapseRun.runId),
+      8000,
+    );
+    const collapseOut = rt.getStatus().recentOutcomes.find((o) => o.runId === collapseRun.runId)?.output;
+    assert.equal(collapseOut?.ok, true, `纯脚手架柱底拆塌落应成功: ${JSON.stringify(collapseOut)}`);
+    assert.equal(collapseOut?.reclaimedCount, 3);
+    assert.equal(collapseOut?.remainingPositions?.length, 0);
+    assert.equal(fakeBot._calls.dig.length, 1, '只需挖最底层 1 格即整柱塌落回收');
+    assert.equal(fakeBot._calls.dig[0].y, 64, '应优先挖掘最底层 y=64');
+  } finally {
+    await rt.dispose();
+    await conn.disconnect().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 60c: build_blueprint 自动用 bamboo>=6 + string>=1 在附近工作台合出 scaffolding（仅高处施工时触发，平地不触发）
+  const bbCode = builtins.get('build_blueprint').code;
+  const craftCallsHigh = [];
+  let hasScafAfterCraft = false;
+  let wallPlaced = false;
+  const makeHighReport = () => ({
+    summary: { state: wallPlaced ? 'intact' : 'in_progress', intactCount: wallPlaced ? 1 : 0, checkedBlocks: 1, missingCount: wallPlaced ? 0 : 1 },
+    missing: wallPlaced ? [] : [{ x: 0, y: 67, z: 1, role: 'wall', itemName: 'oak_planks' }],
+    wrongBlocks: [],
+    blockedAir: [],
+    materialShortfall: {},
+  });
+  const highRes = await runner.start(
+    bbCode,
+    { id: 'high_tower', maxPasses: 1 },
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+        inventory: async () => ({
+          readable: true,
+          items: hasScafAfterCraft
+            ? [{ name: 'scaffolding', count: 12 }, { name: 'oak_planks', count: 8 }]
+            : [{ name: 'bamboo', count: 12 }, { name: 'string', count: 2 }, { name: 'oak_planks', count: 8 }],
+        }),
+        findUtilityBlock: async ({ kind }) =>
+          kind === 'crafting_table' ? { found: true, position: { x: 1, y: 64, z: 0 } } : { found: false },
+        blueprintStore: async () => ({
+          ok: true,
+          blueprint: {
+            id: 'high_tower',
+            label: '高塔测试',
+            bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 2, y: 68, z: 2 } },
+            blocks: [{ x: 0, y: 67, z: 1, role: 'wall', itemName: 'oak_planks' }],
+          },
+          report: makeHighReport(),
+        }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        pillarScaffold: async () => ({ ok: true, outcome: 'success', placedPositions: [], heightGained: 0 }),
+        reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+        manageBlueprint: async () => ({ ok: true, report: makeHighReport() }),
+        place: async () => { wallPlaced = true; return { ok: true, outcome: 'success' }; },
+        craft: async (args) => {
+          craftCallsHigh.push({ ...args });
+          if (args.itemName === 'scaffolding' && !args.tablePos) {
+            return { ok: false, outcome: 'failure', reason: 'needs_crafting_table' };
+          }
+          if (args.itemName === 'scaffolding' && args.tablePos) {
+            hasScafAfterCraft = true;
+            return { ok: true, outcome: 'success', output: { itemName: 'scaffolding', craftedCount: args.count } };
+          }
+          return { ok: false, outcome: 'failure', reason: 'unexpected_craft' };
+        },
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(highRes.output?.ok, true);
+  assert.equal(hasScafAfterCraft, true, '有竹子和线且存在 y >= curY + 3 高处目标时应在工作台自动合成 scaffolding');
+  assert.equal(craftCallsHigh.some((c) => c.itemName === 'scaffolding' && c.tablePos), true);
+
+  const craftCallsFlat = [];
+  await runner.start(
+    bbCode,
+    { id: 'flat_floor', maxPasses: 1 },
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+        inventory: async () => ({
+          readable: true,
+          items: [{ name: 'bamboo', count: 12 }, { name: 'string', count: 2 }, { name: 'oak_planks', count: 8 }],
+        }),
+        blueprintStore: async () => ({
+          ok: true,
+          blueprint: {
+            id: 'flat_floor',
+            label: '平地测试',
+            bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 2, y: 64, z: 2 } },
+            blocks: [{ x: 1, y: 64, z: 1, role: 'floor', itemName: 'oak_planks' }],
+          },
+          report: {
+            summary: { state: 'in_progress', intactCount: 0, checkedBlocks: 1, missingCount: 1 },
+            missing: [{ x: 1, y: 64, z: 1, role: 'floor', itemName: 'oak_planks' }],
+            wrongBlocks: [],
+            blockedAir: [],
+            materialShortfall: {},
+          },
+        }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+        manageBlueprint: async () => ({ ok: true }),
+        place: async () => ({ ok: true, outcome: 'success' }),
+        craft: async (args) => {
+          craftCallsFlat.push(args);
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(craftCallsFlat.some((c) => c.itemName === 'scaffolding'), false, '平地低矮施工不得无故合成 scaffolding');
+});
+
+await test('61. scout seek 支持竹子/甘蔗与任意方块名搜索命中即停', async () => {
+  const runner = new WorkerScriptRunner();
+  const scoutCode = builtins.get('scout').code;
+
+  // 61a. seek='竹子' 通过 macroTopography bamboo 地标直接命中停下
+  const macroHitRes = await runner.start(
+    scoutCode,
+    { direction: 'west', seek: '竹子', maxCycles: 2, pollIntervalMs: 150 },
+    {
+      sense: {
+        observe: async () => ({
+          entities: [],
+          farEntities: [],
+          macroTopography: {
+            known: true,
+            landmarks: [{ kind: 'bamboo', label: '竹林/竹子', position: { x: 820, y: 70, z: -90 }, distance: 42 }],
+          },
+        }),
+        findBlock: async () => ({ found: false }),
+        vitals: async () => ({ position: { x: 862, y: 71, z: -88 } }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(macroHitRes.output?.ok, true);
+  assert.equal(macroHitRes.output?.status, 'scout_target_found');
+  assert.equal(macroHitRes.output?.targetFound?.kind, 'bamboo');
+
+  // 61b. seek='竹子' 走过一程后靠 findBlock(['bamboo', 'bamboo_sapling']) 命中停下
+  let moveSteps = 0;
+  const findBlockCalls = [];
+  const blockHitRes = await runner.start(
+    scoutCode,
+    { direction: 'west', seek: '竹子', maxCycles: 3, stepBlocks: 24, pollIntervalMs: 150 },
+    {
+      sense: {
+        observe: async () => ({ entities: [], farEntities: [], macroTopography: { known: true, landmarks: [] } }),
+        findBlock: async (args) => {
+          findBlockCalls.push(args);
+          if (moveSteps >= 1) {
+            return { found: true, name: 'bamboo', position: { x: 830, y: 72, z: -88 }, distance: 12 };
+          }
+          return { found: false };
+        },
+        vitals: async () => ({ position: { x: 862 - moveSteps * 24, y: 71, z: -88 } }),
+      },
+      actions: {
+        moveNear: async () => {
+          moveSteps += 1;
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(blockHitRes.output?.ok, true);
+  assert.equal(blockHitRes.output?.status, 'scout_target_found');
+  assert.equal(blockHitRes.output?.targetFound?.source, 'find_block');
+  assert.deepEqual(findBlockCalls[0]?.blockNames, ['bamboo', 'bamboo_sapling']);
+
+  // 61c. 通用方块名 seek='pumpkin' 也能触发 findBlock(['pumpkin']) 并命中停下
+  const pumpkinCalls = [];
+  const pumpkinRes = await runner.start(
+    scoutCode,
+    { direction: 'east', seek: 'pumpkin', maxCycles: 2, pollIntervalMs: 150 },
+    {
+      sense: {
+        observe: async () => ({ entities: [], farEntities: [], macroTopography: { known: true, landmarks: [] } }),
+        findBlock: async (args) => {
+          pumpkinCalls.push(args);
+          return { found: true, name: 'pumpkin', position: { x: 870, y: 64, z: -88 }, distance: 8 };
+        },
+        vitals: async () => ({ position: { x: 862, y: 64, z: -88 } }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(pumpkinRes.output?.ok, true);
+  assert.equal(pumpkinRes.output?.status, 'scout_target_found');
+  assert.equal(pumpkinRes.output?.targetFound?.kind, 'pumpkin');
+  assert.deepEqual(pumpkinCalls[0]?.blockNames, ['pumpkin']);
+});
+
+// -------------------------------------------------------------------------
+// 62. goto_position 半空坐标自动贴地 + maxScaffoldBlocks 透传上限 + scout 禁放块 + resolveGroundAt
+// -------------------------------------------------------------------------
+await test('62. goto_position 半空终点贴地、move_direction/goto 脚手架上限、scout 禁搭块与 resolveGroundAt', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const gotoCode = builtins.get('goto_position').code;
+  const moveDirCode = builtins.get('move_direction').code;
+  const scoutCode = builtins.get('scout').code;
+
+  // 62a. 目标 (10, 78, 0) 为高空纯空气（无周边落脚点），下方真实地面 y=63 -> 自动贴合 y=63，且不开启 allowPlace
+  const skySnapCalls = [];
+  let pPosA = { x: 0.5, y: 63, z: 0.5 };
+  const skySnapRes = await runner.start(
+    gotoCode,
+    { x: 10, y: 78, z: 0, distance: 2 },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: pPosA, inWater: false, onGround: true }),
+        resolveGroundAt: async ({ position }) => {
+          assert.equal(position.y, 78);
+          return {
+            loaded: true,
+            isAirAtTarget: true,
+            hasStandableNearTarget: false,
+            surfaceY: 63,
+            surfaceKind: 'dry',
+          };
+        },
+      },
+      actions: {
+        moveNear: async (args) => {
+          skySnapCalls.push(args);
+          pPosA = { x: args.position.x, y: args.position.y, z: args.position.z };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(skySnapRes.output?.ok, true, `半空目标贴地后应成功: ${JSON.stringify(skySnapRes.output)}`);
+  assert.equal(skySnapCalls.length, 1);
+  assert.equal(skySnapCalls[0].position.y, 63, '半空无落脚点应自动下探贴合真实地面 y=63');
+  assert.equal(skySnapCalls[0].allowPlace, undefined, '半空贴地后应一次走通而不开启 allowPlace');
+  assert.equal(skySnapRes.output?.position?.y, 63);
+
+  // 62b. 真实二楼平台 (10, 75, 0)（resolveGroundAt hasStandableNearTarget=true）必须保留 y=75 原样直达
+  const roofCalls = [];
+  let pPosB = { x: 0.5, y: 64, z: 0.5 };
+  const roofRes = await runner.start(
+    gotoCode,
+    { x: 10, y: 75, z: 0, distance: 2 },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: pPosB, inWater: false, onGround: true }),
+        resolveGroundAt: async () => ({
+          loaded: true,
+          isAirAtTarget: false,
+          hasStandableNearTarget: true,
+          surfaceY: 75,
+          surfaceKind: 'dry',
+        }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          roofCalls.push(args);
+          pPosB = { x: args.position.x, y: args.position.y, z: args.position.z };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(roofRes.output?.ok, true);
+  assert.equal(roofCalls[0].position.y, 75, '真实二楼/山顶有落脚点时不得误下压 Y');
+
+  // 62c. goto_position 回退 allowPlace 传递 maxScaffoldBlocks=3，显式 allowPlace=true 传递 maxScaffoldBlocks=6；move_direction 重试传递 maxScaffoldBlocks=3；scout 显式 allowPlace=false
+  const gotoCapCalls = [];
+  let pPosC = { x: 0.5, y: 64, z: 0.5 };
+  let passIdx = 0;
+  await runner.start(
+    gotoCode,
+    { x: 8, y: 64, z: 0 },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: pPosC, inWater: false, onGround: true }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          gotoCapCalls.push(args);
+          passIdx += 1;
+          if (passIdx === 1) return { ok: false, outcome: 'failure', reason: 'no_path' };
+          pPosC = { x: 8, y: 64, z: 0 };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.ok(gotoCapCalls.length >= 2);
+  assert.equal(gotoCapCalls[0].allowPlace, undefined);
+  assert.equal(gotoCapCalls[1].allowPlace, true);
+  assert.equal(gotoCapCalls[1].maxScaffoldBlocks, 3, 'goto_position 无路回退搭块上限必须 <= 3');
+
+  const explicitPlaceCalls = [];
+  let pPosD = { x: 0.5, y: 64, z: 0.5 };
+  await runner.start(
+    gotoCode,
+    { x: 8, y: 64, z: 0, allowPlace: true },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: pPosD, inWater: false, onGround: true }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          explicitPlaceCalls.push(args);
+          pPosD = { x: 8, y: 64, z: 0 };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(explicitPlaceCalls[0].allowPlace, true);
+  assert.equal(explicitPlaceCalls[0].maxScaffoldBlocks, 6, '显式 allowPlace=true 仍须受 maxScaffoldBlocks=6 限制');
+
+  const dirCapCalls = [];
+  let dPosE = { x: 0.5, y: 64, z: 0.5 };
+  await runner.start(
+    moveDirCode,
+    { direction: 'east', steps: 6 },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: dPosE, inWater: false, onGround: true }),
+        findSafeSpot: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          dirCapCalls.push(args);
+          if (args.allowPlace !== true) return { ok: false, outcome: 'failure', reason: 'no_path' };
+          dPosE = { x: 6.5, y: 64, z: 0.5 };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.ok(dirCapCalls.length >= 2);
+  assert.equal(dirCapCalls[1].allowPlace, true);
+  assert.equal(dirCapCalls[1].maxScaffoldBlocks, 3, 'move_direction 重试搭块上限必须为 3');
+
+  const scoutMoveCalls = [];
+  await runner.start(
+    scoutCode,
+    { direction: 'east', maxCycles: 1, stepBlocks: 20, pollIntervalMs: 120 },
+    {
+      sense: {
+        observe: async () => ({ entities: [], farEntities: [], macroTopography: { known: true, landmarks: [] } }),
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          scoutMoveCalls.push(args);
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 3000 },
+  ).done;
+  assert.ok(scoutMoveCalls.length >= 1);
+  assert.equal(scoutMoveCalls[0].allowPlace, false, 'scout 探路必须显式禁用 allowPlace=false');
+
+  // 62d. CharacterRuntime 真实沙箱桥 api.sense.resolveGroundAt 检查（半空 / 实心二楼 / 岩浆池）
+  const dirRt = await mkdtemp(join(tmpdir(), 'wisp-mc-resolve-ground-'));
+  try {
+    const rtBlocks = new Map();
+    const setRtBlock = (x, y, z, name) => rtBlocks.set(`${x},${y},${z}`, name);
+    // 地面 y=63 (落脚 y=64)，且在 x=20,y=74,z=0 放置一片 3x3 屋顶平台 (站位 y=75)，另在 x=-10,y=62,z=0 放岩浆池
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dz = -1; dz <= 1; dz += 1) {
+        setRtBlock(20 + dx, 74, dz, 'oak_planks');
+      }
+    }
+    setRtBlock(-10, 62, 0, 'lava');
+    setRtBlock(-10, 63, 0, 'air');
+    const rtBot = makeFakeBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: rtBlocks,
+    });
+    rtBot.blockAt = (vec) => {
+      const bx = Math.floor(vec.x);
+      const by = Math.floor(vec.y);
+      const bz = Math.floor(vec.z);
+      const key = `${bx},${by},${bz}`;
+      const name = rtBlocks.get(key) ?? (by <= 63 ? 'grass_block' : 'air');
+      return makeBlock(name, bx, by, bz);
+    };
+    const rtConn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'GroundBot', offlineMode: true, viewDistance: 32 },
+      async () => rtBot,
+    );
+    await rtConn.connect();
+    const rtStore = new BehaviorScriptStore({ dataDir: dirRt, validator: runner });
+    const rt = new CharacterRuntime({
+      entityId: 'ent-ground',
+      username: 'GroundBot',
+      connection: rtConn,
+      haltBarrier: new PerEntityHaltBarrier('ent-ground'),
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner,
+      scriptStore: rtStore,
+      defaultViewDistance: 32,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 5000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      now: () => Date.now(),
+    });
+    const repProbe = await rtStore.replace(
+      'ent-ground',
+      'probe_ground_test',
+      `export const meta = { name: 'probe_ground_test', description: 'probe resolveGroundAt', params: {} };
+export async function run(api) {
+  const sky = await api.sense.resolveGroundAt({ position: { x: 10, y: 78, z: 0 } });
+  const roof = await api.sense.resolveGroundAt({ position: { x: 20, y: 75, z: 0 } });
+  const lava = await api.sense.resolveGroundAt({ position: { x: -10, y: 78, z: 0 } });
+  return { ok: true, outcome: 'success', sky, roof, lava };
+}`,
+    );
+    assert.equal(repProbe.ok, true);
+    const probeRun = await rt.runBehavior('probe_ground_test', {});
+    assert.equal(probeRun.ok, true);
+    const done = await waitFor(
+      () => rt.getStatus().recentOutcomes.some((o) => o.runId === probeRun.runId),
+      3000,
+    );
+    assert.equal(done, true);
+    const outcomeRec = rt.getStatus().recentOutcomes.find((o) => o.runId === probeRun.runId);
+    const out = outcomeRec?.output;
+    assert.equal(out?.sky?.loaded, true);
+    assert.equal(out?.sky?.isAirAtTarget, true);
+    assert.equal(out?.sky?.hasStandableNearTarget, false);
+    assert.equal(out?.sky?.surfaceY, 64);
+    assert.equal(out?.sky?.surfaceKind, 'dry');
+    assert.equal(out?.roof?.hasStandableNearTarget, true);
+    assert.equal(out?.lava?.surfaceY, null);
+    assert.equal(out?.lava?.surfaceKind, 'hazard');
+    await rt.dispose();
+    await rtConn.disconnect().catch(() => {});
+  } finally {
+    await rm(dirRt, { recursive: true, force: true });
+  }
+});
+
+await test('63. 露天围栏圈感知：大小牧场含坡度与开关门识别、圈内视角、误报排除及精简渲染', async () => {
+  const { renderCompactMcObserve } = await import('../dist/tools.js');
+
+  function makePenBot(blocksMap, entitiesMap = {}) {
+    const getBlk = (x, y, z) => {
+      const k = `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+      if (blocksMap.has(k)) {
+        const v = blocksMap.get(k);
+        if (typeof v === 'string') {
+          const isPassable = v === 'air' || v.includes('fence_gate');
+          return {
+            name: v,
+            position: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) },
+            boundingBox: isPassable ? 'empty' : 'block',
+            getProperties: () => ({}),
+          };
+        }
+        return v;
+      }
+      if (Math.floor(y) <= 68) {
+        return {
+          name: 'grass_block',
+          position: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) },
+          boundingBox: 'block',
+          getProperties: () => ({}),
+        };
+      }
+      return {
+        name: 'air',
+        position: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) },
+        boundingBox: 'empty',
+        getProperties: () => ({}),
+      };
+    };
+    return {
+      entities: entitiesMap,
+      blockAt: (v) => getBlk(v.x, v.y, v.z),
+      time: { timeOfDay: 6000 },
+    };
+  }
+
+  function makeFenceGate(x, y, z, open) {
+    return {
+      name: 'oak_fence_gate',
+      position: { x, y, z },
+      boundingBox: open ? 'empty' : 'block',
+      getProperties: () => ({ open, facing: 'south' }),
+    };
+  }
+
+  // 1) 大坡度牧场 (x=10..21, z=-10..-1, 东侧 x>=17 抬高 1 格到 y=70) + 小 5×5 圈 (x=0..4, z=-5..-1)
+  const blocks = new Map();
+  const put = (x, y, z, v) => blocks.set(`${x},${y},${z}`, v);
+
+  // 小圈 5x5: x=0..4, z=-5..-1 (内空 3x3: x=1..3, z=-4..-2)
+  for (let x = 0; x <= 4; x += 1) {
+    for (const z of [-5, -1]) {
+      if (x === 2 && z === -1) put(x, 69, z, makeFenceGate(x, 69, z, false));
+      else put(x, 69, z, 'oak_fence');
+    }
+  }
+  for (let z = -5; z <= -1; z += 1) {
+    put(0, 69, z, 'oak_fence');
+    put(4, 69, z, 'oak_fence');
+  }
+
+  // 大圈 12x10: x=10..21, z=-10..-1 (内空 10x8: x=11..20, z=-9..-2)
+  // 东侧 x=17..21 地面抬高到 y=69（脚在 y=70）
+  for (let x = 17; x <= 21; x += 1) {
+    for (let z = -10; z <= -1; z += 1) {
+      put(x, 69, z, 'grass_block');
+    }
+  }
+  for (let x = 10; x <= 21; x += 1) {
+    const fy = x >= 17 ? 70 : 69;
+    for (const z of [-10, -1]) {
+      if (x === 12 && z === -1) put(x, fy, z, makeFenceGate(x, fy, z, false));
+      else put(x, fy, z, 'oak_fence');
+    }
+  }
+  for (let z = -10; z <= -1; z += 1) {
+    put(10, 69, z, 'oak_fence');
+    put(21, 70, z, 'oak_fence');
+  }
+
+  const livestockMap = {
+    1: { name: 'cow', displayName: 'Cow', position: { x: 13.5, y: 69, z: -5.5 } },
+    2: { name: 'cow', displayName: 'Cow', position: { x: 18.5, y: 70, z: -4.5 } },
+    3: { name: 'sheep', displayName: 'Sheep', position: { x: 14.2, y: 69, z: -3.2 } },
+    4: { name: 'sheep', displayName: 'Sheep', position: { x: 15.2, y: 69, z: -6.2 } },
+    5: { name: 'sheep', displayName: 'Sheep', position: { x: 19.2, y: 70, z: -7.2 } },
+    6: { name: 'cow', displayName: 'Cow', position: { x: 2.5, y: 69, z: -3.5 } },
+  };
+
+  const bot = makePenBot(blocks, livestockMap);
+  const snap = sampleLocalGeometry(bot, { x: 7.5, y: 69, z: -1.5 }, { radius: 12 });
+  assert.ok(Array.isArray(snap.fenceEnclosures) && snap.fenceEnclosures.length === 2, JSON.stringify(snap.fenceEnclosures));
+  const largePen = snap.fenceEnclosures.find((p) => p.innerWidth === 10 && p.innerDepth === 8);
+  const smallPen = snap.fenceEnclosures.find((p) => p.innerWidth === 3 && p.innerDepth === 3);
+  assert.ok(largePen, `应识别 10×8 含坡度大牧场: ${JSON.stringify(snap.fenceEnclosures)}`);
+  assert.ok(smallPen, `应识别 3×3 小圈: ${JSON.stringify(snap.fenceEnclosures)}`);
+  assert.equal(largePen.livestockTotal, 5);
+  assert.deepEqual(
+    largePen.livestock.map((l) => [l.labelCn, l.count]),
+    [['羊', 3], ['牛', 2]],
+  );
+  assert.equal(largePen.gates.length, 1);
+  assert.equal(largePen.gates[0].open, false);
+  assert.deepEqual(largePen.gates[0].position, { x: 12, y: 69, z: -1 });
+  assert.equal(smallPen.livestockTotal, 1);
+
+  const line = formatLocalGeometryViewLine(snap);
+  assert.ok(line && line.includes('近处露天围栏圈：'), line);
+  assert.ok(line.includes('10×8格') && line.includes('羊×3') && line.includes('牛×2'), line);
+  assert.ok(line.includes('门@12,69,-1[关]'), line);
+
+  // 2) 打开栅栏门后仍识别为围栏圈且标注 [开]
+  put(12, 69, -1, makeFenceGate(12, 69, -1, true));
+  const snapOpen = sampleLocalGeometry(makePenBot(blocks, livestockMap), { x: 12.5, y: 69, z: 0.5 }, { radius: 12 });
+  const largeOpen = snapOpen.fenceEnclosures?.find((p) => p.innerWidth === 10 && p.innerDepth === 8);
+  assert.ok(largeOpen && largeOpen.gates[0]?.open === true, JSON.stringify(snapOpen.fenceEnclosures));
+  const lineOpen = formatLocalGeometryViewLine(snapOpen);
+  assert.ok(lineOpen && lineOpen.includes('[开]'), lineOpen);
+
+  // 3) 站在大牧场圈内
+  const snapInside = sampleLocalGeometry(makePenBot(blocks, livestockMap), { x: 14.5, y: 69, z: -5.5 }, { radius: 12 });
+  assert.equal(snapInside.fenceEnclosures?.[0]?.botInside, true);
+  assert.ok(formatLocalGeometryViewLine(snapInside)?.includes('你正位于圈内'));
+
+  // 4) 精简 mc_observe 渲染保留 fenceEnclosures
+  const compact = JSON.parse(
+    renderCompactMcObserve({}, { vitals: { position: { x: 12.5, y: 69, z: 0.5 } }, localGeometry: snapOpen }),
+  );
+  assert.ok(Array.isArray(compact.localGeometry?.fenceEnclosures) && compact.localGeometry.fenceEnclosures.length >= 1);
+  assert.equal(compact.localGeometry.fenceEnclosures[0].gates[0].open, true);
+
+  // 5) 误报防护：缺一边的 U 形围栏 -> 不识别
+  const uBlocks = new Map();
+  for (let x = 0; x <= 4; x += 1) uBlocks.set(`${x},69,-5`, 'oak_fence');
+  for (let z = -5; z <= -1; z += 1) {
+    uBlocks.set(`0,69,${z}`, 'oak_fence');
+    uBlocks.set(`4,69,${z}`, 'oak_fence');
+  }
+  const uSnap = sampleLocalGeometry(makePenBot(uBlocks), { x: 2.5, y: 69, z: -2.5 }, { radius: 12 });
+  assert.equal(uSnap.fenceEnclosures, undefined, `U形开口围栏不得误判: ${JSON.stringify(uSnap.fenceEnclosures)}`);
+
+  // 6) 误报防护：有屋顶的木屋（含门和实心顶棚）-> 不识别
+  const houseBlocks = new Map();
+  for (let x = 0; x <= 4; x += 1) {
+    for (let z = 0; z <= 4; z += 1) {
+      houseBlocks.set(`${x},72,${z}`, 'oak_planks');
+      const edge = x === 0 || x === 4 || z === 0 || z === 4;
+      if (edge) {
+        if (x === 2 && z === 0) {
+          houseBlocks.set(`${x},69,${z}`, 'oak_door');
+          houseBlocks.set(`${x},70,${z}`, 'oak_door');
+        } else {
+          houseBlocks.set(`${x},69,${z}`, 'oak_planks');
+          houseBlocks.set(`${x},70,${z}`, 'oak_planks');
+        }
+        houseBlocks.set(`${x},71,${z}`, 'oak_planks');
+      }
+    }
+  }
+  const houseSnap = sampleLocalGeometry(makePenBot(houseBlocks), { x: 2.5, y: 69, z: 2.5 }, { radius: 12 });
+  assert.equal(houseSnap.fenceEnclosures, undefined, `有顶房屋不得误判: ${JSON.stringify(houseSnap.fenceEnclosures)}`);
+
+  // 7) 误报防护：悬空木板阳台（0 只牲畜，四周白桦栅栏）-> 不识别
+  const balcBlocks = new Map();
+  for (let x = 0; x <= 4; x += 1) {
+    for (let z = 0; z <= 4; z += 1) {
+      balcBlocks.set(`${x},71,${z}`, 'air');
+      balcBlocks.set(`${x},72,${z}`, 'birch_planks');
+      const edge = x === 0 || x === 4 || z === 0 || z === 4;
+      if (edge) balcBlocks.set(`${x},73,${z}`, 'birch_fence');
+    }
+  }
+  const balcSnap = sampleLocalGeometry(makePenBot(balcBlocks), { x: 2.5, y: 73, z: 2.5 }, { radius: 12 });
+  assert.equal(balcSnap.fenceEnclosures, undefined, `悬空木板阳台不得误判: ${JSON.stringify(balcSnap.fenceEnclosures)}`);
+});
+
+await test('64. interactEntity 原语与 interact_entity 内置行为：驯狼/命名牌铁砧校验/空手坐立/批量喂牛/安全拦截', async () => {
+  const { interactEntity, hasItemCustomName } = await import('../dist/primitives/interaction.js');
+  const { loadBuiltinBehaviors } = await import('../dist/builtin-behaviors/index.js');
+
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.includes('interact_entity'), true);
+  assert.equal(hasItemCustomName({ name: 'name_tag', count: 1 }), false);
+  assert.equal(hasItemCustomName({ name: 'name_tag', count: 1, components: [{ type: 'custom_name', data: '团子' }] }), true);
+  assert.equal(hasItemCustomName({ name: 'name_tag', count: 1, nbt: { value: { display: { value: { Name: { value: '{"text":"团子"}' } } } } } }), true);
+
+  const wolfEnt = {
+    id: 501,
+    type: 'mob',
+    name: 'wolf',
+    displayName: 'Wolf',
+    position: { x: 1.5, y: 64, z: 0.5 },
+    metadata: { 17: 0 },
+  };
+  const cow1 = { id: 502, type: 'mob', name: 'cow', displayName: 'Cow', position: { x: 1.0, y: 64, z: 1.2 }, metadata: {} };
+  const cow2 = { id: 503, type: 'mob', name: 'cow', displayName: 'Cow', position: { x: 2.0, y: 64, z: 1.2 }, metadata: {} };
+  const playerEnt = { id: 504, type: 'player', name: 'IriskaDev', username: 'IriskaDev', position: { x: 1.2, y: 64, z: 0.0 } };
+  const zombieEnt = { id: 505, type: 'mob', name: 'zombie', displayName: 'Zombie', position: { x: 1.2, y: 64, z: -1.0 } };
+
+  const items = [
+    { name: 'bone', count: 5, type: 352, slot: 36 },
+    { name: 'wheat', count: 4, type: 296, slot: 37 },
+    { name: 'iron_sword', count: 1, type: 267, slot: 38 },
+    { name: 'name_tag', count: 1, type: 421, slot: 39 },
+  ];
+  let heldItem = items[2];
+  let wolfFeedCalls = 0;
+  const activated = [];
+  const fakeBot = {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 } },
+    entities: {
+      501: wolfEnt,
+      502: cow1,
+      503: cow2,
+      504: playerEnt,
+      505: zombieEnt,
+    },
+    get heldItem() {
+      return heldItem;
+    },
+    inventory: { items: () => items.filter((it) => it.count > 0) },
+    entityById: (id) => fakeBot.entities[String(id)] ?? null,
+    itemByName: (name) => items.find((it) => it.name === name && it.count > 0) ?? null,
+    equip: async (it) => {
+      heldItem = it;
+    },
+    unequip: async () => {
+      heldItem = null;
+    },
+    setControlState: () => {},
+    lookAt: async () => {},
+    waitForTicks: async () => {},
+    activateEntity: async (ent) => {
+      activated.push({ id: ent.id, item: heldItem?.name ?? 'hand' });
+      if (ent.id === 501 && heldItem?.name === 'bone') {
+        const bone = items.find((it) => it.name === 'bone');
+        bone.count -= 1;
+        wolfFeedCalls += 1;
+        if (wolfFeedCalls >= 2) {
+          wolfEnt.metadata[17] = 0x05; // tamed + sitting
+        }
+      } else if (ent.id === 501 && heldItem === null) {
+        wolfEnt.metadata[17] = (wolfEnt.metadata[17] & 0x01) !== 0 ? (wolfEnt.metadata[17] & ~0x01) : (wolfEnt.metadata[17] | 0x01);
+      } else if (ent.id === 501 && heldItem?.name === 'name_tag') {
+        wolfEnt.customName = '团子';
+      } else if ((ent.id === 502 || ent.id === 503) && heldItem?.name === 'wheat') {
+        const wheat = items.find((it) => it.name === 'wheat');
+        wheat.count -= 1;
+      }
+    },
+  };
+  const ctx = { checkAlive: () => ({ ok: true }), remainingMs: 5000, now: Date.now() };
+
+  // 64a) 安全拦截：玩家、敌怪、危险物品
+  const pRes = await interactEntity(fakeBot)({ handle: '504', itemName: 'bone' }, ctx);
+  assert.equal(pRes.outcome, 'failure');
+  assert.equal(pRes.reason, 'cannot_interact_player');
+
+  const hRes = await interactEntity(fakeBot)({ handle: '505', itemName: 'bone' }, ctx);
+  assert.equal(hRes.outcome, 'failure');
+  assert.equal(hRes.reason, 'hostile_target_blocked');
+
+  items.push({ name: 'lava_bucket', count: 1, type: 327, slot: 40 });
+  const zRes = await interactEntity(fakeBot)({ handle: '502', itemName: 'lava_bucket' }, ctx);
+  assert.equal(zRes.outcome, 'failure');
+  assert.equal(zRes.reason, 'hazard_use_requires_opt_in');
+
+  // 64b) 空白命名牌拦截；铁砧改名后的命名牌放行
+  const blankTagRes = await interactEntity(fakeBot)({ handle: '501', itemName: 'name_tag' }, ctx);
+  assert.equal(blankTagRes.outcome, 'failure');
+  assert.equal(blankTagRes.reason, 'nametag_not_renamed');
+
+  const namedTag = items.find((it) => it.name === 'name_tag');
+  namedTag.components = [{ type: 'custom_name', data: '团子' }];
+  const namedTagRes = await interactEntity(fakeBot)({ handle: '501', itemName: 'name_tag' }, ctx);
+  assert.equal(namedTagRes.outcome, 'success');
+  assert.equal(namedTagRes.output?.customNameAfter, '团子');
+  assert.equal(namedTagRes.output?.nameChanged, true);
+
+  // 64c) 内置行为 interact_entity.js：中文别名驯狼直到成功 + 空手切换坐立 + 批量喂两头牛
+  const wolfReset = { ...wolfEnt, metadata: { 17: 0 }, customName: undefined };
+  fakeBot.entities['501'] = wolfReset;
+  Object.assign(wolfEnt, { metadata: { 17: 0 }, customName: undefined });
+  fakeBot.entities['501'] = wolfEnt;
+  wolfFeedCalls = 0;
+
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b.code]));
+  const ieCode = builtins.get('interact_entity');
+  assert.ok(typeof ieCode === 'string' && ieCode.includes('interact_entity'));
+
+  const runner = new WorkerScriptRunner();
+  const apiRes = await runner.start(
+    ieCode,
+    { species: '狼', itemName: '骨头' },
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+        observe: async () => ({
+          entities: [
+            { handle: '501', rawName: 'wolf', name: 'wolf', displayName: 'Wolf', category: 'passive', bucket: 'passive_land', position: wolfEnt.position, distance: 1.0, tamed: (wolfEnt.metadata[17] & 0x04) !== 0 },
+            { handle: '502', rawName: 'cow', name: 'cow', displayName: 'Cow', category: 'passive', bucket: 'passive_land', position: cow1.position, distance: 0.9 },
+            { handle: '503', rawName: 'cow', name: 'cow', displayName: 'Cow', category: 'passive', bucket: 'passive_land', position: cow2.position, distance: 1.6 },
+          ],
+        }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        interactEntity: async (args) => {
+          const r = await interactEntity(fakeBot)(args, ctx);
+          return r.outcome === 'success' ? { ok: true, outcome: 'success', ...(r.output || {}) } : { ok: false, outcome: r.outcome, reason: r.reason, ...(r.output || {}) };
+        },
+      },
+    },
+    { timeoutMs: 5000 },
+  ).done;
+  assert.equal(apiRes.status, 'completed');
+  assert.equal(apiRes.output?.ok, true, `驯狼应成功: ${JSON.stringify(apiRes)}`);
+  assert.equal(apiRes.output?.tamedCount, 1);
+  assert.equal(apiRes.output?.itemsConsumed, 2);
+
+  // 空手切换坐下/站起（此前已驯服且坐下 -> 变为站起）
+  const sitRes = await interactEntity(fakeBot)({ handle: '501', bareHand: true }, ctx);
+  assert.equal(sitRes.outcome, 'success');
+  assert.equal(sitRes.output?.usedItem, 'hand');
+  assert.equal(sitRes.output?.sittingChanged, true);
+  assert.equal(sitRes.output?.sittingAfter, false);
+
+  // 批量喂两头牛繁殖
+  const feedRes = await runner.start(
+    ieCode,
+    { species: '牛', itemName: '小麦', maxTargets: 2 },
+    {
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+        observe: async () => ({
+          entities: [
+            { handle: '502', rawName: 'cow', name: 'cow', displayName: 'Cow', category: 'passive', bucket: 'passive_land', position: cow1.position, distance: 0.9 },
+            { handle: '503', rawName: 'cow', name: 'cow', displayName: 'Cow', category: 'passive', bucket: 'passive_land', position: cow2.position, distance: 1.6 },
+          ],
+        }),
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        interactEntity: async (args) => {
+          const r = await interactEntity(fakeBot)(args, ctx);
+          return r.outcome === 'success' ? { ok: true, outcome: 'success', ...(r.output || {}) } : { ok: false, outcome: r.outcome, reason: r.reason, ...(r.output || {}) };
+        },
+      },
+    },
+    { timeoutMs: 5000 },
+  ).done;
+  assert.equal(feedRes.status, 'completed');
+  assert.equal(feedRes.output?.ok, true, `批量喂牛应成功: ${JSON.stringify(feedRes)}`);
+  assert.equal(feedRes.output?.interactedCount, 2);
+  assert.equal(feedRes.output?.itemsConsumed, 2);
 });
 
 // -------------------------------------------------------------------------

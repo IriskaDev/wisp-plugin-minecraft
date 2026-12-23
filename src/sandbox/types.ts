@@ -34,6 +34,10 @@ export const SENSE_METHODS = [
   'worldLedger',
   'blueprintStore',
   'combatSnapshot',
+  'visionCv',
+  'inspectBlock',
+  'findMineRoute',
+  'resolveGroundAt',
 ] as const;
 
 /** 行动原语方法白名单。 */
@@ -81,8 +85,13 @@ export const ACTION_METHODS = [
   'recordBaseWorkshop',
   'noteProgress',
   'useItemOnBlock',
+  'interactEntity',
   'updateSignBlock',
   'manageBlueprint',
+  'placeBoat',
+  'mountVehicle',
+  'dismountVehicle',
+  'castFishing',
 ] as const;
 
 export type SenseMethodName = (typeof SENSE_METHODS)[number];
@@ -141,6 +150,7 @@ export interface SandboxSenseBridge {
   readonly findPlayer: SandboxBridgeMethod;
   readonly findEntity: SandboxBridgeMethod;
   readonly findBlock: SandboxBridgeMethod;
+  readonly inspectBlock?: SandboxBridgeMethod;
   readonly findSafeSpot?: SandboxBridgeMethod;
   readonly vitals: SandboxBridgeMethod;
   readonly inventory?: SandboxBridgeMethod;
@@ -156,6 +166,9 @@ export interface SandboxSenseBridge {
   readonly worldLedger?: SandboxBridgeMethod;
   readonly blueprintStore?: SandboxBridgeMethod;
   readonly combatSnapshot?: SandboxBridgeMethod;
+  readonly visionCv?: SandboxBridgeMethod;
+  readonly findMineRoute?: SandboxBridgeMethod;
+  readonly resolveGroundAt?: SandboxBridgeMethod;
 }
 
 /** 沙箱行动原语桥。 */
@@ -203,8 +216,13 @@ export interface SandboxActionsBridge {
   readonly recordBaseWorkshop?: SandboxBridgeMethod;
   readonly noteProgress?: SandboxBridgeMethod;
   readonly useItemOnBlock?: SandboxBridgeMethod;
+  readonly interactEntity?: SandboxBridgeMethod;
   readonly updateSignBlock?: SandboxBridgeMethod;
   readonly manageBlueprint?: SandboxBridgeMethod;
+  readonly placeBoat?: SandboxBridgeMethod;
+  readonly mountVehicle?: SandboxBridgeMethod;
+  readonly dismountVehicle?: SandboxBridgeMethod;
+  readonly castFishing?: SandboxBridgeMethod;
 }
 
 /** 主线程注入给 Worker 沙箱的受控原语桥接口。 */
@@ -225,6 +243,8 @@ export interface BehaviorLogEntry {
 export interface BehaviorRunOptions {
   readonly runId?: string;
   readonly timeoutMs?: number;
+  readonly resetTimeoutOnProgress?: boolean;
+  readonly maxWallTimeoutMs?: number;
   readonly callTimeoutMs?: number;
   readonly maxLogs?: number;
   readonly stopGraceMs?: number;
@@ -268,6 +288,8 @@ export interface RunningBehaviorHandle {
   readonly done: Promise<BehaviorRunResult>;
   stop(reasonOrOptions?: string | BehaviorStopOptions): Promise<BehaviorRunResult>;
   isRunning(): boolean;
+  /** 行为取得真实世界进展时续期非活跃超时计时器（仅当启动时启用 `resetTimeoutOnProgress` 生效）。 */
+  touchProgress?(): void;
 }
 
 /** 行为脚本来源标识。 */

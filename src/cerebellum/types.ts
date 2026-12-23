@@ -257,6 +257,8 @@ export type PathGoal =
 export interface PlannerOptions {
   readonly allowDig?: boolean;
   readonly allowPlace?: boolean;
+  /** 当 `allowPlace === true` 时单次寻路最多允许放置的搭桥/垫脚方块数（默认 `DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS = 4`）。 */
+  readonly maxScaffoldBlocks?: number;
   readonly allowOpenDoors?: boolean;
   readonly maxIterations?: number;
   readonly timeoutMs?: number;
@@ -328,6 +330,7 @@ export interface ExecutorActions {
     pos: BlockPos,
     options?: { readonly desiredOpen?: boolean },
   ) => Promise<{ readonly ok: boolean; readonly reason?: string }>;
+  readonly isSelfOpenedGate?: (pos: BlockPos) => boolean;
   readonly checkAlive: () => { readonly ok: boolean; readonly reason?: string };
   readonly canPause?: () => boolean;
 }
@@ -347,6 +350,9 @@ export interface MovementExecutorLike {
     options?: {
       readonly timeoutMs?: number;
       readonly replan?: (curPos: Vec3Like, context?: ReplanContext) => MovePlan | null;
+      readonly checkTargetShiftReplan?: (
+        curPos: Vec3Like,
+      ) => { readonly plan: MovePlan; readonly goal?: PathGoal } | null;
       readonly maxReplans?: number;
       readonly signal?: AbortSignal;
       readonly onStepProgress?: (pos: Vec3Like, moveIndex: number) => void;

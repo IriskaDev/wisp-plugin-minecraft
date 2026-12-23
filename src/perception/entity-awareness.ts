@@ -38,6 +38,7 @@ export type EntityPriorityBucket =
 
 export interface EnrichedObservedEntity {
   readonly handle: string;
+  readonly rawName?: string | null;
   readonly name: string;
   readonly displayName: string;
   readonly category: string | null;
@@ -396,28 +397,148 @@ function isSuperHighValueItem(name: string | null | undefined): boolean {
   );
 }
 
+function readMetaSlot(meta: unknown, idx: number): unknown {
+  if (meta === null || meta === undefined || typeof meta !== 'object') return undefined;
+  if (Array.isArray(meta)) return meta[idx];
+  return (meta as Record<string, unknown>)[String(idx)];
+}
+
+function extractChatMessageText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const s = sanitizeMcSingleLineText(value);
+    return s !== '' ? s : null;
+  }
+  if (value !== null && typeof value === 'object') {
+    const toStr = Reflect.get(value, 'toString');
+    if (typeof toStr === 'function') {
+      try {
+        const rendered = (toStr as () => unknown).call(value);
+        if (typeof rendered === 'string' && rendered !== '[object Object]') {
+          const s = sanitizeMcSingleLineText(rendered);
+          if (s !== '') return s;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const json = Reflect.get(value, 'json');
+    if (json !== null && json !== undefined && typeof json === 'object') {
+      const text = Reflect.get(json, 'text');
+      if (typeof text === 'string') {
+        const s = sanitizeMcSingleLineText(text);
+        if (s !== '') return s;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveRegistryItemName(
+  bot: BotLike | McBotLike | null | undefined,
+  itemId: number,
+): string | null {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return null;
+  const registry = Reflect.get(bot as object, 'registry');
+  if (registry === null || registry === undefined || typeof registry !== 'object') return null;
+  const items = Reflect.get(registry, 'items');
+  if (items === null || items === undefined || typeof items !== 'object') return null;
+  const entry = (items as Record<string, unknown>)[String(itemId)];
+  if (entry === null || entry === undefined || typeof entry !== 'object') return null;
+  const name = Reflect.get(entry, 'name');
+  return typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
+}
+
+/** 仅允许在 MC 1.21.1 中 metadata[16] 确实表示 is_baby 的生物族。 */
+const META16_IS_BABY_MOBS: ReadonlySet<string> = new Set([
+  'cow',
+  'mooshroom',
+  'pig',
+  'sheep',
+  'chicken',
+  'rabbit',
+  'horse',
+  'donkey',
+  'mule',
+  'skeleton_horse',
+  'zombie_horse',
+  'llama',
+  'trader_llama',
+  'camel',
+  'sniffer',
+  'armadillo',
+  'wolf',
+  'cat',
+  'ocelot',
+  'fox',
+  'panda',
+  'polar_bear',
+  'goat',
+  'bee',
+  'turtle',
+  'axolotl',
+  'strider',
+  'hoglin',
+  'zoglin',
+  'villager',
+  'wandering_trader',
+  'zombie',
+  'husk',
+  'drowned',
+  'zombie_villager',
+  'zombified_piglin',
+]);
+
+function isEntityBabyFromMeta(normName: string, meta: unknown): boolean {
+  if (meta === null || meta === undefined) return false;
+  if (normName === 'piglin') {
+    return readMetaSlot(meta, 17) === true;
+  }
+  if (META16_IS_BABY_MOBS.has(normName)) {
+    return readMetaSlot(meta, 16) === true;
+  }
+  return false;
+}
+
 export function classifyEntityBucket(
-  entity: Pick<ObservedEntity, 'category' | 'displayName'>,
+  entity: Pick<ObservedEntity, 'category' | 'displayName' | 'rawName'>,
   rawEnt?: BotEntityLike | null,
 ): EntityPriorityBucket {
   if (entity.category === 'player') return 'player';
   if (entity.category === 'item') return 'item';
-  const norm = normalizeEntityKey(entity.displayName);
-  const rawMeta = rawEnt && Array.isArray((rawEnt as unknown as { metadata?: unknown[] }).metadata)
-    ? ((rawEnt as unknown as { metadata?: unknown[] }).metadata ?? null)
-    : null;
+  const norm = normalizeEntityKey(entity.rawName ?? rawEnt?.name ?? entity.displayName);
+  const rawMeta = rawEnt ? (rawEnt as unknown as Record<string, unknown>)['metadata'] : undefined;
   if (HAZARD_ENTITY_EXACT.has(norm)) return 'hazard_entity';
-  if (norm === 'creeper' && rawMeta !== null) {
-    const state = rawMeta[16];
-    const powered = rawMeta[17];
-    const ignited = rawMeta[18];
+  if (norm === 'creeper' && rawMeta !== undefined) {
+    const state = readMetaSlot(rawMeta, 16);
+    const powered = readMetaSlot(rawMeta, 17);
+    const ignited = readMetaSlot(rawMeta, 18);
     if (state === 1 || ignited === true || powered === true) return 'hazard_entity';
   }
   if (norm === 'experience_orb' || norm === 'xp_orb') return 'xp_orb';
-  if (VEHICLE_ENTITY_NAMES.has(norm) || norm.endsWith('_boat') || norm.endsWith('_minecart')) return 'vehicle';
+  if (
+    VEHICLE_ENTITY_NAMES.has(norm) ||
+    norm.endsWith('_boat') ||
+    norm.endsWith('_chest_boat') ||
+    norm.endsWith('_minecart')
+  ) {
+    return 'vehicle';
+  }
   if (DECOR_ENTITY_NAMES.has(norm)) return 'decor';
   if (PROJECTILE_ENTITY_NAMES.has(norm)) return 'projectile';
   if (entity.category === 'hostileMob') return 'hostile';
+  if (rawMeta !== undefined) {
+    if (norm === 'enderman' && (readMetaSlot(rawMeta, 17) === true || readMetaSlot(rawMeta, 18) === true)) {
+      return 'hostile';
+    }
+    const beeAnger = readMetaSlot(rawMeta, 18);
+    if (norm === 'bee' && typeof beeAnger === 'number' && Number.isFinite(beeAnger) && beeAnger > 0) {
+      return 'hostile';
+    }
+    const wolfAnger = readMetaSlot(rawMeta, 21);
+    if (norm === 'wolf' && typeof wolfAnger === 'number' && Number.isFinite(wolfAnger) && wolfAnger > 0) {
+      return 'hostile';
+    }
+  }
   if (AQUATIC_ENTITY_NAMES.has(norm)) return 'aquatic';
   if (
     entity.category === 'animal' ||
@@ -454,20 +575,22 @@ function extractRawEntityExtras(
   bot?: BotLike | McBotLike | null,
 ): Omit<
   EnrichedObservedEntity,
-  'handle' | 'name' | 'displayName' | 'category' | 'kind' | 'bucket' | 'position' | 'distance' | 'directionCn' | 'dy' | 'itemName' | 'itemCount' | 'gamemode' | 'isSpectator' | 'isOwner' | 'hasLineOfSight'
+  'handle' | 'rawName' | 'name' | 'displayName' | 'category' | 'kind' | 'bucket' | 'position' | 'distance' | 'directionCn' | 'dy' | 'itemName' | 'itemCount' | 'gamemode' | 'isSpectator' | 'isOwner' | 'hasLineOfSight'
 > {
   if (rawEnt === null) return {};
   const rec = rawEnt as unknown as Record<string, unknown>;
-  const meta = Array.isArray(rec['metadata']) ? (rec['metadata'] as readonly unknown[]) : null;
-  const pose = meta?.[6];
-  const flagsByte = typeof meta?.[0] === 'number' ? meta[0] : 0;
+  const meta = rec['metadata'];
+  const pose = readMetaSlot(meta, 6);
+  const flagsRaw = readMetaSlot(meta, 0);
+  const flagsByte = typeof flagsRaw === 'number' ? flagsRaw : 0;
   const crouching = rawEnt.crouching === true || pose === 5 ? true : undefined;
   const onFire = (flagsByte & 0x01) !== 0 ? true : undefined;
   const sprinting = (flagsByte & 0x08) !== 0 ? true : undefined;
   const swimming = (flagsByte & 0x10) !== 0 || rec['swimming'] === true || pose === 3 ? true : undefined;
   const gliding = (flagsByte & 0x80) !== 0 || rec['elytraFlying'] === true || pose === 1 ? true : undefined;
   const sleeping = rec['isSleeping'] === true || pose === 2 ? true : undefined;
-  const handByte = typeof meta?.[8] === 'number' ? meta[8] : 0;
+  const handRaw = readMetaSlot(meta, 8);
+  const handByte = typeof handRaw === 'number' ? handRaw : 0;
   const usingItem = (handByte & 0x01) !== 0 ? true : undefined;
 
   let heldItemName: string | null = null;
@@ -502,7 +625,8 @@ function extractRawEntityExtras(
     }
   }
 
-  const metaHealth = typeof meta?.[9] === 'number' && Number.isFinite(meta[9]) ? meta[9] : null;
+  const metaHealthRaw = readMetaSlot(meta, 9);
+  const metaHealth = typeof metaHealthRaw === 'number' && Number.isFinite(metaHealthRaw) ? metaHealthRaw : null;
   const rawHealth = typeof rawEnt.health === 'number' && Number.isFinite(rawEnt.health) ? rawEnt.health : metaHealth;
   const health = rawHealth !== null ? Math.round(rawHealth * 10) / 10 : null;
 
@@ -523,39 +647,50 @@ function extractRawEntityExtras(
   if (typeof getCustomName === 'function') {
     try {
       const cn = (getCustomName as () => unknown).call(rawEnt);
-      if (typeof cn === 'string' && cn.trim() !== '') customName = sanitizeMcSingleLineText(cn);
+      customName = extractChatMessageText(cn);
     } catch {
       /* ignore */
     }
   }
-  if (!customName && typeof rec['customName'] === 'string' && rec['customName'].trim() !== '') {
-    customName = sanitizeMcSingleLineText(rec['customName']);
+  if (!customName) {
+    customName = extractChatMessageText(rec['customName']);
   }
 
-  const isBaby = meta?.[16] === true ? true : undefined;
+  const isBaby = isEntityBabyFromMeta(normName, meta) ? true : undefined;
   let tamed: boolean | undefined;
   let sitting: boolean | undefined;
   if (normName === 'wolf' || normName === 'cat' || normName === 'parrot') {
-    const tameByte = typeof meta?.[17] === 'number' ? meta[17] : 0;
-    if ((tameByte & 0x04) !== 0 || meta?.[18] !== undefined && meta?.[18] !== null) tamed = true;
+    const tameRaw = readMetaSlot(meta, 17);
+    const tameByte = typeof tameRaw === 'number' ? tameRaw : 0;
+    const ownerUuid = readMetaSlot(meta, 18);
+    if ((tameByte & 0x04) !== 0 || (ownerUuid !== undefined && ownerUuid !== null)) tamed = true;
     if ((tameByte & 0x01) !== 0) sitting = true;
   }
 
   let enraged: boolean | undefined;
-  if (normName === 'enderman' && (meta?.[17] === true || meta?.[18] === true)) enraged = true;
-  if (normName === 'bee' && typeof meta?.[17] === 'number' && meta[17] > 0) enraged = true;
-  if (normName === 'wolf' && typeof meta?.[19] === 'number' && meta[19] > 0) enraged = true;
+  if (normName === 'enderman' && (readMetaSlot(meta, 17) === true || readMetaSlot(meta, 18) === true)) {
+    enraged = true;
+  }
+  const beeAngerTicks = readMetaSlot(meta, 18);
+  if (normName === 'bee' && typeof beeAngerTicks === 'number' && Number.isFinite(beeAngerTicks) && beeAngerTicks > 0) {
+    enraged = true;
+  }
+  const wolfAngerTicks = readMetaSlot(meta, 21);
+  if (normName === 'wolf' && typeof wolfAngerTicks === 'number' && Number.isFinite(wolfAngerTicks) && wolfAngerTicks > 0) {
+    enraged = true;
+  }
 
   let creeperSwelling: boolean | undefined;
   let creeperPowered: boolean | undefined;
-  if (normName === 'creeper' && meta) {
-    if (meta[16] === 1 || meta[18] === true) creeperSwelling = true;
-    if (meta[17] === true) creeperPowered = true;
+  if (normName === 'creeper' && meta !== undefined) {
+    if (readMetaSlot(meta, 16) === 1 || readMetaSlot(meta, 18) === true) creeperSwelling = true;
+    if (readMetaSlot(meta, 17) === true) creeperPowered = true;
   }
 
   let tntFuseTicks: number | null = null;
-  if ((normName === 'tnt' || normName === 'primed_tnt') && typeof meta?.[8] === 'number') {
-    tntFuseTicks = Math.max(0, Math.floor(meta[8]));
+  const fuseRaw = readMetaSlot(meta, 8);
+  if ((normName === 'tnt' || normName === 'primed_tnt') && typeof fuseRaw === 'number' && Number.isFinite(fuseRaw)) {
+    tntFuseTicks = Math.max(0, Math.floor(fuseRaw));
   }
 
   const isBoss =
@@ -570,16 +705,20 @@ function extractRawEntityExtras(
     }
   }
 
+  const slimeSizeRaw = readMetaSlot(meta, 16);
   const slimeSize =
-    (normName === 'slime' || normName === 'magma_cube') && typeof meta?.[16] === 'number'
-      ? Math.max(1, Math.floor(meta[16]))
+    (normName === 'slime' || normName === 'magma_cube') &&
+    typeof slimeSizeRaw === 'number' &&
+    Number.isFinite(slimeSizeRaw)
+      ? Math.max(1, Math.floor(slimeSizeRaw))
       : null;
 
   let villagerProfession: string | null = null;
-  if (normName === 'villager' && meta) {
-    const vd = meta[18];
+  if (normName === 'villager' && meta !== undefined) {
+    const vd = readMetaSlot(meta, 18);
     if (vd && typeof vd === 'object') {
-      const profId = Reflect.get(vd as object, 'profession');
+      const profId =
+        Reflect.get(vd as object, 'villagerProfession') ?? Reflect.get(vd as object, 'profession');
       if (typeof profId === 'number' && profId >= 0 && profId < VILLAGER_PROFESSION_CN.length) {
         villagerProfession = VILLAGER_PROFESSION_CN[profId] ?? null;
       }
@@ -587,10 +726,19 @@ function extractRawEntityExtras(
   }
 
   let displayedItem: string | null = null;
-  if ((normName === 'item_frame' || normName === 'glow_item_frame') && meta?.[8] && typeof meta[8] === 'object') {
-    const itemN = Reflect.get(meta[8] as object, 'name');
+  const frameSlot = readMetaSlot(meta, 8);
+  if ((normName === 'item_frame' || normName === 'glow_item_frame') && frameSlot && typeof frameSlot === 'object') {
+    const itemN = Reflect.get(frameSlot as object, 'name');
     if (typeof itemN === 'string' && itemN.trim() !== '') {
       displayedItem = normalizeEntityKey(itemN);
+    } else {
+      const itemId = Reflect.get(frameSlot as object, 'itemId');
+      if (typeof itemId === 'number' && Number.isFinite(itemId)) {
+        const regName = resolveRegistryItemName(bot, itemId);
+        if (regName !== null) {
+          displayedItem = normalizeEntityKey(regName);
+        }
+      }
     }
   }
 
@@ -655,7 +803,7 @@ export function enrichObservedEntities(
     typeof Reflect.get(bot as object, 'blockAt') === 'function';
   const readBlock =
     bot !== null && bot !== undefined && typeof Reflect.get(bot as object, 'blockAt') === 'function'
-      ? (options?.readBlock ?? createCachedBlockReader(bot))
+      ? (options?.readBlock ?? createCachedBlockReader(bot, { includeBiome: false }))
       : undefined;
   const ownerLower = typeof options?.ownerName === 'string' ? options.ownerName.trim().toLowerCase() : '';
 
@@ -666,11 +814,12 @@ export function enrichObservedEntities(
         ? entitiesMap[e.handle] ?? null
         : null;
     const bucket = classifyEntityBucket(e, rawEnt);
-    const normName = normalizeEntityKey(e.displayName);
+    const normName = normalizeEntityKey(e.rawName ?? rawEnt?.name ?? e.displayName);
+    const rawMeta = rawEnt ? (rawEnt as unknown as Record<string, unknown>)['metadata'] : undefined;
     const smallTarget =
       bucket === 'item' ||
       SMALL_ENTITY_NAMES.has(normName) ||
-      (rawEnt !== null && Array.isArray((rawEnt as unknown as { metadata?: unknown[] }).metadata) && (rawEnt as unknown as { metadata?: unknown[] }).metadata?.[16] === true);
+      isEntityBabyFromMeta(normName, rawMeta);
     if (
       shouldFilterHidden &&
       bucket !== 'player' &&
@@ -717,8 +866,15 @@ export function enrichObservedEntities(
         ? hasEntityLineOfSight(readBlock, selfPos, e.position)
         : undefined;
 
+    const resolvedRawName =
+      typeof e.rawName === 'string' && e.rawName.trim() !== ''
+        ? normalizeEntityKey(e.rawName)
+        : typeof rawEnt?.name === 'string' && rawEnt.name.trim() !== ''
+          ? normalizeEntityKey(rawEnt.name)
+          : null;
     enriched.push({
       handle: e.handle,
+      ...(resolvedRawName !== null ? { rawName: resolvedRawName } : {}),
       name: e.displayName,
       displayName: e.displayName,
       category: e.category,
@@ -792,7 +948,7 @@ function formatSingleEntityEntry(e: EnrichedObservedEntity): string {
     const cnt = typeof e.itemCount === 'number' && e.itemCount > 1 ? `×${Math.floor(e.itemCount)}` : '';
     return `${label}${cnt}（掉落物${loc ? `·${loc}` : ''}）`;
   }
-  const norm = normalizeEntityKey(e.displayName);
+  const norm = normalizeEntityKey(e.rawName ?? e.displayName);
   const entityLabel =
     e.bucket === 'player'
       ? sanitizeMcSingleLineText(e.displayName) || '玩家'
@@ -808,9 +964,7 @@ function formatSingleEntityEntry(e: EnrichedObservedEntity): string {
           ? '创造模式玩家'
           : e.gamemode === 'adventure'
             ? '冒险模式玩家'
-            : e.isOwner === true
-              ? '主人玩家'
-              : '玩家'
+            : '玩家'
       : e.bucket === 'hazard_entity'
         ? '高危实体'
         : e.bucket === 'hostile'
@@ -837,6 +991,7 @@ function formatSingleEntityEntry(e: EnrichedObservedEntity): string {
                         ? '水生生物'
                         : '实体';
   const extraParts: string[] = [catLabel];
+  if (e.bucket === 'player' && e.isOwner === true) extraParts.push('主人');
   if (loc) extraParts.push(loc);
   if (e.hasLineOfSight === false) extraParts.push('隔墙/遮挡');
   if (e.creeperSwelling === true) extraParts.push('正在蓄爆嘶嘶响!');
@@ -880,25 +1035,44 @@ function formatSingleEntityEntry(e: EnrichedObservedEntity): string {
 export function formatPrioritizedEntitiesViewText(entities: readonly EnrichedObservedEntity[]): string {
   if (entities.length === 0) return '附近没有可见实体';
 
-  // 先聚合相同注册名的邻近掉落物，避免多堆同名木头/圆石占满物品配额
+  // 先聚合相同注册名且相距 <= 8 格的邻近掉落物，避免跨 32 格把远近两堆错合并到同一坐标
   const collapsed: EnrichedObservedEntity[] = [];
-  const itemAgg = new Map<string, number>();
+  const itemClusters = new Map<string, number[]>();
   for (const ent of entities) {
     if (ent.bucket === 'item') {
       const itemKey = normalizeEntityKey(ent.itemName ?? ent.displayName);
       if (itemKey !== '' && itemKey !== 'item') {
-        const existingIdx = itemAgg.get(itemKey);
-        if (existingIdx !== undefined) {
-          const prev = collapsed[existingIdx]!;
-          const prevCnt = typeof prev.itemCount === 'number' ? prev.itemCount : 1;
-          const addCnt = typeof ent.itemCount === 'number' ? ent.itemCount : 1;
-          collapsed[existingIdx] = {
-            ...prev,
-            itemCount: prevCnt + addCnt,
-          };
-          continue;
+        let clusterIdxs = itemClusters.get(itemKey);
+        let merged = false;
+        if (clusterIdxs !== undefined) {
+          for (const existingIdx of clusterIdxs) {
+            const prev = collapsed[existingIdx]!;
+            const canMerge =
+              prev.position === null ||
+              ent.position === null ||
+              Math.hypot(
+                prev.position.x - ent.position.x,
+                prev.position.y - ent.position.y,
+                prev.position.z - ent.position.z,
+              ) <= 8;
+            if (canMerge) {
+              const prevCnt = typeof prev.itemCount === 'number' ? prev.itemCount : 1;
+              const addCnt = typeof ent.itemCount === 'number' ? ent.itemCount : 1;
+              collapsed[existingIdx] = {
+                ...prev,
+                itemCount: prevCnt + addCnt,
+              };
+              merged = true;
+              break;
+            }
+          }
         }
-        itemAgg.set(itemKey, collapsed.length);
+        if (merged) continue;
+        if (clusterIdxs === undefined) {
+          clusterIdxs = [];
+          itemClusters.set(itemKey, clusterIdxs);
+        }
+        clusterIdxs.push(collapsed.length);
       }
     }
     collapsed.push(ent);
@@ -947,13 +1121,37 @@ export function formatPrioritizedEntitiesViewText(entities: readonly EnrichedObs
     totalCounts[ent.bucket] += 1;
   }
 
-  const shown: string[] = [];
+  // 为 10 格内近身掉落物保留最多 2 个保底名额，避免被满地动物/载具挤出前 10 槽
+  const nearbyItemsCount = collapsed.filter(
+    (e) => e.bucket === 'item' && (e.distance === null || e.distance <= 10),
+  ).length;
+  const reservedItemSlots = Math.min(2, nearbyItemsCount);
+  const shownEntries: EnrichedObservedEntity[] = [];
+  const pickedSet = new Set<EnrichedObservedEntity>();
   for (const ent of collapsed) {
-    if (shown.length >= 10) break;
+    if (shownEntries.length >= 10) break;
     if (shownCounts[ent.bucket] >= limits[ent.bucket]) continue;
+    const isLowerThanItem = bucketRank(ent.bucket) > bucketRank('item');
+    const isDeferredForNearbyItems =
+      (isLowerThanItem || ent.bucket === 'passive_land') &&
+      shownCounts.item < reservedItemSlots &&
+      10 - shownEntries.length <= reservedItemSlots - shownCounts.item;
+    if (isDeferredForNearbyItems) continue;
     shownCounts[ent.bucket] += 1;
-    shown.push(formatSingleEntityEntry(ent));
+    shownEntries.push(ent);
+    pickedSet.add(ent);
   }
+  if (shownEntries.length < 10) {
+    for (const ent of collapsed) {
+      if (shownEntries.length >= 10) break;
+      if (pickedSet.has(ent)) continue;
+      if (shownCounts[ent.bucket] >= limits[ent.bucket]) continue;
+      shownCounts[ent.bucket] += 1;
+      shownEntries.push(ent);
+      pickedSet.add(ent);
+    }
+  }
+  const shown = shownEntries.map((ent) => formatSingleEntityEntry(ent));
 
   const overflowLabels: Readonly<Record<EntityPriorityBucket, string>> = {
     player: '玩家',
@@ -1067,6 +1265,7 @@ export function isLikelyUndergroundHiddenEntity(
   options?: {
     readonly dimension?: string | null | undefined;
     readonly readBlock?: CachedBlockReader | undefined;
+    readonly passedLineOfSight?: boolean | undefined;
   },
 ): boolean {
   if (
@@ -1078,7 +1277,7 @@ export function isLikelyUndergroundHiddenEntity(
   ) {
     return false;
   }
-  const readBlock = options?.readBlock ?? createCachedBlockReader(bot);
+  const readBlock = options?.readBlock ?? createCachedBlockReader(bot, { includeBiome: false });
   const ex = Math.floor(entPos.x);
   const ey = Math.floor(entPos.y);
   const ez = Math.floor(entPos.z);
@@ -1136,7 +1335,14 @@ export function isLikelyUndergroundHiddenEntity(
     }
   }
 
-  if (vertDrop >= 6 && solidBelowSelf >= 2) return true;
+  if (
+    vertDrop >= 6 &&
+    solidBelowSelf >= 2 &&
+    (entSkyLight === null || entSkyLight === 0 || inCaveAir) &&
+    !(selfAlsoUnderground && options?.passedLineOfSight === true && dist3d <= 16 && sawLoaded)
+  ) {
+    return true;
+  }
   if (!selfAlsoUnderground) {
     if (isOverworldLike && vertDrop >= 8 && entSkyLight === 0 && dist3d > 24) return true;
     if (isOverworldLike && entSkyLight === 0 && naturalRockRoof >= 2 && dist3d > 20) return true;
@@ -1171,15 +1377,23 @@ export function isEntityVisuallyPerceivable(
   ) {
     return true;
   }
-  const readBlock = options?.readBlock ?? createCachedBlockReader(bot);
+  const readBlock = options?.readBlock ?? createCachedBlockReader(bot, { includeBiome: false });
   const losOpts =
     options?.isSmallEntity === true || options?.bucket === 'item'
       ? { heightOffsets: [0.2, 0.45, 0.75] as const }
       : undefined;
-  if (options?.requireLineOfSight !== false && !hasEntityLineOfSight(readBlock, selfPos, entPos, losOpts)) {
+  const passedLineOfSight =
+    options?.requireLineOfSight !== false ? hasEntityLineOfSight(readBlock, selfPos, entPos, losOpts) : false;
+  if (options?.requireLineOfSight !== false && !passedLineOfSight) {
     return false;
   }
-  if (isLikelyUndergroundHiddenEntity(bot, selfPos, entPos, { dimension: options?.dimension, readBlock })) {
+  if (
+    isLikelyUndergroundHiddenEntity(bot, selfPos, entPos, {
+      dimension: options?.dimension,
+      readBlock,
+      passedLineOfSight,
+    })
+  ) {
     return false;
   }
   return true;
@@ -1232,11 +1446,11 @@ export function summarizeFarEntities(
   for (const ent of enriched) {
     if (ent.bucket === 'item' || ent.bucket === 'xp_orb' || ent.bucket === 'projectile') continue;
     const isSettlement =
-      ent.bucket !== 'player' && SETTLEMENT_ENTITY_NAMES.has(normalizeEntityKey(ent.name));
+      ent.bucket !== 'player' && SETTLEMENT_ENTITY_NAMES.has(normalizeEntityKey(ent.rawName ?? ent.name));
     const label =
       ent.bucket === 'player'
         ? sanitizeMcSingleLineText(ent.displayName) || '玩家'
-        : formatMcReadableName(ent.displayName, 'entity');
+        : formatMcReadableName(ent.rawName ?? ent.displayName, 'entity');
     const dir = ent.directionCn !== null && ent.directionCn !== '原地附近' ? ent.directionCn : '远方';
     const dist =
       typeof ent.distance === 'number' && Number.isFinite(ent.distance)

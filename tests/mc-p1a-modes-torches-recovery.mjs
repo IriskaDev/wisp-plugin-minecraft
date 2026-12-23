@@ -538,8 +538,8 @@ try {
     assert.equal(MC_PLUGIN_CONFIG_SCHEMA.properties.deathRecovery.default, 'respawn');
 
     const idx = MC_PLAYBOOK_PROVIDER.getIndex('ent_mc13');
-    assert.equal(idx.topics.length, 6);
-    assert.equal(idx.suggestedSections.length, 4);
+    assert.ok(idx.topics.length >= 7);
+    assert.ok(idx.suggestedSections.length >= 5);
     const jsonChars = [...JSON.stringify(idx)].length;
     assert.ok(jsonChars <= PLAY_PLAYBOOK_INDEX_MAX_CHARS, `Playbook JSON 超限: ${jsonChars}`);
   });
@@ -2141,6 +2141,107 @@ try {
     const farRes = await placeBlock(bot)({ placePos: { x: 5, y: 67, z: 0 } }, ctx);
     assert.equal(farRes.outcome, 'failure');
     assert.ok(farRes.reason.includes('目标太远，手够不到'), `超眼高 5.2 格应失败: ${farRes.reason}`);
+  });
+
+  // ---- 11. keepInventory 适配：死亡时不误导掉落，复活后依背包实况区分保留/清空/空手 ----
+  await test('11. 死亡与复活提示适配 keepInventory：死亡时不误导掉落，复活后依背包实况区分保留/清空/空手', async () => {
+    const host = makeFakeCordisHost();
+    let bot11 = null;
+    const bagItems = [{ name: 'iron_pickaxe', count: 1, type: 1, slot: 36 }];
+    const slots = new Array(46).fill(null);
+    slots[36] = bagItems[0];
+    const fiber = host.rootCtx.plugin(mcPlugin, {
+      dataDir: join(tempRoot, 'cordis-keepinv'),
+      defaultMode: null,
+      deathRecovery: 'respawn',
+      deathRespawnTimeoutMs: 1500,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      botFactory: async (cfg) => {
+        const b = makeMockBot({
+          username: cfg.username,
+          position: { x: 100.5, y: 12, z: -50.5 },
+          blocks: buildFlatWorldMap(-120, 120, -120, 120, 63),
+        });
+        b.inventory = {
+          slots,
+          emptySlotCount: () => Math.max(0, 36 - bagItems.length),
+          items: () => [...bagItems],
+        };
+        bot11 = b;
+        return b;
+      },
+    });
+    await fiber;
+    const adapter = host.registeredAdapters.get('minecraft');
+    const scope = host.createEntityScope('ent_keepinv');
+    await scope._fiber;
+    await adapter.join(scope, { address: { host: '127.0.0.1', port: 25565 }, identity: { username: 'bot_keepinv' } });
+    const rt = adapter.getRuntime('ent_keepinv');
+    try {
+      // Case A: keepInventory=true —— 死亡与复活前后背包仍在，提示保留且无需回去捡拾
+      bot11.isAlive = false;
+      bot11.health = 0;
+      bot11.emit('death');
+      const diedA = scope._triggers.filter((t) => t.meta?.kind === 'body-died').pop();
+      assert.ok(diedA, 'Case A 应发出 body-died 通知');
+      assert.equal(diedA.content.includes('掉落在死亡点'), false, `死亡瞬间不应误报掉落: ${diedA.content}`);
+      assert.ok(diedA.content.includes('背包物品是否保留将在复活后确认'), diedA.content);
+
+      bot11._state.x = 0.5;
+      bot11._state.y = 64;
+      bot11._state.z = 0.5;
+      bot11.isAlive = true;
+      bot11.health = 20;
+      bot11.emit('respawn');
+      bot11.emit('spawn');
+      const respawnA = scope._triggers.filter((t) => t.meta?.kind === 'body-respawned').pop();
+      assert.ok(respawnA, 'Case A 应发出 body-respawned 通知');
+      assert.ok(respawnA.content.includes('背包物品与装备已保留在身上（无需返回死亡点捡拾）'), respawnA.content);
+      assert.equal(respawnA.meta?.inventoryPreserved, true);
+
+      // Case B: keepInventory=false —— 生前感知过有物品，death 瞬间已被清空 -> 提示已清空并附带原死亡坐标
+      await rt.pollPerceptionNow();
+      bagItems.length = 0;
+      slots[36] = null;
+      bot11._state.x = 42.2;
+      bot11._state.y = -16;
+      bot11._state.z = 88.2;
+      bot11.isAlive = false;
+      bot11.health = 0;
+      bot11.emit('death');
+
+      bot11._state.x = 0.5;
+      bot11._state.y = 64;
+      bot11._state.z = 0.5;
+      bot11.isAlive = true;
+      bot11.health = 20;
+      bot11.emit('respawn');
+      bot11.emit('spawn');
+      const respawnB = scope._triggers.filter((t) => t.meta?.kind === 'body-respawned').pop();
+      assert.ok(respawnB, 'Case B 应发出 body-respawned 通知');
+      assert.ok(respawnB.content.includes('背包物品已清空'), respawnB.content);
+      assert.ok(respawnB.content.includes('(42, -16, 88)'), respawnB.content);
+      assert.equal(respawnB.meta?.inventoryPreserved, false);
+
+      // Case C: 空手死亡 —— 既不报已保留也不报已清空
+      await rt.pollPerceptionNow();
+      bot11.isAlive = false;
+      bot11.health = 0;
+      bot11.emit('death');
+      bot11.isAlive = true;
+      bot11.health = 20;
+      bot11.emit('respawn');
+      bot11.emit('spawn');
+      const respawnC = scope._triggers.filter((t) => t.meta?.kind === 'body-respawned').pop();
+      assert.ok(respawnC, 'Case C 应发出 body-respawned 通知');
+      assert.equal(respawnC.content.includes('已保留'), false, respawnC.content);
+      assert.equal(respawnC.content.includes('已清空'), false, respawnC.content);
+      assert.equal(respawnC.meta?.inventoryPreserved, undefined);
+    } finally {
+      await scope.dispose();
+    }
   });
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });

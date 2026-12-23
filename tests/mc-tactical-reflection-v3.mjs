@@ -47,6 +47,7 @@ import {
   moveControl,
   registerMcCombatReflectionSlots,
   registerMcReflectionTools,
+  matchesTacticContext,
   runTacticSmokeTest,
   selectTacticForContext,
   shieldControl,
@@ -291,11 +292,17 @@ function makeFakeReflectionService(opts = {}) {
   const references = new Map(); // key = `${entityId}:${expId}`
   const listeners = new Set();
 
+  const signals = [];
+
   return {
     slots,
     experiments,
     trials,
     references,
+    signals,
+    notifySignal(entityId, signal) {
+      signals.push({ entityId, ...signal });
+    },
     registerSlot(def) {
       const k = `${def.domain}:${def.slot}`;
       slots.set(k, def);
@@ -1125,21 +1132,43 @@ await test('T6. 完整集成：3 mc_tactic_* 工具、Cordis 槽位注册、战�
     );
     assert.equal(packProp.ok, true, JSON.stringify(packProp));
 
-    // Verify minTrials === 10 recorded on reflection service and clean world view with lightweight notice (NO code leaked, NO auto route takeover!)
+    // Verify minTrials === 10 recorded on reflection service, auto_trial mounted into router.json, and clean world view notice (NO code leaked!)
     const registeredSingle = reflectionSvc.experiments.get('ent-mc34:tactic_single_zombie');
     assert.equal(registeredSingle?.minTrials, 10);
     assert.equal(registeredSingle?.domain, MC_REFLECTION_DOMAIN);
+    assert.equal(singleProp.autoMounted, true);
+    assert.equal(packProp.autoMounted, true);
     const routerAfterPropose = await rt.tacticRuntime.reloadRouter();
-    assert.equal(routerAfterPropose.routes.combat_engage.length, 0, 'propose 后严禁自动写入 router.json');
+    assert.equal(routerAfterPropose.routes.combat_engage.length, 2, 'Scheme A: 冒烟通过后应自动以 auto_trial 挂载试跑路由');
+    assert.equal(
+      routerAfterPropose.routes.combat_engage.every((r) => r.source === 'auto_trial'),
+      true,
+      '自动挂载规则应标记 source === auto_trial',
+    );
     const view = await rt.renderWorldView();
     assert.equal(view.includes('反思待审候选脚本'), false);
     assert.equal(view.includes('新整理好的战斗应对方案'), true, 'propose 后应向伙伴给出轻量自然说明提醒');
+    assert.equal(view.includes('自动试跑 2 条'), true, '世界视图应简洁显示当前启用的自动试跑战术数');
 
-    // 未挂载前迎敌必须走默认 baseline_naive_charge，绝不自动接管
-    const unmountedEngage = await rt.tacticRuntime.executeCombatEngage({ maxDistance: 24, collectDrops: false });
-    assert.equal(unmountedEngage.expId, BASELINE_ENGAGE_CHARGE_ID, 'propose 后未挂载前必须依然走默认基线');
+    // 自动挂载后无需手动 set_route 即可直接运行并在战中组合变化重选
+    setTimeout(() => {
+      entities.sNew = {
+        id: 302,
+        name: 'skeleton',
+        type: 'hostile',
+        position: makeVec3(5.5, 64, 0.5),
+        yaw: Math.PI / 2,
+        health: 20,
+      };
+    }, 35);
 
-    // 伙伴通过 mc_tactic 主动挂载两个路由（无 10 场限制，立即生效）
+    const autoEngageRes = await rt.tacticRuntime.executeCombatEngage({ maxDistance: 24, collectDrops: false });
+    assert.equal(autoEngageRes.ok, true, `auto-mounted engageRes failed: ${JSON.stringify(autoEngageRes)}`);
+    assert.ok(autoEngageRes.rerouteCount >= 1, `expected mid-fight reroute on auto_trial routes, got ${autoEngageRes.rerouteCount}`);
+    assert.equal(autoEngageRes.expId, 'tactic_zombie_skel_pack');
+
+    // 伙伴通过 mc_tactic 主动固定路由时，升级为 source === 'partner' 且无 10 场限制
+    delete entities.sNew;
     const mountSingle = await rt.handleTacticTool({
       op: 'set_route',
       slot: 'combat_engage',
@@ -1147,6 +1176,7 @@ await test('T6. 完整集成：3 mc_tactic_* 工具、Cordis 槽位注册、战�
       matcher: { entityTypes: ['zombie'], countTier: 'single' },
     });
     assert.equal(mountSingle.ok, true);
+    assert.equal(mountSingle.rule?.source, 'partner');
     const mountPack = await rt.handleTacticTool({
       op: 'set_route',
       slot: 'combat_engage',
@@ -1154,8 +1184,9 @@ await test('T6. 完整集成：3 mc_tactic_* 工具、Cordis 槽位注册、战�
       matcher: { entityTypes: ['zombie', 'skeleton'], countTier: 'pair' },
     });
     assert.equal(mountPack.ok, true);
+    assert.equal(mountPack.rule?.source, 'partner');
 
-    // Trigger mid-fight composition change shortly after single_zombie engages
+    // Trigger mid-fight composition change shortly after single_zombie engages (now partner-pinned)
     setTimeout(() => {
       entities.sNew = {
         id: 302,
@@ -1750,17 +1781,27 @@ await test('T8. Task C 完整闭环：mc_tactic 主脑路由(零代码/零门槛
     assert.equal(listInit.ok, true);
     assert.equal(listInit.library.length, 3);
     assert.equal(listInit.library.every((item) => item.code === undefined && typeof item.summary === 'string'), true, 'mc_tactic list 严禁暴露 JS code');
-    assert.equal(listInit.routesBySlot.combat_engage.length, 0);
-    assert.equal(listInit.routesBySlot.combat_assist.length, 0);
-    assert.equal(listInit.routesBySlot.encounter_reaction.length, 0);
+    assert.equal(listInit.routesBySlot.combat_engage.length, 1);
+    assert.equal(listInit.routesBySlot.combat_engage[0]?.source, 'auto_trial');
+    assert.equal(listInit.routesBySlot.combat_assist.length, 1);
+    assert.equal(listInit.routesBySlot.combat_assist[0]?.source, 'auto_trial');
+    assert.equal(listInit.routesBySlot.encounter_reaction.length, 1);
+    assert.equal(listInit.routesBySlot.encounter_reaction[0]?.source, 'auto_trial');
 
-    // 8c. 未挂载时：fight_hostile({ mode: 'flee' }) 即使手持铁剑也要走 baseline_flee
+    // 8c. fight_hostile({ mode: 'flee' }) 即使手持铁剑也要走 baseline_flee
     const fleeRes = await rt.tacticRuntime.executeCombatEngage({ mode: 'flee', maxDistance: 24, collectDrops: false });
     assert.equal(fleeRes.expId, BASELINE_ENGAGE_FLEE_ID, '持武器传 mode=flee 必须走 baseline_flee 而非 baseline_naive_charge');
 
-    // 未挂载时：手动传 tacticId 可单次试跑指定战术
+    // 手动传 tacticId 可单次试跑指定战术
     const forcedRes = await rt.tacticRuntime.executeCombatEngage({ tacticId: 'engage_zombie_smart', maxDistance: 24, collectDrops: false });
     assert.equal(forcedRes.expId, 'engage_zombie_smart');
+
+    // 伙伴显式 reset combat_assist 停用自动试跑后，reloadCache 不得复活它，且默认反击记入 baseline_assist_default
+    const resetAssistForBase = await mcTacticTool.execute({ op: 'reset', slot: 'combat_assist' });
+    assert.equal(resetAssistForBase.ok, true);
+    await rt.tacticRuntime.reloadCache();
+    const afterAssistResetList = await mcTacticTool.execute({ op: 'list', slot: 'combat_assist' });
+    assert.equal(afterAssistResetList.routesBySlot.combat_assist.length, 0, 'reset combat_assist 后重载也不得复活已停用的试跑规则');
 
     // 未挂载时：CombatCoordinator 自卫反击走默认环并向 baseline_assist_default 写入完整 trial
     const makeBotGetter = () => bot;
@@ -1892,7 +1933,7 @@ await test('T8. Task C 完整闭环：mc_tactic 主脑路由(零代码/零门槛
     const mountedFleeRes = await rt.tacticRuntime.executeCombatEngage({ mode: 'flee', maxDistance: 24, collectDrops: false });
     assert.equal(mountedFleeRes.expId, BASELINE_ENGAGE_FLEE_ID, '即使挂载了 zombie 迎敌路由，mode=flee 仍必须走 baseline_flee');
 
-    // remove_route + reset 立即生效并切回默认
+    // remove_route + reset 立即生效并切回默认，且被 remove_route 卸载的 ID 在 reloadCache 后保持抑制不复活
     const rmRes = await mcTacticTool.execute({
       op: 'remove_route',
       slot: 'combat_assist',
@@ -1900,6 +1941,22 @@ await test('T8. Task C 完整闭环：mc_tactic 主脑路由(零代码/零门槛
     });
     assert.equal(rmRes.ok, true);
     assert.equal(rmRes.removedCount, 1);
+    await rt.tacticRuntime.reloadCache();
+    const afterRemoveList = await mcTacticTool.execute({ op: 'list', slot: 'combat_assist' });
+    assert.equal(
+      afterRemoveList.routesBySlot.combat_assist.some((r) => r.tacticId === 'assist_lowfreq_guard'),
+      false,
+      'remove_route 卸载的战术在 reloadCache 后不得重新挂载',
+    );
+
+    // 验证 set_route 省略 matcher 时默认沿用战术自身的 suggestedMatcher
+    const setEngDefaultMatcher = await mcTacticTool.execute({
+      op: 'set_route',
+      slot: 'combat_engage',
+      tacticId: 'engage_zombie_smart',
+    });
+    assert.equal(setEngDefaultMatcher.ok, true);
+    assert.deepEqual(setEngDefaultMatcher.rule.matcher, { entityTypes: ['zombie'], countTier: 'single' });
 
     // 验证自定义 combat_assist 超时不向 baseline_assist_default 双记账，且返回 timeout
     await rt.proposeTactic({
@@ -2260,6 +2317,309 @@ await test('T10. 自定义战斗战术支持 api.actions.eat（冒烟 3 场景 +
       baselineCountBefore,
       `overrideReflex 中止 encounter_reaction 后绝不得回退写入基线假失败: ${JSON.stringify(baselineTrialsAfter.slice(baselineCountBefore))}`,
     );
+  } finally {
+    await rt.dispose();
+    await conn.disconnect().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// =========================================================================
+// T9. Scheme A 闭环增强：同族群 entityTypes 匹配、磁盘存量激活、伙伴主权与连败自动回滚
+// =========================================================================
+await test('T11. 同族群 entityTypes 匹配与特异度、存量未挂载战术激活、伙伴固定优先权及连败自动回滚', async () => {
+  // 9a. 族群归并 matcher 语义与 specificity 排序
+  const rangedFamilySnap = {
+    observedAtMs: 1,
+    self: {
+      position: { x: 0, y: 64, z: 0 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      health: 20,
+      maxHealth: 20,
+      food: 20,
+      onGround: true,
+      inWater: false,
+      sprinting: false,
+      sneaking: false,
+      heldItem: 'iron_sword',
+      offHandItem: 'shield',
+      hasShield: true,
+      shieldRaised: false,
+      attackCooldownRemainingMs: 0,
+      hasBow: false,
+      arrowCount: 0,
+      weaponTier: 'melee',
+      armorScore: 0,
+    },
+    enemies: [
+      { handle: 'p1', name: 'pillager', role: 'ranged', position: { x: 5, y: 64, z: 0 }, distance: 5, horizontalDistance: 5, dy: 0, velocity: { x: 0, y: 0, z: 0 }, speed: 0, closingSpeed: 0, bearingRad: 0, relativeAngleRad: 0, yaw: 0, pitch: 0, facingSelfDot: 1, facingSelf: true, hasLineOfSight: true, heldItem: 'crossbow', isDrawingBow: true, handActiveMs: 400, isIgnited: false, fuseElapsedMs: 0, fuseRemainingEstMs: null, lastSwingMsAgo: null, lastHurtMsAgo: null, onGround: true, inWater: false, health: 24 },
+    ],
+    composition: { foeKey: 'pillager', types: ['pillager'], count: 1, countTier: 'single', hasRanged: true, hasExplosive: false, hasMelee: false },
+    projectiles: [],
+    terrain: { isEnclosed: false, overheadClearance: 10, flankBearings: { leftClear: true, rightClear: true, leftPos: null, rightPos: null }, openEscapeBearings: [], nearestCover: null },
+    recentEvents: [],
+  };
+  assert.equal(matchesTacticContext({ entityTypes: ['skeleton', 'stray', 'pillager'], hasRanged: true }, { snapshot: rangedFamilySnap }), true, '同远程人形变体应任一命中 pillager');
+  assert.equal(matchesTacticContext({ entityTypes: ['skeleton'], hasRanged: true }, { snapshot: rangedFamilySnap }), false, '单写 skeleton 不应误匹配 pillager');
+
+  const zombieSingleSnap = {
+    ...rangedFamilySnap,
+    enemies: [{ ...rangedFamilySnap.enemies[0], handle: 'z1', name: 'zombie', role: 'melee' }],
+    composition: { foeKey: 'zombie', types: ['zombie'], count: 1, countTier: 'single', hasRanged: false, hasExplosive: false, hasMelee: true },
+  };
+  assert.equal(matchesTacticContext({ entityTypes: ['zombie', 'husk', 'drowned', 'zombie_villager'], countTier: 'single' }, { snapshot: zombieSingleSnap }), true, '僵尸四变体+single应命中单只zombie');
+
+  const creeperHuskSnap = {
+    ...rangedFamilySnap,
+    composition: { foeKey: 'creeper+husk', types: ['creeper', 'husk'], count: 2, countTier: 'pair', hasRanged: false, hasExplosive: true, hasMelee: true },
+  };
+  const creeperOnlySnap = {
+    ...rangedFamilySnap,
+    composition: { foeKey: 'creeper', types: ['creeper'], count: 1, countTier: 'single', hasRanged: false, hasExplosive: true, hasMelee: false },
+  };
+  const zombiePairSnap = {
+    ...rangedFamilySnap,
+    composition: { foeKey: 'zombie', types: ['zombie'], count: 2, countTier: 'pair', hasRanged: false, hasExplosive: false, hasMelee: true },
+  };
+  assert.equal(matchesTacticContext({ entityTypes: ['creeper', 'zombie', 'husk'] }, { snapshot: creeperHuskSnap }), true, '跨族群组合应命中 creeper+husk');
+  assert.equal(matchesTacticContext({ entityTypes: ['creeper', 'zombie', 'husk'] }, { snapshot: creeperOnlySnap }), false, '缺少僵尸族群时不应命中跨族群组合');
+  assert.equal(matchesTacticContext({ entityTypes: ['zombie', 'skeleton'] }, { snapshot: zombiePairSnap }), false, '缺少 skeleton 时 zombie+skeleton 不应命中两只 zombie');
+
+  const specSingleExact = computeMatcherSpecificity({ entityTypes: ['zombie'] });
+  const specSingleFam = computeMatcherSpecificity({ entityTypes: ['zombie', 'husk', 'drowned', 'zombie_villager'] });
+  const specCombo = computeMatcherSpecificity({ entityTypes: ['creeper', 'zombie', 'husk'] });
+  assert.ok(specCombo > specSingleExact && specSingleExact > specSingleFam, `specificity order unexpected: combo=${specCombo}, exact=${specSingleExact}, fam=${specSingleFam}`);
+
+  // 9b & 9c. 磁盘已有未挂载战术激活、省略 matcher 的 set_route、伙伴固定优先权、连败 4 场自动回滚
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-mc34-t9-'));
+  let nowMs = 1_800_000_000_000;
+  const reflectionSvc = makeFakeReflectionService();
+  const signals = reflectionSvc.signals;
+  let curHp = 20;
+  let enemies = [{ id: 501, name: 'zombie', type: 'hostile', position: makeVec3(2.4, 64, 0.5), health: 20 }];
+  const fakeBot = Object.assign(new EventEmitter(), {
+    entity: { position: makeVec3(0.5, 64, 0.5), yaw: 0, pitch: 0, velocity: makeVec3(0, 0, 0), onGround: true },
+    health: curHp,
+    food: 20,
+    heldItem: { name: 'iron_sword', count: 1 },
+    inventory: {
+      items: () => [{ name: 'iron_sword', count: 1 }],
+      slots: Array.from({ length: 46 }, (_, i) => (i === 45 ? { name: 'shield', count: 1 } : null)),
+    },
+    entities: { z501: enemies[0] },
+    blockAt: (p) => (p.y < 64 ? makeBlock('stone', p.x, p.y, p.z) : makeBlock('air', p.x, p.y, p.z)),
+    attack: async () => {},
+    lookAt: async () => {},
+    look: async () => {},
+    equip: async () => {},
+    activateItem: () => {},
+    deactivateItem: () => {},
+    setControlState: () => {},
+    clearControlStates: () => {},
+  });
+  const conn = new McConnection({ host: '127.0.0.1', port: 25565, username: 't9bot', offlineMode: true }, async () => fakeBot);
+  await conn.connect();
+  const rt = new McTacticRuntime({
+    entityId: 'ent-t9',
+    dataDir: dir,
+    getReflection: () => reflectionSvc,
+    perception: new CombatPerceptionTracker(),
+    getBotHealth: () => curHp,
+    buildSnapshot: (opts) =>
+      rt.pool && fakeBot
+        ? (() => {
+            fakeBot.health = curHp;
+            const list = enemies.map((e) => ({
+              handle: String(e.id),
+              name: e.name,
+              role: 'melee',
+              position: { ...e.position },
+              distance: Math.hypot(e.position.x - 0.5, e.position.z - 0.5),
+              horizontalDistance: Math.hypot(e.position.x - 0.5, e.position.z - 0.5),
+              dy: 0,
+              bearingRad: 0,
+              relativeAngleRad: 0,
+              velocity: { x: 0, y: 0, z: 0 },
+              speed: 0,
+              closingSpeed: 0,
+              yaw: 0,
+              pitch: 0,
+              facingSelfDot: 1,
+              facingSelf: true,
+              hasLineOfSight: true,
+              heldItem: null,
+              isDrawingBow: false,
+              handActiveMs: 0,
+              isIgnited: false,
+              fuseElapsedMs: 0,
+              fuseRemainingEstMs: null,
+              lastSwingMsAgo: null,
+              lastHurtMsAgo: null,
+              onGround: true,
+              inWater: false,
+              health: e.health,
+            }));
+            const types = [...new Set(list.map((x) => x.name))];
+            return {
+              observedAtMs: nowMs,
+              self: {
+                position: { x: 0.5, y: 64, z: 0.5 },
+                velocity: { x: 0, y: 0, z: 0 },
+                yaw: 0,
+                pitch: 0,
+                health: curHp,
+                maxHealth: 20,
+                food: 20,
+                onGround: true,
+                inWater: false,
+                sprinting: false,
+                sneaking: false,
+                heldItem: 'iron_sword',
+                offHandItem: 'shield',
+                hasShield: true,
+                shieldRaised: false,
+                attackCooldownRemainingMs: 0,
+                hasBow: false,
+                arrowCount: 0,
+                weaponTier: 'melee',
+                armorScore: 0,
+              },
+              enemies: opts?.targetName ? list.filter((e) => e.name === opts.targetName) : list,
+              composition: {
+                foeKey: types.sort().join('+') || 'none',
+                types,
+                count: list.length,
+                countTier: list.length <= 1 ? 'single' : list.length === 2 ? 'pair' : 'pack',
+                hasRanged: false,
+                hasExplosive: false,
+                hasMelee: list.length > 0,
+              },
+              projectiles: [],
+              terrain: {
+                isEnclosed: false,
+                overheadClearance: 10,
+                flankBearings: { leftClear: true, rightClear: true, leftPos: null, rightPos: null },
+                openEscapeBearings: [],
+                nearestCover: null,
+              },
+              recentEvents: [],
+            };
+          })()
+        : null,
+    buildBridge: () => ({
+      sense: { combatSnapshot: async () => rt.pool && fakeBot ? ({ enemies: [{ handle: '501', name: 'zombie', distance: 1.9 }] }) : null },
+      actions: {
+        meleeAttack: async () => ({ ok: true, outcome: 'success' }),
+        equip: async () => ({ ok: true, outcome: 'success' }),
+        follow: async () => ({ ok: true, outcome: 'success' }),
+      },
+      log: () => {},
+    }),
+    now: () => (nowMs += 10),
+  });
+
+  // 预先把未挂载但已落盘的旧版战术写进 Store（模拟现网 16 条存量战术无 router.json 的场景）
+  await rt.store.save('ent-t9', {
+    expId: 'legacy_disk_zombie',
+    domain: MC_REFLECTION_DOMAIN,
+    slot: 'combat_engage',
+    name: '存量僵尸战术',
+    summary: '历史落盘的打僵尸策略。',
+    version: 1,
+    matcher: { entityTypes: ['zombie'], countTier: 'single' },
+    specificity: computeMatcherSpecificity({ entityTypes: ['zombie'], countTier: 'single' }),
+    status: 'testing',
+    rationale: '验证存量自动激活',
+    code: `export async function engage() { return { ok: false, outcome: 'failure' }; }`,
+    minTrials: MC_DEFAULT_MIN_TRIALS,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  });
+  await rt.store.save('ent-t9', {
+    expId: 'legacy_retired_skip',
+    domain: MC_REFLECTION_DOMAIN,
+    slot: 'combat_engage',
+    name: '已退役战术',
+    summary: '不应激活。',
+    version: 1,
+    matcher: { entityTypes: ['skeleton'] },
+    specificity: computeMatcherSpecificity({ entityTypes: ['skeleton'] }),
+    status: 'retired',
+    rationale: 'retired skip',
+    code: `export async function engage() { return { ok: true, outcome: 'success' }; }`,
+    minTrials: MC_DEFAULT_MIN_TRIALS,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  });
+
+  await rt.init();
+  try {
+    const routerOnInit = await rt.reloadRouter();
+    assert.equal(
+      routerOnInit.routes.combat_engage.some((r) => r.tacticId === 'legacy_disk_zombie' && r.source === 'auto_trial'),
+      true,
+      'init() 必须自动激活存量未挂载的 testing 战术为 auto_trial',
+    );
+    assert.equal(
+      routerOnInit.routes.combat_engage.some((r) => r.tacticId === 'legacy_retired_skip'),
+      false,
+      'retired 存量战术不得被自动挂载',
+    );
+
+    // 连续 4 场 failure -> 第 4 场后自动卸载回退默认基线并发出 setback 信号
+    for (let i = 1; i <= 4; i += 1) {
+      const r = await rt.executeCombatEngage({ maxDistance: 24, collectDrops: false });
+      assert.equal(r.expId, 'legacy_disk_zombie', `第 ${i} 场试跑应命中 auto_trial 战术`);
+    }
+    const routerAfterRollback = await rt.reloadRouter();
+    assert.equal(
+      routerAfterRollback.routes.combat_engage.some((r) => r.tacticId === 'legacy_disk_zombie'),
+      false,
+      '连续 4 场失利后必须自动从路由卸载',
+    );
+    assert.equal(
+      signals.some((s) => s.kind === 'setback' && s.summary.includes('legacy_disk_zombie')),
+      true,
+      '连败自动回滚后应发出 setback 反思信号',
+    );
+    const afterRollbackEngage = await rt.executeCombatEngage({ maxDistance: 24, collectDrops: false });
+    assert.equal(afterRollbackEngage.expId, BASELINE_ENGAGE_CHARGE_ID, '自动回滚后第 5 场应退回默认基线');
+
+    // 提交同一 expId 的 v2：应解除抑制并重新自动试跑挂载
+    const propV2 = await rt.proposeTactic({
+      slot: 'combat_engage',
+      expId: 'legacy_disk_zombie',
+      name: '存量僵尸战术 v2',
+      matcher: { entityTypes: ['zombie'], countTier: 'single' },
+      rationale: '修复后重新试跑',
+      code: `export async function engage(api) { await api.sense.combatSnapshot({}); return { ok: true, outcome: 'success' }; }`,
+    });
+    assert.equal(propV2.ok, true);
+    assert.equal(propV2.autoMounted, true);
+
+    // 伙伴用 setPartnerRoute 固定后，新 propose 同 matcher 规则应保留伙伴固定（autoMounted === false）
+    const pinRes = await rt.setPartnerRoute({
+      slot: 'combat_engage',
+      matcher: { entityTypes: ['zombie'], countTier: 'single' },
+      tacticId: 'legacy_disk_zombie',
+    });
+    assert.equal(pinRes.ok, true);
+    assert.equal(pinRes.rule.source, 'partner');
+
+    const competingProp = await rt.proposeTactic({
+      slot: 'combat_engage',
+      expId: 'competing_zombie_tactic',
+      name: '竞争方案',
+      matcher: { entityTypes: ['zombie'], countTier: 'single' },
+      rationale: '不覆盖伙伴手动固定的规则',
+      code: `export async function engage(api) { await api.sense.combatSnapshot({}); return { ok: true, outcome: 'success' }; }`,
+    });
+    assert.equal(competingProp.ok, true);
+    assert.equal(competingProp.autoMounted, false, '伙伴手动固定同条件规则时，新提案不得强行覆盖');
+    const finalEngage = await rt.executeCombatEngage({ maxDistance: 24, collectDrops: false });
+    assert.equal(finalEngage.expId, 'legacy_disk_zombie', '仍应优先跑伙伴固定的规则');
   } finally {
     await rt.dispose();
     await conn.disconnect().catch(() => {});

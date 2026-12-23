@@ -1,0 +1,754 @@
+/**
+ * Architect Studio + Official MC Block Model Loader comprehensive verification suite:
+ *   1. Official MC 1.21.1 JSON blockstates + models (stairs, slabs, walls, fences, doors, torches, lanterns, logs, grass_block overlay, chest, bed) + JAR-less procedural fallback
+ *   2. BlueprintSiteSandbox: wide terrain + riverbed/water depth + auto-detected neighboring blueprints + auto-connected wall/fence/stair props + door/bed multi-block synthesis
+ *   3. Lossless X/Y/Z plane-slicing cutaway (add / multi-slice / remove / clear -> 0% mutation)
+ *   4. Deterministic geometry analyzers: symmetry (odd & even center + facing flip detection), terrain_fit (floating foundation / buried door), live_diff (orphaned old blocks / neighbor overlap)
+ *   5. Incremental patcher (set / remove / replace / addReservedAir) & VM sandbox input.kit helpers (mirrorX, mirrorZ, columnToGround, fillBox, diffAgainstExisting)
+ *   6. Full 7-tool architect studio integration (probe heightmap/section/inspect/box, draft, patch, camera quad/six_views/top/free, slice, analyze, commit)
+ */
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import {
+  BlueprintSiteSandbox,
+  MC_BLUEPRINT_TOOL_NAMES,
+  analyzeBlueprintLiveDiff,
+  analyzeBlueprintSymmetry,
+  analyzeBlueprintTerrainFit,
+  applyBlueprintDraftPatch,
+  registerMcBlueprintArchitect,
+  renderStudioCameraView,
+  runBlueprintDraftJs,
+  validateBlueprintDraft,
+} from '../dist/index.js';
+import {
+  McAssetCatalog,
+  McBlockModelResolver,
+} from '../dist/vision/index.js';
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS  ${name}  (${Date.now() - t0}ms)`);
+  } catch (err) {
+    failed += 1;
+    console.error(`FAIL  ${name}:`, err);
+  }
+}
+
+function createGridBot(blocksMap) {
+  return {
+    entity: { position: { x: 100.5, y: 64, z: 100.5 }, yaw: 0, pitch: 0 },
+    entities: {},
+    time: { timeOfDay: 6000 },
+    isRaining: false,
+    blockAt(pt) {
+      const x = Math.floor(pt.x);
+      const y = Math.floor(pt.y);
+      const z = Math.floor(pt.z);
+      const rec = blocksMap.get(`${x},${y},${z}`);
+      if (!rec) return { name: 'air', metadata: 0, boundingBox: 'empty', getProperties: () => ({}) };
+      return {
+        name: rec.name,
+        metadata: rec.metadata ?? 0,
+        boundingBox: rec.name === 'water' ? 'empty' : 'block',
+        skyLight: rec.skyLight ?? 15,
+        light: rec.light ?? 0,
+        getProperties: () => rec.properties ?? {},
+      };
+    },
+  };
+}
+
+function buildRiverWorld() {
+  const map = new Map();
+  // Ground at y=63 with a river trench from x=97..103 (water y=62..63, riverbed y=60)
+  for (let z = 80; z <= 120; z += 1) {
+    for (let x = 80; x <= 120; x += 1) {
+      if (x >= 97 && x <= 103) {
+        map.set(`${x},60,${z}`, { name: 'sand' });
+        map.set(`${x},61,${z}`, { name: 'water', metadata: 0 });
+        map.set(`${x},62,${z}`, { name: 'water', metadata: 0 });
+      } else {
+        map.set(`${x},62,${z}`, { name: 'dirt' });
+        map.set(`${x},63,${z}`, { name: 'grass_block' });
+      }
+    }
+  }
+  // A nearby neighbor cottage at x=112..116, y=64..67, z=98..102
+  for (let x = 112; x <= 116; x += 1) {
+    for (let z = 98; z <= 102; z += 1) {
+      map.set(`${x},64,${z}`, { name: 'cobblestone' });
+      if (x === 112 || x === 116 || z === 98 || z === 102) {
+        map.set(`${x},65,${z}`, { name: 'oak_planks' });
+      }
+    }
+  }
+  return map;
+}
+
+function makeNeighborBlueprint() {
+  const blocks = [];
+  for (let x = 112; x <= 116; x += 1) {
+    for (let z = 98; z <= 102; z += 1) {
+      blocks.push({ x, y: 64, z, role: 'foundation', itemName: 'cobblestone' });
+    }
+  }
+  const val = validateBlueprintDraft({
+    id: 'neighbor_cottage',
+    worldKey: 'w1',
+    label: '河东小木屋',
+    origin: { x: 114, y: 64, z: 100 },
+    blocks,
+    reservedAir: [],
+  });
+  assert.equal(val.ok, true);
+  return val.spec;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: McBlockModelResolver (both JAR-less procedural & real JAR if present)
+// ---------------------------------------------------------------------------
+await test('1. McBlockModelResolver resolves stairs, top/bottom slabs, walls, fences, doors, beds, chests & grass_block', async () => {
+  // 1a. JAR-less procedural fallback
+  const noJarCatalog = new McAssetCatalog({});
+  const fallbackRes = new McBlockModelResolver(noJarCatalog);
+  const fStair = await fallbackRes.resolve('stone_brick_stairs', { facing: 'east', half: 'top' });
+  assert.equal(fStair.isOpaqueFullCube, false);
+  assert.equal(fStair.quads.length, 12, 'procedural stair has 2 boxes = 12 quads');
+  const fTopSlab = await fallbackRes.resolve('stone_brick_slab', { type: 'top' });
+  assert.equal(fTopSlab.isOpaqueFullCube, false);
+  const minYTopSlab = Math.min(...fTopSlab.quads.flatMap((q) => [q.v0[1], q.v1[1], q.v2[1], q.v3[1]]));
+  assert.ok(minYTopSlab >= 0.49, `top slab minY should be 0.5, got ${minYTopSlab}`);
+  const fDoubleSlab = await fallbackRes.resolve('stone_brick_slab', { type: 'double' });
+  assert.equal(fDoubleSlab.isOpaqueFullCube, true);
+  const fWall = await fallbackRes.resolve('stone_brick_wall', { up: 'true', north: 'low', east: 'low' });
+  assert.ok(fWall.quads.length >= 18, 'wall post + 2 connected arms');
+
+  // 1b. Real 1.21.1 JAR if installed on disk
+  const jarPath = 'D:/games/Minecraft/.minecraft/versions/1.21.1-NeoForge/1.21.1-NeoForge.jar';
+  if (existsSync(jarPath)) {
+    const jarCat = new McAssetCatalog({ clientJarPath: jarPath });
+    const jarRes = new McBlockModelResolver(jarCat);
+    const stair = await jarRes.resolve('stone_brick_stairs', { facing: 'west', half: 'top', shape: 'inner_left' });
+    assert.equal(stair.isOpaqueFullCube, false);
+    assert.ok(stair.quads.length >= 11, 'official inner stair model quads');
+    const grass = await jarRes.resolve('grass_block', {});
+    assert.equal(grass.isOpaqueFullCube, true, 'grass_block must stay opaque full cube');
+    assert.ok(grass.quads.some((q) => q.alphaCutoutOverride === true), 'grass_block side overlay has alphaCutoutOverride');
+    const torch = await jarRes.resolve('wall_torch', { facing: 'east' });
+    assert.equal(torch.emissive, true);
+    assert.equal(torch.alphaCutout, true);
+    const lantern = await jarRes.resolve('lantern', { hanging: 'true' });
+    assert.equal(lantern.emissive, true);
+    assert.ok(lantern.quads.length >= 12);
+    const wall = await jarRes.resolve('stone_brick_wall', { up: 'true', north: 'low', south: 'low' });
+    assert.ok(wall.quads.length >= 14);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 2: BlueprintSiteSandbox terrain + riverbed + neighbors + slices + auto-connect
+// ---------------------------------------------------------------------------
+await test('2. BlueprintSiteSandbox packs wide site, riverbed, neighboring buildings & lossless plane slicing', async () => {
+  const bot = createGridBot(buildRiverWorld());
+  const neighborBp = makeNeighborBlueprint();
+  const sandbox = new BlueprintSiteSandbox({
+    bot,
+    anchor: { x: 100, y: 64, z: 100 },
+    footprintHint: '14x5',
+    ownBlueprints: [neighborBp],
+    currentBlueprintId: 'test_bridge',
+  });
+
+  assert.equal(sandbox.riverbedMap.get('100,100'), 60, 'detects riverbed beneath water');
+  assert.equal(sandbox.waterSurfaceMap.get('100,100'), 62, 'detects water surface');
+  assert.equal(sandbox.surfaceYMap.get('95,100'), 63, 'detects dry bank surface');
+  assert.equal(sandbox.neighborBlueprints.length, 1, 'auto-detects nearby neighbor blueprint');
+  assert.equal(sandbox.neighborBlueprints[0].id, 'neighbor_cottage');
+  assert.ok(sandbox.neighborBlueprints[0].liveBlockCountInSandbox >= 25, 'packs live blocks of neighbor');
+
+  // Overlay a small draft with door, wall, and bed
+  const draftVal = validateBlueprintDraft({
+    id: 'test_bridge',
+    worldKey: 'w1',
+    label: '测试小屋',
+    origin: { x: 92, y: 64, z: 100 },
+    blocks: [
+      { x: 92, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 93, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 94, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 92, y: 65, z: 100, role: 'wall', itemName: 'stone_brick_wall' },
+      { x: 93, y: 65, z: 100, role: 'wall', itemName: 'stone_brick_wall' },
+      { x: 94, y: 65, z: 100, role: 'door', itemName: 'oak_door', facing: 'south' },
+      { x: 92, y: 66, z: 100, role: 'roof', itemName: 'stone_bricks' },
+    ],
+    reservedAir: [{ x: 93, y: 66, z: 100, reason: 'interior' }],
+  });
+  assert.equal(draftVal.ok, true);
+  sandbox.setDraft(draftVal.spec);
+
+  const vbot = sandbox.createVirtualBotView({ includeTerrain: true });
+  // Auto-connected wall between (92,65,100) and (93,65,100)
+  const w92 = vbot.blockAt({ x: 92, y: 65, z: 100 });
+  assert.equal(w92.name, 'stone_brick_wall');
+  assert.equal(w92.getProperties().east, 'low');
+  // Auto-synthesized door upper half at (94,66,100)
+  const doorTop = vbot.blockAt({ x: 94, y: 66, z: 100 });
+  assert.equal(doorTop.name, 'oak_door');
+  assert.equal(doorTop.getProperties().half, 'upper');
+
+  // Plane slicing: slice y > 65 hides roof & door top, leaving floor & walls intact
+  const s1 = sandbox.addSlice({ axis: 'y', op: '>', value: 65, label: '掀顶' });
+  assert.equal(vbot.blockAt({ x: 92, y: 66, z: 100 }), null, 'sliced roof is hidden');
+  assert.equal(vbot.blockAt({ x: 94, y: 66, z: 100 }), null, 'sliced door top is hidden');
+  assert.equal(vbot.blockAt({ x: 92, y: 65, z: 100 }).name, 'stone_brick_wall', 'below slice remains visible');
+
+  // Stack a second slice: x > 92
+  const s2 = sandbox.addSlice({ axis: 'x', op: '>', value: 92 });
+  assert.equal(vbot.blockAt({ x: 93, y: 65, z: 100 }), null, 'second stacked slice hides x=93');
+  assert.equal(sandbox.listSlices().length, 2);
+
+  // Remove only s2 -> x=93 restored while y>65 still sliced
+  assert.equal(sandbox.removeSlice(s2.id), true);
+  assert.equal(vbot.blockAt({ x: 93, y: 65, z: 100 }).name, 'stone_brick_wall');
+  assert.equal(vbot.blockAt({ x: 92, y: 66, z: 100 }), null);
+
+  // Clear all slices -> 100% lossless restore, draft untouched
+  assert.equal(sandbox.clearSlices(), 1);
+  assert.equal(vbot.blockAt({ x: 92, y: 66, z: 100 }).name, 'stone_bricks');
+  assert.equal(sandbox.draftSpec.blocks.length, 7);
+});
+
+// ---------------------------------------------------------------------------
+// Test 3: VM Sandbox input.kit helpers (mirrorX, mirrorZ, columnToGround, diffAgainstExisting)
+// ---------------------------------------------------------------------------
+await test('3. Draft VM input.kit mirrors blocks with flipped facing, drops piers to riverbed & diffs existing', async () => {
+  const bot = createGridBot(buildRiverWorld());
+  const sandbox = new BlueprintSiteSandbox({
+    bot,
+    anchor: { x: 100, y: 64, z: 100 },
+    footprintHint: '14x5',
+  });
+  const res = await runBlueprintDraftJs({
+    code: `
+      function generate(input) {
+        const half = [
+          ...input.kit.columnToGround(98, 63, 100, 'stone_bricks', { role: 'foundation' }),
+          { x: 96, y: 64, z: 100, role: 'roof', itemName: 'stone_brick_stairs', facing: 'east', half: 'bottom' },
+          { x: 100, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+        ];
+        const blocks = input.kit.mirrorX(half, 100);
+        const clear = input.kit.diffAgainstExisting(blocks);
+        return { label: '镜像桥测试', blocks, reservedAir: clear };
+      }
+    `,
+    input: {
+      anchor: sandbox.anchor,
+      terrain: sandbox.toWorkerTerrainInput(),
+      existingBlueprint: {
+        blocks: [
+          { x: 100, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+          { x: 105, y: 64, z: 100, role: 'floor', itemName: 'cobblestone' },
+        ],
+      },
+    },
+    timeoutMs: 2500,
+  });
+
+  assert.equal(res.ok, true, res.error);
+  // Pier at x=98 should drop to riverbed y=60 (y=63,62,61,60 = 4 blocks) and mirror to x=102 (4 blocks)
+  const pier98 = res.blocks.filter((b) => b.x === 98 && b.z === 100).map((b) => b.y).sort((a, b) => a - b);
+  const pier102 = res.blocks.filter((b) => b.x === 102 && b.z === 100).map((b) => b.y).sort((a, b) => a - b);
+  assert.deepEqual(pier98, [60, 61, 62, 63]);
+  assert.deepEqual(pier102, [60, 61, 62, 63]);
+  // Stair at x=96 facing=east must mirror to x=104 facing=west!
+  const mirroredStair = res.blocks.find((b) => b.x === 104 && b.y === 64 && b.z === 100);
+  assert.ok(mirroredStair, 'mirrored stair exists at x=104');
+  assert.equal(mirroredStair.facing, 'west', 'mirrorX auto-flips east -> west');
+  // Center block (100,64,100) must not duplicate
+  assert.equal(res.blocks.filter((b) => b.x === 100 && b.y === 64 && b.z === 100).length, 1);
+  // diffAgainstExisting marks (105,64,100) for terrain_clear
+  assert.equal(res.reservedAir.length, 1);
+  assert.equal(res.reservedAir[0].x, 105);
+  assert.equal(res.reservedAir[0].reason, 'terrain_clear');
+});
+
+// ---------------------------------------------------------------------------
+// Test 4: Deterministic Analyzers (Symmetry, Terrain Fit, Live Diff) & Patcher
+// ---------------------------------------------------------------------------
+await test('4. Analyzers detect symmetry (odd/even + facing), floating piers, orphaned old blocks & patcher fixes them', async () => {
+  const bot = createGridBot(buildRiverWorld());
+  const oldVal = validateBlueprintDraft({
+    id: 'bridge_v1',
+    worldKey: 'w1',
+    label: '旧桥',
+    origin: { x: 100, y: 64, z: 100 },
+    blocks: [
+      { x: 96, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 100, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 104, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 106, y: 64, z: 100, role: 'floor', itemName: 'cobblestone' }, // will be orphaned!
+    ],
+    reservedAir: [],
+  });
+  assert.equal(oldVal.ok, true);
+  // Put the old block at (106,64,100) into live world too
+  const worldMap = buildRiverWorld();
+  worldMap.set('106,64,100', { name: 'cobblestone' });
+  const liveBot = createGridBot(worldMap);
+
+  const sandbox = new BlueprintSiteSandbox({
+    bot: liveBot,
+    anchor: { x: 100, y: 64, z: 100 },
+    existingSpec: oldVal.spec,
+    ownBlueprints: [oldVal.spec],
+    currentBlueprintId: 'bridge_v1',
+  });
+
+  // Deliberately broken draft: asymmetric facing on x=104 (east instead of west), floating foundation at (100,62,100) above water, missing terrain_clear for (106,64,100)
+  const badDraft = validateBlueprintDraft({
+    id: 'bridge_v1',
+    worldKey: 'w1',
+    label: '新桥',
+    origin: { x: 100, y: 64, z: 100 },
+    blocks: [
+      { x: 96, y: 64, z: 100, role: 'roof', itemName: 'stone_brick_stairs', facing: 'east', half: 'bottom' },
+      { x: 97, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 98, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 99, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 100, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 101, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 102, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 103, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+      { x: 100, y: 63, z: 100, role: 'foundation', itemName: 'stone_bricks' },
+      { x: 100, y: 62, z: 100, role: 'foundation', itemName: 'stone_bricks' }, // y=61 is water -> floating!
+      { x: 104, y: 64, z: 100, role: 'roof', itemName: 'stone_brick_stairs', facing: 'east', half: 'bottom' }, // wrong facing!
+    ],
+    reservedAir: [],
+  });
+  assert.equal(badDraft.ok, true);
+
+  const symBad = analyzeBlueprintSymmetry(badDraft.spec, { axis: 'x', center: 100 });
+  assert.equal(symBad.isSymmetric, false);
+  assert.ok(symBad.mismatches.some((m) => m.reason === 'facing_mismatch'), 'catches facing_mismatch');
+
+  const fitBad = analyzeBlueprintTerrainFit(badDraft.spec, sandbox);
+  assert.equal(fitBad.ok, false);
+  assert.ok(fitBad.floatingSupports.some((f) => f.x === 100 && f.y === 62), 'catches floating pier above water');
+
+  const diffBad = analyzeBlueprintLiveDiff(badDraft.spec, sandbox);
+  assert.equal(diffBad.orphanedOldBlocksCount, 1, 'catches orphaned live block at (106,64,100)');
+  assert.equal(diffBad.orphanedOldBlocksSample[0].x, 106);
+
+  // Patch to fix all 3 issues cleanly!
+  const patched = applyBlueprintDraftPatch(badDraft.spec, {
+    set: [
+      { x: 104, y: 64, z: 100, role: 'roof', itemName: 'stone_brick_stairs', facing: 'west', half: 'bottom' },
+      { x: 100, y: 61, z: 100, role: 'foundation', itemName: 'stone_bricks' },
+    ],
+    addReservedAir: [{ x: 106, y: 64, z: 100, reason: 'terrain_clear' }],
+  });
+  const goodDraft = validateBlueprintDraft({
+    id: 'bridge_v1',
+    worldKey: 'w1',
+    label: patched.label,
+    origin: { x: 100, y: 64, z: 100 },
+    blocks: patched.blocks,
+    reservedAir: patched.reservedAir,
+  });
+  assert.equal(goodDraft.ok, true);
+
+  const symGood = analyzeBlueprintSymmetry(goodDraft.spec, { axis: 'x', center: 100 });
+  assert.equal(symGood.isSymmetric, true);
+  assert.equal(symGood.symmetryPercent, 100);
+
+  const fitGood = analyzeBlueprintTerrainFit(goodDraft.spec, sandbox);
+  assert.equal(fitGood.ok, true, fitGood.summary);
+
+  const diffGood = analyzeBlueprintLiveDiff(goodDraft.spec, sandbox);
+  assert.equal(diffGood.orphanedOldBlocksCount, 0);
+
+  // Even-width symmetry check (center = 100.5)
+  const evenVal = validateBlueprintDraft({
+    id: 'even_gate',
+    worldKey: 'w1',
+    label: '偶宽拱门',
+    origin: { x: 100, y: 64, z: 100 },
+    blocks: [
+      { x: 100, y: 63, z: 100, role: 'foundation', itemName: 'oak_planks' },
+      { x: 101, y: 63, z: 100, role: 'foundation', itemName: 'oak_planks' },
+      { x: 100, y: 64, z: 100, role: 'roof', itemName: 'oak_stairs', facing: 'east', half: 'bottom' },
+      { x: 101, y: 64, z: 100, role: 'roof', itemName: 'oak_stairs', facing: 'west', half: 'bottom' },
+    ],
+    reservedAir: [],
+  });
+  assert.equal(evenVal.ok, true);
+  const symEven = analyzeBlueprintSymmetry(evenVal.spec, { axis: 'x' });
+  assert.equal(symEven.center, 100.5);
+  assert.equal(symEven.isSymmetric, true);
+});
+
+// ---------------------------------------------------------------------------
+// Test 5: Studio Camera Rendering (quad, six_views, top, free, slice banner)
+// ---------------------------------------------------------------------------
+await test('5. renderStudioCameraView produces valid PNGs for quad, six_views, top ortho, free-cam & cutaway', async () => {
+  const bot = createGridBot(buildRiverWorld());
+  const sandbox = new BlueprintSiteSandbox({
+    bot,
+    anchor: { x: 100, y: 64, z: 100 },
+    footprintHint: '10x6',
+  });
+  const val = validateBlueprintDraft({
+    id: 'cam_house',
+    worldKey: 'w1',
+    label: '相机测试屋',
+    origin: { x: 92, y: 64, z: 100 },
+    blocks: [
+      { x: 92, y: 64, z: 100, role: 'foundation', itemName: 'cobblestone' },
+      { x: 93, y: 64, z: 100, role: 'foundation', itemName: 'cobblestone' },
+      { x: 92, y: 65, z: 100, role: 'wall', itemName: 'oak_planks' },
+      { x: 93, y: 65, z: 100, role: 'wall', itemName: 'oak_planks' },
+      { x: 92, y: 66, z: 100, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+      { x: 93, y: 66, z: 100, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+    ],
+    reservedAir: [],
+  });
+  assert.equal(val.ok, true);
+  sandbox.setDraft(val.spec);
+
+  sandbox.addSlice({ axis: 'y', op: '>', value: 65, label: 'roof_off' });
+
+  for (const view of ['quad', 'six_views', 'top', 'free']) {
+    const shot = await renderStudioCameraView(sandbox, null, {
+      view,
+      includeTerrain: true,
+      showDiff: view === 'quad',
+      ...(view === 'free'
+        ? { cameraPos: { x: 92.5, y: 67, z: 105 }, lookAt: { x: 92.5, y: 65, z: 100 }, fov: 65 }
+        : {}),
+    });
+    const buf = Buffer.from(shot.pngBase64, 'base64');
+    assert.equal(buf[0], 0x89, `${view} valid PNG header`);
+    assert.equal(buf[1], 0x50);
+    assert.equal(buf[2], 0x4e);
+    assert.equal(buf[3], 0x47);
+    assert.ok(buf.length > 500, `${view} PNG non-empty`);
+    assert.equal(shot.activeSlices.length, 1, `${view} reports active slice`);
+  }
+  assert.equal(sandbox.clearSlices(), 1);
+});
+
+// ---------------------------------------------------------------------------
+// Test 6: Full 7-tool registerMcBlueprintArchitect session integration
+// ---------------------------------------------------------------------------
+await test('6. Full 7-tool architect studio works end-to-end (probe heightmap/section/inspect -> draft -> analyze -> slice -> camera -> patch -> commit)', async () => {
+  const registeredTools = [];
+  let finishedResult = null;
+  const bot = createGridBot(buildRiverWorld());
+  const neighborBp = makeNeighborBlueprint();
+  const committedSpecs = [];
+
+  const mockCtx = {
+    kernel: { gate: { running: true } },
+    tools: {
+      register(t) {
+        registeredTools.push(t);
+        return () => {};
+      },
+      restrict() {
+        return () => {};
+      },
+    },
+    prompts: {
+      section() {
+        return () => {};
+      },
+    },
+    entities: {
+      onAttach() {
+        return () => {};
+      },
+      get(eid) {
+        return {
+          entityId: eid,
+          loops: {
+            async runOnce(_spec, trigger) {
+              const findTool = (n) => registeredTools.find((t) => t.name === n);
+              const attached = [];
+              const exec = {
+                entityId: eid,
+                trigger,
+                attachImages(imgs) {
+                  attached.push(...imgs);
+                },
+              };
+
+              // 1. Probe heightmap, section & inspect
+              const hm = await findTool('mc_blueprint_probe_terrain').execute(
+                { mode: 'heightmap', minX: 94, maxX: 106, minZ: 98, maxZ: 102 },
+                exec,
+              );
+              assert.equal(hm.ok, true);
+              assert.ok(hm.waterColumns > 0);
+              assert.ok(hm.maxWaterDepth >= 2);
+
+              const sec = await findTool('mc_blueprint_probe_terrain').execute(
+                { mode: 'section', sectionAxis: 'z', sectionValue: 100, minX: 95, maxX: 105, minY: 59, maxY: 66 },
+                exec,
+              );
+              assert.equal(sec.ok, true);
+              assert.ok(sec.rows.length === 8);
+
+              const insp = await findTool('mc_blueprint_probe_terrain').execute(
+                { mode: 'inspect', coords: [{ x: 112, y: 64, z: 100 }, { x: 100, y: 62, z: 100 }] },
+                exec,
+              );
+              assert.equal(insp.ok, true);
+              assert.equal(insp.blocks[0].live.name, 'cobblestone');
+              assert.equal(insp.blocks[0].live.category, 'own_structure');
+
+              // 2. Draft using input.kit.mirrorX + columnToGround
+              const draft = await findTool('mc_blueprint_draft').execute(
+                {
+                  code: `
+                    function generate(input) {
+                      if (!Array.isArray(input.neighborBlueprints) || input.neighborBlueprints.length !== 1) {
+                        throw new Error('missing neighborBlueprints');
+                      }
+                      const half = [
+                        ...input.kit.columnToGround(98, 63, 100, 'stone_bricks', { role: 'foundation' }),
+                        { x: 96, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+                        { x: 97, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+                        { x: 98, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+                        { x: 99, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+                        { x: 100, y: 64, z: 100, role: 'floor', itemName: 'stone_bricks' },
+                        { x: 96, y: 65, z: 100, role: 'roof', itemName: 'stone_brick_stairs', facing: 'east', half: 'bottom' },
+                      ];
+                      return { label: '对称石拱桥', blocks: input.kit.mirrorX(half, 100), reservedAir: [] };
+                    }
+                  `,
+                },
+                exec,
+              );
+              assert.equal(draft.ok, true, JSON.stringify(draft));
+              assert.equal(draft.preview3dAttached, true);
+
+              // 3. Analyze symmetry & terrain fit
+              const analysis = await findTool('mc_blueprint_analyze').execute(
+                { symmetryAxis: 'x', symmetryCenter: 100 },
+                exec,
+              );
+              assert.equal(analysis.ok, true);
+              assert.equal(analysis.symmetry.isSymmetric, true);
+              assert.equal(analysis.terrainFit.ok, true);
+
+              // 4. Slice + Camera six_views + Restore slice
+              const sliceAdd = await findTool('mc_blueprint_slice').execute(
+                { action: 'add', axis: 'y', op: '>', value: 64, label: '看桥面' },
+                exec,
+              );
+              assert.equal(sliceAdd.ok, true);
+              assert.equal(sliceAdd.activeSlices.length, 1);
+
+              const camShot = await findTool('mc_blueprint_camera').execute(
+                { view: 'six_views', includeTerrain: true },
+                exec,
+              );
+              assert.equal(camShot.ok, true);
+              assert.equal(camShot.panels.length, 6);
+              assert.equal(camShot.activeSlices.length, 1);
+
+              const sliceClear = await findTool('mc_blueprint_slice').execute({ action: 'clear' }, exec);
+              assert.equal(sliceClear.ok, true);
+              assert.equal(sliceClear.clearedCount, 1);
+
+              // 5. Incremental patch (add symmetric torches at x=98 & x=102)
+              const patched = await findTool('mc_blueprint_patch').execute(
+                {
+                  set: [
+                    { x: 98, y: 65, z: 100, role: 'torch', itemName: 'torch' },
+                    { x: 102, y: 65, z: 100, role: 'torch', itemName: 'torch' },
+                  ],
+                  renderView: 'none',
+                },
+                exec,
+              );
+              assert.equal(patched.ok, true);
+              assert.equal(patched.stats.setCount, 2);
+
+              // 6. Commit
+              const committed = await findTool('mc_blueprint_commit').execute(
+                { architectNotes: '对称石拱桥，桥墩插河床，桥面加双对称火把。' },
+                exec,
+              );
+              assert.equal(committed.ok, true);
+              assert.ok(attached.length >= 2, 'draft + camera both attached PNG images');
+              return { status: 'completed' };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const host = {
+    getEntityBlueprintRuntimeContext() {
+      return {
+        bot,
+        worldKey: 'w1',
+        selfPos: { x: 95, y: 64, z: 100 },
+        inventoryCounts: new Map([['stone_bricks', 256], ['stone_brick_stairs', 64], ['torch', 16]]),
+        ownBlueprints: [neighborBp],
+        isSelfPlaced: () => false,
+        isProtectedPlayerBlock: () => false,
+      };
+    },
+    async commitDesignedBlueprint(_eid, spec) {
+      committedSpecs.push(spec);
+      return { ok: true, spec };
+    },
+    notifyBlueprintDesignFinished(_eid, res) {
+      finishedResult = res;
+    },
+    getVisionService: () => null,
+  };
+
+  const { controller, dispose } = registerMcBlueprintArchitect(mockCtx, host);
+  try {
+    assert.equal(registeredTools.length, MC_BLUEPRINT_TOOL_NAMES.length);
+    const ack = controller.dispatchDesign({
+      entityId: 'ent_studio_test',
+      id: 'bridge_studio_1',
+      mode: 'design',
+      label: '河上对称石桥',
+      anchor: { x: 100, y: 64, z: 100 },
+      footprintHint: '11x3',
+      terrainSummary: '东西两岸 y=63，中间河宽 7 格',
+      prompt: '造一座对称石桥跨河',
+    });
+    assert.equal(ack.ok, true);
+    await controller.awaitIdle();
+    assert.ok(finishedResult?.ok, 'finished with ok=true');
+    assert.equal(committedSpecs.length, 1);
+    assert.ok(committedSpecs[0].blocks.some((b) => b.x === 98 && b.y === 65 && b.itemName === 'torch'));
+    assert.ok(committedSpecs[0].blocks.some((b) => b.x === 102 && b.y === 65 && b.itemName === 'torch'));
+  } finally {
+    dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 7: Dense hillside byte-budget guard + cross-entity same-world ID collision guard
+// ---------------------------------------------------------------------------
+await test('7. Dense 60k-voxel hillside stays under worker JSON budget & cross-entity same-world ID collision is blocked', async () => {
+  // Dense solid mountain bot: every block y <= 63 + max(0, x-100) is stone/grass -> ~60,000 non-air voxels in sandbox!
+  const hillBot = {
+    entity: { position: { x: 100.5, y: 64, z: 100.5 }, yaw: 0, pitch: 0 },
+    entities: {},
+    time: { timeOfDay: 6000 },
+    isRaining: false,
+    blockAt(pt) {
+      const x = Math.floor(pt.x);
+      const y = Math.floor(pt.y);
+      const surf = 63 + Math.max(0, Math.min(18, x - 100));
+      if (y > surf) return { name: 'air', metadata: 0, boundingBox: 'empty', getProperties: () => ({}) };
+      return {
+        name: y === surf ? 'grass_block' : 'stone',
+        metadata: 0,
+        boundingBox: 'block',
+        getProperties: () => ({}),
+      };
+    },
+  };
+  const sb = new BlueprintSiteSandbox({
+    bot: hillBot,
+    anchor: { x: 100, y: 64, z: 100 },
+    footprintHint: '24x16',
+    maxRadius: 28,
+  });
+  assert.ok(sb.liveVoxels.size > 40_000, `expected >40k live voxels on dense hillside, got ${sb.liveVoxels.size}`);
+  const workerTerrain = sb.toWorkerTerrainInput();
+  // Deep buried rock is filtered for speed while full surface/hillside heightmap is preserved
+  assert.ok(Object.keys(workerTerrain.voxelMap).length < sb.liveVoxels.size, 'deep underground stone skipped for speed');
+  assert.equal(workerTerrain.surfaceYMap['115,100'], 78);
+
+  // Even an explicit > 700 KB input payload succeeds cleanly with no artificial byte cap
+  const bigPad = 'x'.repeat(700_000);
+  const jsRes = await runBlueprintDraftJs({
+    code: `function generate(input) { return { label: 'hill_ok', blocks: [{ x: 100, y: 64, z: 100, role: 'floor', itemName: 'oak_planks' }], reservedAir: [] }; }`,
+    input: { anchor: sb.anchor, terrain: workerTerrain, bigPad },
+    timeoutMs: 2500,
+  });
+  assert.equal(jsRes.ok, true, jsRes.error);
+
+  // Cross-entity same-world ID collision guard
+  let releaseEntityA;
+  const entityABlock = new Promise((resolve) => { releaseEntityA = resolve; });
+  const mockCtx = {
+    kernel: { gate: { running: true } },
+    tools: { register: () => () => {}, restrict: () => () => {} },
+    prompts: { section: () => () => {} },
+    entities: {
+      onAttach: () => () => {},
+      get: (eid) => ({
+        entityId: eid,
+        loops: {
+          async runOnce() {
+            await entityABlock;
+            return { status: 'completed' };
+          },
+        },
+      }),
+    },
+  };
+  const host = {
+    getEntityBlueprintRuntimeContext: () => ({
+      bot: hillBot,
+      worldKey: 'shared_overworld',
+      selfPos: { x: 100, y: 64, z: 100 },
+      inventoryCounts: new Map(),
+      ownBlueprints: [],
+      isSelfPlaced: () => false,
+      isProtectedPlayerBlock: () => false,
+    }),
+    commitDesignedBlueprint: async (_e, spec) => ({ ok: true, spec }),
+    notifyBlueprintDesignFinished: () => {},
+  };
+  const { controller, dispose } = registerMcBlueprintArchitect(mockCtx, host);
+  try {
+    const ackA = controller.dispatchDesign({
+      entityId: 'entity_A',
+      id: 'home9x9',
+      mode: 'revise',
+      anchor: { x: 100, y: 64, z: 100 },
+      terrainSummary: '平地',
+      prompt: '翻修主屋',
+    });
+    assert.equal(ackA.ok, true);
+    const ackB = controller.dispatchDesign({
+      entityId: 'entity_B',
+      id: 'home9x9',
+      mode: 'revise',
+      anchor: { x: 100, y: 64, z: 100 },
+      terrainSummary: '平地',
+      prompt: '也来翻修同一座主屋',
+    });
+    assert.equal(ackB.ok, false, 'second entity must not duplicate-design same shared blueprint ID');
+    assert.equal(ackB.status, 'busy');
+    assert.ok(ackB.detail.includes('队友正在起草/修订共享蓝图'));
+    releaseEntityA();
+    await controller.awaitIdle();
+  } finally {
+    dispose();
+  }
+});
+
+console.log(`\n[MC Blueprint Studio] 总结: ${passed}/${passed + failed} 通过`);
+if (failed > 0) process.exit(1);

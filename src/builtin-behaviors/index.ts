@@ -38,12 +38,16 @@ export const BUILTIN_TASK_NAMES = [
   'dig_blocks',
   'interact_block',
   'use_item_on_block',
+  'interact_entity',
   'hunt_animal',
   'fight_hostile',
   'harvest_crops',
   'move_direction',
   'run_sequence',
   'build_blueprint',
+  'ride_vehicle',
+  'fish',
+  'snuggle_player',
 ] as const;
 
 export type BuiltinTaskName = (typeof BUILTIN_TASK_NAMES)[number];
@@ -77,12 +81,16 @@ export const BUILTIN_BEHAVIOR_NAMES = [
   'dig_blocks',
   'interact_block',
   'use_item_on_block',
+  'interact_entity',
   'hunt_animal',
   'fight_hostile',
   'harvest_crops',
   'move_direction',
   'run_sequence',
   'build_blueprint',
+  'ride_vehicle',
+  'fish',
+  'snuggle_player',
 ] as const;
 
 export type BuiltinBehaviorName = (typeof BUILTIN_BEHAVIOR_NAMES)[number];
@@ -182,12 +190,13 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   follow_player: {
     name: 'follow_player',
-    description: '持续跟随指定玩家并保持目标距离，目标消失后诚实回报 target_lost。',
+    description: '持续跟随指定玩家并保持目标距离，留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
     params: {
       targetName: {
         type: 'string',
-        required: true,
-        description: '要跟随的玩家名称',
+        required: false,
+        default: '',
+        description: '要跟随的玩家名称；留空自动锁定主人或视野内最近玩家',
       },
       distance: {
         type: 'number',
@@ -309,7 +318,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       facing: {
         type: 'string',
-        description: '可选：显式指定朝向 north|south|east|west|up|down；省缺时方向性功能块默认朝向开放站位侧',
+        description: '可选：显式指定朝向 north|south|east|west|up|down；箱/炉/工作台朝向开放站位侧，床的 position 为床尾、facing 指向床头(枕头)且贴墙时会自动把枕头靠墙、床尾朝向室内',
+      },
+      keepExactFacing: {
+        type: 'boolean',
+        default: false,
+        description: '可选：放床时设为 true 可禁用贴墙自动校正床头朝向，严格按原 position 与 facing 放置',
       },
       maxWalkDistance: {
         type: 'number',
@@ -360,8 +374,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       destination: {
         type: 'string',
-        default: 'hand',
-        description: '装备槽位：hand | off-hand | head | torso | legs | feet',
+        description: '装备槽位：hand | off-hand | head | torso | legs | feet（默认 hand；兼容 slot / offhand / 副手 等常用别名）',
       },
       autoArmor: {
         type: 'boolean',
@@ -372,17 +385,22 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   craft_item: {
     name: 'craft_item',
-    description: '在背包或工作台合成指定物品（支持原木自动展开与工作台自动靠近或临时放置）。',
+    description: '在背包或工作台合成指定物品（支持原木自动展开与工作台自动靠近或临时放置；mode:"repair" 支持背包 2×2 免费二合一无附魔受损工具）。',
     params: {
       itemName: {
         type: 'string',
         default: '',
-        description: '目标物品 ID（兼容 item / name / target 别名），例如 crafting_table / stone_pickaxe / torch / chest',
+        description: '目标物品 ID（兼容 item / name / target 别名），例如 crafting_table / stone_pickaxe / torch / chest；repair 模式下可留空自动挑最旧同类工具',
       },
       count: {
         type: 'number',
         default: 1,
         description: '目标产出份数（1–64，默认 1）',
+      },
+      mode: {
+        type: 'string',
+        default: 'craft',
+        description: '操作模式：craft（合成物品，默认）/ repair（背包 2×2 合并两件同类无附魔受损工具并+5%耐久，绝不合并附魔装备）',
       },
       autoExpandBase: {
         type: 'boolean',
@@ -735,12 +753,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   store_or_fetch_chest: {
     name: 'store_or_fetch_chest',
-    description: '查看、存入或取出附近或指定箱子/木桶中的物品（批量存箱默认保留必需工具、武器、护甲与随身食物）。',
+    description: '查看、存入、取出或整理附近/指定箱子与木桶中的物品（支持 sort 单箱合并排序、organize 多箱自动分类归仓，批量存箱默认保留必需工具、武器、护甲与随身食物）。',
     params: {
       mode: {
         type: 'string',
         default: 'store',
-        description: '操作模式：inspect（查看）/ store（存入）/ fetch（取出）',
+        description: '操作模式：inspect（查看）/ store（存入）/ fetch（取出）/ sort（单箱合并堆叠并按类别排整齐）/ organize（盘点附近多个箱子，按告示牌或主导类别跨箱归类并逐箱排整齐）',
       },
       itemName: {
         type: 'string',
@@ -777,7 +795,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       mode: {
         type: 'string',
         default: 'smelt',
-        description: '操作模式：smelt（装料烧炼并收取成品）/ inspect（查看槽位与进度）/ take_output（仅收集现有成品）/ take_all（清空并取回炉内成品、原料与燃料）',
+        description: '操作模式：smelt（装料烧炼并收取成品）/ inspect（查看槽位与进度）/ take_output（仅收集现有成品）/ take_fuel（仅取回燃料槽剩余燃料，不影响原料与成品）/ take_all（清空并取回炉内成品、原料与燃料）',
       },
       inputItem: {
         type: 'string',
@@ -849,13 +867,18 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
     name: 'place_blocks',
     description: '方块放置、垫脚、搭桥、筑墙/地面/屋顶与局部修补工具：支持 blocks/positions 坐标列表及 wall/floor/roof/pillar/stairs/bridge/line 辅助原语（复杂成套房屋也可配合 mc_blueprint(op="design") + build_blueprint）。',
     params: {
-      blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?}] 或 {dx,dy,dz}；兼容 blocks="dirt"+positions' },
+      blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?,half?,facing?,axis?,face?,supportSide?}] 或 {dx,dy,dz}；支持单格精确放置上半块/下半块(half:"top"|"bottom")、朝向与依附面；兼容 blocks="dirt"+positions' },
       positions: { type: 'array', description: '坐标列表（blocks 别名）' },
       pattern: { type: 'string', default: '', description: '辅助原语: wall/floor/roof/pillar/stairs/bridge/line' },
       origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
       size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
       itemName: { type: 'string', default: '', description: '方块 ID' },
       material: { type: 'string', default: '', description: '方块 ID（itemName 别名）' },
+      half: { type: 'string', default: '', description: '可选：精确半格位置 top|bottom（上半砖/下半砖、倒/正楼梯、上/下活板门、挂/立灯笼），也可写在 blocks 每项里' },
+      facing: { type: 'string', default: '', description: '可选：方块朝向 north|south|east|west|up|down（楼梯/活板门/漏斗/木桶/熔炉/床等），也可写在 blocks 每项里' },
+      axis: { type: 'string', default: '', description: '可选：原木/柱子/锁链轴向 x|y|z，也可写在 blocks 每项里' },
+      face: { type: 'string', default: '', description: '可选：拉杆/按钮附着面 floor|wall|ceiling，也可写在 blocks 每项里' },
+      supportSide: { type: 'string', default: '', description: '可选：显式指定依附相邻方向方块 below|above|north|south|east|west（缺省自动优先整块实心方块并避开同材质半砖合并），也可写在 blocks 每项里' },
       direction: { type: 'string', default: '', description: 'wall/stairs/bridge 方向: north|south|east|west' },
       length: { type: 'number', description: 'wall/stairs/bridge/line 长度' },
       width: { type: 'number', description: 'stairs/bridge/floor/wall 宽度' },
@@ -871,6 +894,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       maxDistance: { type: 'number', default: 4.2, description: '手部距离上限(2.5-4.8)' },
       signText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到正面的文字（最多 4 行、每行最多 45 字符，多行用 \\n 分隔）' },
       backText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到背面的文字（最多 4 行、每行最多 45 字符）' },
+      keepExactFacing: { type: 'boolean', default: false, description: '可选：放床时设为 true 可禁用贴墙自动校正床头朝向，严格按原坐标与 facing 放置' },
     },
   },
   dig_blocks: {
@@ -947,6 +971,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'boolean',
         default: true,
         description: 'stairs_down / tunnel / straight_down / straight_up 掘进途中发现新暴露矿脉时是否立即停步并汇报（默认 true）',
+      },
+      stopOnCopper: {
+        type: 'boolean',
+        default: false,
+        description: '掘进遇矿停步（stopOnOre）时是否也将铜矿作为停步目标（默认 false，默认仅在暴露铁/煤/金/钻/红石/青金石/绿宝石等矿脉时停步）',
       },
     },
   },
@@ -1200,6 +1229,143 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         default: true,
         description: '施工前是否自动清理占住门洞或设计格的非保护杂物（默认 true）',
       },
+      cleanScaffolds: {
+        type: 'string',
+        default: 'on_complete',
+        description: '脚手架清理策略：on_complete（默认，蓝图全部完工 intact 时自动拆净；未完工时保留供你续建并回报坐标清单，由你决定拆不拆）| always（无论是否完工都拆净）| never（保留全部脚手架）',
+      },
+      cleanScaffoldsOnly: {
+        type: 'boolean',
+        default: false,
+        description: '默认 false；设为 true 时仅安全下楼并拆净该蓝图周边的自搭脚手架，不执行建造',
+      },
+    },
+  },
+  ride_vehicle: {
+    name: 'ride_vehicle',
+    description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾，以及安全下船。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'auto',
+        description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ dismount（下船/下马）',
+      },
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '可选：放船时指定背包内的小船物品名（如 birch_boat / oak_boat）；留空自动选背包里的小船',
+      },
+      preferPlayerName: {
+        type: 'string',
+        default: '',
+        description: '可选：优先乘坐该玩家所在双人船的空位（如主人玩家名）；留空时也会自动优先就近同乘有空位的双人船',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定放船水面坐标或目标载具附近坐标 { x, y, z }',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 16,
+        description: '搜索附近小船或水面的最大距离（格，3–32，默认 16）',
+      },
+    },
+  },
+  fish: {
+    name: 'fish',
+    description: '在河边/湖边岸上使用钓鱼竿抛竿钓鱼（支持按条数或时长持续垂钓，自动找岸边安全干地与开阔水面，缺鱼竿且背包有线与木棍时可自动合成）。',
+    params: {
+      count: {
+        type: 'number',
+        default: 3,
+        description: '目标垂钓收获次数（1–32，默认 3）',
+      },
+      maxDurationSec: {
+        type: 'number',
+        default: 180,
+        description: '最长垂钓时长（秒，15–600，默认 180）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定目标水面或岸边坐标 { x, y, z }；留空自动搜索附近开阔水面',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 24,
+        description: '自动搜索附近河湖水面的半径（格，6–32，默认 24）',
+      },
+      autoCraftRod: {
+        type: 'boolean',
+        default: true,
+        description: '缺少钓鱼竿且背包有线(>=2)与木棍/木板时是否自动合成（默认 true）',
+      },
+    },
+  },
+  snuggle_player: {
+    name: 'snuggle_player',
+    description: '低头贴到玩家身边蹭蹭贴贴（想黏着对方或撒娇贴贴时可自主使用；遇危急或急停立即抬头让位）。',
+    params: {
+      targetName: {
+        type: 'string',
+        required: false,
+        default: '',
+        description: '想贴贴的玩家名称；留空则自动寻找视野内最近玩家（优先主人）',
+      },
+      durationMs: {
+        type: 'number',
+        default: 3500,
+        description: '低头贴在身边的时长（毫秒，800–8000，默认 3500）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '寻人走近贴贴的最大距离（格，4–32，默认 24）',
+      },
+    },
+  },
+  interact_entity: {
+    name: 'interact_entity',
+    description: '走近并用指定物品或空手右键交互生物实体（驯狼/驯猫、切宠物坐下或站起、喂动物繁殖、剪羊毛、挤牛奶、刷犰狳鳞甲、穿狼铠、拴绳、用已刻字命名牌命名）。禁止对真人玩家使用。',
+    params: {
+      species: {
+        type: 'string',
+        default: '',
+        description: '目标生物物种名或中文别名（如 wolf/狼、cat/猫、cow/牛、sheep/羊、pig/猪、chicken/鸡、armadillo/犰狳）',
+      },
+      handle: {
+        type: 'string',
+        default: '',
+        description: '指定实体句柄 ID（可选；省略时自动就近选择匹配物种的非玩家实体）',
+      },
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '手中使用的物品 ID 或中文别名（如 bone/骨头、wheat/小麦、carrot/胡萝卜、cod/生鳕鱼、shears/剪刀、bucket/桶、brush/刷子、wolf_armor/狼铠、name_tag/命名牌）',
+      },
+      bareHand: {
+        type: 'boolean',
+        default: false,
+        description: '是否强制空手交互（如让已驯服的狼/猫坐下或站起；默认 false）',
+      },
+      count: {
+        type: 'number',
+        default: 0,
+        description: '对同一目标最多交互次数（0 表示自动：驯狼/驯猫默认连续喂到驯服上限 10 次，其余默认 1 次）',
+      },
+      untilTamed: {
+        type: 'boolean',
+        description: '是否持续交互直到目标变为已驯服（驯狼喂骨头、驯猫喂生鱼时未显式指定 count 则默认 true）',
+      },
+      maxTargets: {
+        type: 'number',
+        default: 1,
+        description: '批量交互不同目标的数量上限（1–8，默认 1；喂两只牛/羊繁殖可传 2）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 16,
+        description: '搜索目标生物的最大半径（格，2–32，默认 16）',
+      },
     },
   },
 };
@@ -1231,6 +1397,7 @@ export async function run(api, params) {
 - \`api.sense.findEntity({ name?, kind?, category?, maxDistance? })\`: searches visible entities (pass \`kind: 'item'\` or \`category: 'hostileMob'\`).
 - \`api.sense.findBlock({ blockName?, blockNames?, minDy?, maxDy?, excludePositions?, naturalResourceOnly?, maxDistance? })\`: searches visible diggable blocks (\`maxDistance\` 1..32, default 16).
 - \`api.sense.findUtilityBlock({ kind?, maxDistance?, includeBaseAnchor?, onlyClosed?, onlyInteractable?, onlyUnoccupied?, preferNear?, excludePositions? })\`: finds nearby utility block (\`'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door'\`, \`maxDistance\` 1..48, default 12, consults WorldLedger fixed-base anchors when \`includeBaseAnchor !== false\`); returns \`{ found, kind?, name?, position?, distance?, selfPlaced?, isFixedBase?, source?, open?, interactable?, occupied? }\`.
+- \`api.sense.findMineRoute({ target, from?, minYDelta?, maxEnterDist?, maxExitHorizDist? })\`: finds a recorded mine passage or staircase tunnel bridging cross-layer vertical travel (\`minYDelta\` default 12); returns \`{ found, direction?, waypoints?, passage?, verticalCovered?, totalEstimatedDistance?, reason? }\`.
 - \`api.sense.findSafeSpot({ around?, minRadius?, maxRadius?, avoidSelfRadius?, maxYDelta?, requireLineOfSight?, requireAirFeet?, requireSheltered?, requireEnclosedShelter?, preferSheltered?, seed? })\`: finds a safe walkable stroll or sheltered spot within radius.
 - \`api.sense.inspectShelterArea({ searchRadius?, allowStoneBurrow?, pickaxeTier? })\`: returns \`{ playerStructureNearby: { blocked, reason, structureName?, position? }, burrow: { found, burrowStyle?, clearPositions?, alternatives?, ... }, flatHut: { found, clearPositions?, alternatives?, ... } }\` after checking player structure protection, hillside burrow (\`2x2x3\` / \`1x2x2\`), and flat \`3x3\` hut candidates.
 - \`api.sense.lightAt({ position? })\`: returns \`{ known, position, blockLight, skyLight, combined }\` light levels at target or self feet.
@@ -1242,7 +1409,7 @@ export async function run(api, params) {
 - \`api.sense.worldLedger({ action?: 'fingerprint' | 'find_base_utility' | 'list_containers', kind?, maxDistance?, excludePositions?, limit? })\`: read-only query of isolated per-world \`WorldLedger\` fingerprint, fixed-base utility anchors, & honest chest container snapshots (no chest locks or missing-item alerts).
 - \`api.sense.combatReadiness({ ownerName?, targetName?, targetHandle?, maxDistance?, ownerCombat? })\`: deterministic readonly combat readiness evaluation returning \`{ action: 'engage' | 'skirmish_assist' | 'retreat', reason, hardRedline, hardRedlines, weaponTier, bestWeapon, hasShield, shieldEquipped, powerScore, rawThreatScore, effectiveThreatScore, creeperWithinRedline, nearestCreeperPosition, nearestThreatPosition, ownerInCombat, suppressed, recentAttacker, recommendedTarget, shouldInterject }\`.
 - \`api.sense.inventory({ tableSearchRadius? })\`: returns \`{ readable, emptySlots, totalSlots, usedSlots, items, partialSlotRooms, tools, keyMaterials, heldItemName, offHandItemName, recommendedToolUpgrade }\`.
-- \`api.sense.vitals()\`: returns \`{ health, food, airborne, onGround, position, heldItem, timeOfDay, day, isRaining, thunderState, isSleeping, dimension, msSinceLastDrop, sheltered, enclosedSheltered, inWater, onDryLand, oxygenLevel }\`.
+- \`api.sense.vitals()\`: returns \`{ health, food, airborne, onGround, position, heldItem, timeOfDay, day, isRaining, thunderState, isSleeping, dimension, msSinceLastDrop, sheltered, enclosedSheltered, inWater, onDryLand, oxygenLevel, inVehicle, vehicleName, vehiclePassengers }\`.
 - \`api.sense.blueprintStore({ action?: 'list' | 'get' | 'verify', id? })\`: reads persisted per-world architectural blueprints and live anti-x-ray integrity reports (\`missing\`, \`wrongBlocks\`, \`blockedAir\`, \`materialShortfall\`).
 - \`api.actions.moveNear({ position, finalPosition?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: pathfinds near target position (optional \`finalPosition\` is only pre-checked against autonomy radius before multi-hop movement; \`optional: true\` prevents transient path/timeout failures from tripping stuck watchdog).
 - \`api.actions.moveTo({ position, x?, y?, z?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: harmlessly walks near a target coordinate (in Idle Slot, strictly read-only movement without digging or placing).
@@ -1258,6 +1425,11 @@ export async function run(api, params) {
 - \`api.actions.reclaimUtility({ position, kind? })\`: reclaims a self-placed wilderness \`crafting_table\` or empty \`furnace\`/\`blast_furnace\`/\`smoker\`, strictly refusing fixed-base/protected utilities and enforcing pickaxe-held + furnace-empty inspection lock.
 - \`api.actions.recordBaseWorkshop({ position?, kind?, center?, utilities?, baseName?, label?, pinned? })\`: registers verified loaded utility blocks within autonomy radius into the per-world \`WorldLedger\` fixed-base workshop record.
 - \`api.actions.useItemOnBlock({ position, itemName?, face?, faceVector? })\`: right-clicks a reachable target block with any held/specified item (hoeing dirt/grass -> farmland, planting seeds/saplings, bone_meal, water/lava_bucket, flint_and_steel, etc.); respects non-self-placed protected containers/beds/doors.
+- \`api.actions.interactEntity({ handle?, species?, itemName?, bareHand? })\`: right-clicks a reachable non-player entity with an optional item or bare hand (taming wolves/cats, toggling pet sit/stand, breeding livestock, shearing sheep, milking cows, brushing armadillos, equipping wolf armor, applying anvil-renamed name tags). Hard-blocks real players and rejects unnamed name tags.
+- \`api.actions.placeBoat({ position?, itemName?, radius? })\`: launches a \`*_boat\` / \`*_raft\` item from inventory onto reachable open water (or land fallback) and verifies the spawned boat entity.
+- \`api.actions.mountVehicle({ handle?, vehicleName?, preferPlayerName?, maxDistance? })\`: boards a reachable nearby boat/minecart (prefers an open seat in \`preferPlayerName\`'s 2-person boat; skips full vehicles).
+- \`api.actions.dismountVehicle()\`: safely dismounts the currently ridden boat/vehicle.
+- \`api.actions.castFishing({ position?, radius?, timeoutMs? })\`: aims at reachable open water with \`fishing_rod\`, casts and reels in on bite (retracting cleanly on abort/timeout), returning caught item deltas.
 - \`api.actions.manageBlueprint({ action: 'sync_verify' | 'delete', id? })\`: syncs post-build integrity verification or removes persisted architectural blueprints.
 - \`api.actions.noteProgress({ label? })\`: throttled (>=1000ms) progress heart-beat requiring genuine position shift (>=2 blocks) or newly visited sector before refreshing supervisor progress.
 - \`api.actions.stepBack({ distance?, awayFrom? })\`: steps away from a position/threat.
@@ -1277,8 +1449,8 @@ export async function run(api, params) {
 - \`api.actions.combatAssist({ maxDurationMs?, ownerName? })\`: bounded (~10s max) deterministic P2 self-defense & owner-assist counterattack/retreat loop using \`evaluateCombatReadiness\`, auto-equipping best weapon + off-hand shield, enforcing all \`attackHostile\` guardrails & player tell-off/low-HP/creeper aborts; returns \`{ ok, outcome: 'engaged' | 'retreat' | 'noop' | 'interrupted', attacksIssued, shieldBlocks?, retreats, reason? }\`.
 - \`api.actions.harvestMatureCrop({ position, replant? })\`: harvests mature farmland crops (auto-replanting seeds without breaking farmland) or right-clicks mature sweet_berry_bush from adjacent non-bush tile.
 - \`api.actions.huntPassiveFood({ handle?, species?, maxKills?, maxDistance?, minHp?, creeperSafeDistance?, hostileSafeDistance? })\`: engine-gated hunting of edible wildlife (max 64 kills per run; blocks players, allies, hostiles/creepers, villagers, golems, tameables, named/leashed/tamed/enclosed livestock).
-- \`api.actions.useChest({ position, action?: 'inspect' | 'deposit' | 'withdraw', itemName?, count?, items? })\`: inspects, deposits to, or withdraws from reachable chests, trapped chests, or barrels with shared 1.21.1 window lock & ActionLog audit.
-- \`api.actions.useFurnace({ position, action?: 'inspect' | 'load' | 'take_output' | 'take_all', inputItem?, inputCount?, fuelItem?, fuelCount?, collectExistingOutputFirst? })\`: inspects, auto-picks standard fuel (or accepts non-standard \`fuelItem\` only when \`mc_run_behavior\` sets \`ignoreDanger: true\`), or takes output from reachable furnaces, blast furnaces, or smokers with shared 1.21.1 window lock & ActionLog audit.
+- \`api.actions.useChest({ position, action?: 'inspect' | 'deposit' | 'withdraw' | 'sort', itemName?, count?, items? })\`: inspects, deposits to, withdraws from, or merges & sorts slots inside reachable chests, trapped chests, or barrels with shared 1.21.1 window lock & ActionLog audit.
+- \`api.actions.useFurnace({ position, action?: 'inspect' | 'load' | 'take_output' | 'take_fuel' | 'take_all', inputItem?, inputCount?, fuelItem?, fuelCount?, collectExistingOutputFirst? })\`: inspects, auto-picks standard fuel (or accepts non-standard \`fuelItem\` only when \`mc_run_behavior\` sets \`ignoreDanger: true\`), or takes output/fuel from reachable furnaces, blast furnaces, or smokers with shared 1.21.1 window lock & ActionLog audit.
 - \`api.actions.stopMove()\` / \`api.actions.stopMovement()\`: clears movement goals and control states.
 - \`api.sleep(ms)\`: sleeps up to \`ms\` ms; resolves early with \`false\` when aborted.
 - \`api.log(msg)\`: appends a diagnostic log line.

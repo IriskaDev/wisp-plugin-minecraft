@@ -89,6 +89,12 @@ export function isBuildingSeedBlockName(rawName: string | null | undefined): boo
   return false;
 }
 
+/** 判定方块名是否为纯粹圆石建筑种子（需在聚栋阶段满足人工体量门槛才成栋，避免零散碎石误判）。 */
+export function isCobblestoneStructureSeedName(rawName: string | null | undefined): boolean {
+  const n = normalizeMcBlockName(rawName);
+  return n === 'cobblestone' || n === 'cobbled_deepslate';
+}
+
 /** 判定方块名是否为常用于房屋承重墙体/柱子的附属建材（仅配合邻近种子识别，不单独成屋）。 */
 export function isBuildingSupportBlockName(rawName: string | null | undefined): boolean {
   const n = normalizeMcBlockName(rawName);

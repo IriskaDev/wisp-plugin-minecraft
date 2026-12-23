@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PLAY_PLAYBOOK_INDEX_MAX_CHARS } from '@wisp/play-api';
 
 const DIST_DIR = new URL('../dist/', import.meta.url);
 
@@ -1538,7 +1539,10 @@ await test('6. Real Worker 运行 goto_position / drop_to_player / sleep_in_bed 
 
   // 6f. Playbook 与 Narrative 检查
   const pbIdx = MC_PLAYBOOK_PROVIDER.getIndex('e');
-  assert.ok([...JSON.stringify(pbIdx)].length <= 1200, 'Playbook 索引序列化不得超过 1200 码点');
+  assert.ok(
+    [...JSON.stringify(pbIdx)].length <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
+    `Playbook 索引序列化不得超过 ${PLAY_PLAYBOOK_INDEX_MAX_CHARS} 码点`,
+  );
   assert.ok(pbIdx.topics.some((t) => t.sectionId === 'collaboration_navigation_and_sleep'));
   const pbSec = MC_PLAYBOOK_PROVIDER.getSection('e', 'collaboration_navigation_and_sleep');
   assert.ok(
@@ -1983,6 +1987,131 @@ await test('9. updateSignBlock 受控告示牌写字原语：正反面、4行/45
   assert.equal(rUnavailable.outcome, 'failure');
   assert.equal(rUnavailable.reason, 'update_sign_unavailable');
   assert.equal(calls.length, 2, '所有校验失败分支不得触发 bot.updateSign');
+});
+
+await test('10. goto_position 已知矿道跨层复用与大高差非破坏首轮防线', async () => {
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b.code]));
+  const runner = new WorkerScriptRunner();
+
+  // 10a. |ΔY| >= 12 时自动调用 api.sense.findMineRoute 依次沿矿道路点前行，且首轮禁 allowDig/allowPlace
+  {
+    let botPos = { x: 0, y: 64, z: 0 };
+    const moveCalls = [];
+    const routeCalls = [];
+    const bridge = {
+      sense: {
+        observe: async () => ({ entities: [], nearbyBlocks: [] }),
+        findPlayer: async () => ({ found: false }),
+        findEntity: async () => ({ found: false }),
+        findBlock: async () => ({ found: false }),
+        findUtilityBlock: async () => ({ found: false }),
+        findMineRoute: async (args) => {
+          routeCalls.push(args);
+          return {
+            found: true,
+            direction: 'down',
+            waypoints: [
+              { x: 10, y: 58, z: 0 },
+              { x: 20, y: 46, z: 0 },
+            ],
+            passage: { label: '火把阶梯矿道', isStairs: true, hasTorches: true },
+          };
+        },
+        vitals: async () => ({ health: 20, food: 20, position: botPos }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          moveCalls.push({
+            pos: { ...args.position },
+            allowDig: args.allowDig === true,
+            allowPlace: args.allowPlace === true,
+          });
+          botPos = { ...args.position };
+          return { ok: true, outcome: 'success' };
+        },
+        follow: async () => ({ ok: true }),
+        lookAt: async () => ({ ok: true }),
+        stepBack: async () => ({ ok: true }),
+        dig: async () => ({ ok: true }),
+        place: async () => ({ ok: true }),
+        equip: async () => ({ ok: true }),
+        stopMove: async () => ({ ok: true }),
+        escapePit: async () => ({ ok: false, outcome: 'failure', reason: 'not_in_pit' }),
+        activateBlock: async () => ({ ok: false }),
+      },
+    };
+
+    const h = runner.start(
+      builtins.get('goto_position'),
+      { x: 24, y: 46, z: 2, allowDig: true, allowPlace: true },
+      bridge,
+    );
+    const res = await h.done;
+    assert.equal(res.status, 'completed');
+    assert.equal(res.output.ok, true);
+    assert.equal(res.output.usedMinePassage, true);
+    assert.equal(routeCalls.length, 1);
+    assert.equal(moveCalls.length, 3, `应依次经两段矿道路点再到终点: ${JSON.stringify(moveCalls)}`);
+    assert.deepEqual(moveCalls[0].pos, { x: 10, y: 58, z: 0 });
+    assert.equal(moveCalls[0].allowDig, false, '矿道段首轮必须禁止随手挖洞');
+    assert.equal(moveCalls[0].allowPlace, false, '矿道段首轮必须禁止随手垫块');
+    assert.deepEqual(moveCalls[1].pos, { x: 20, y: 46, z: 0 });
+    assert.equal(moveCalls[1].allowDig, false);
+    assert.deepEqual(moveCalls[2].pos, { x: 24, y: 46, z: 2 });
+  }
+
+  // 10b. 无已知矿道但 |ΔY| >= 15 且水平<=12 时，即使入参传 allowDig:true，首轮也先走非破坏探路，no_path 后再允许挖
+  {
+    let botPos = { x: 0, y: 64, z: 0 };
+    const attempts = [];
+    const bridge = {
+      sense: {
+        observe: async () => ({ entities: [], nearbyBlocks: [] }),
+        findPlayer: async () => ({ found: false }),
+        findEntity: async () => ({ found: false }),
+        findBlock: async () => ({ found: false }),
+        findUtilityBlock: async () => ({ found: false }),
+        findMineRoute: async () => ({ found: false, reason: 'no_passages_recorded' }),
+        vitals: async () => ({ health: 20, food: 20, position: botPos }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          attempts.push({
+            allowDig: args.allowDig === true,
+            allowPlace: args.allowPlace === true,
+          });
+          if (attempts.length === 1) {
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          }
+          botPos = { ...args.position };
+          return { ok: true, outcome: 'success' };
+        },
+        follow: async () => ({ ok: true }),
+        lookAt: async () => ({ ok: true }),
+        stepBack: async () => ({ ok: true }),
+        dig: async () => ({ ok: true }),
+        place: async () => ({ ok: true }),
+        equip: async () => ({ ok: true }),
+        stopMove: async () => ({ ok: true }),
+        escapePit: async () => ({ ok: false, outcome: 'failure', reason: 'not_in_pit' }),
+        activateBlock: async () => ({ ok: false }),
+      },
+    };
+
+    const h = runner.start(
+      builtins.get('goto_position'),
+      { x: 4, y: 44, z: 3, allowDig: true, allowPlace: true },
+      bridge,
+    );
+    const res = await h.done;
+    assert.equal(res.status, 'completed');
+    assert.equal(res.output.ok, true);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].allowDig, false, '大高差近水平首轮应先禁用 allowDig 避免直接打 1x1 竖井');
+    assert.equal(attempts[0].allowPlace, false);
+    assert.equal(attempts[1].allowDig, true, '首轮 no_path 后第二轮应恢复入参显式 allowDig');
+    assert.equal(attempts[1].allowPlace, true);
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

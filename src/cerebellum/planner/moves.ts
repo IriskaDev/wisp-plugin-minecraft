@@ -43,6 +43,7 @@ import type {
 } from '../types.js';
 import {
   BREAK_ADDITIONAL_PENALTY,
+  BRIDGE_EXTRA_PENALTY,
   CLIFF_RIM_ADJACENT_PENALTY,
   CLIFF_RIM_EXTRA_EDGE_PENALTY,
   DEEP_WATER_HORIZ_PENALTY,
@@ -61,6 +62,7 @@ import {
   PLACE_BLOCK_PENALTY,
   SNEAK_ONE_BLOCK_COST,
   SPRINT_ONE_BLOCK_COST,
+  UPHILL_ASCEND_EXTRA_PENALTY,
   WALK_OFF_BLOCK_COST,
   WALK_ONE_BLOCK_COST,
   WALK_ONE_IN_WATER_COST,
@@ -99,6 +101,33 @@ const HAZARD_NON_PASSABLE_NAMES: ReadonlySet<string> = new Set([
   'cobweb',
   'web',
 ]);
+
+const WATER_DROP_PROBE_MAX_DEPTH = 16;
+
+const NATURAL_HILL_CLIMB_BLOCKS: ReadonlySet<string> = new Set([
+  'grass_block',
+  'dirt',
+  'coarse_dirt',
+  'rooted_dirt',
+  'podzol',
+  'mycelium',
+  'sand',
+  'red_sand',
+  'gravel',
+  'clay',
+  'mud',
+  'snow_block',
+  'moss_block',
+  'netherrack',
+  'terracotta',
+]);
+
+function isNaturalHillClimbFloor(semantics: BlockSemantics): boolean {
+  return (
+    NATURAL_HILL_CLIMB_BLOCKS.has(semantics.name) ||
+    semantics.name.endsWith('_terracotta')
+  );
+}
 
 /** 单步动作展开结果（含该动作执行后的虚拟世界状态）。 */
 export interface GeneratedMoveEdge {
@@ -729,8 +758,9 @@ function countExposedDeepDropEdges(
   minDrop = 3,
 ): number {
   let count = 0;
+  const probeDepth = Math.max(minDrop + 1, WATER_DROP_PROBE_MAX_DEPTH);
   for (const dir of CARDINAL_DIRS) {
-    const res = probeColumnDrop(world, pos.x + dir.dx, pos.y, pos.z + dir.dz, minDrop + 1);
+    const res = probeColumnDrop(world, pos.x + dir.dx, pos.y, pos.z + dir.dz, probeDepth);
     if (res.isHazard || (!res.isWater && res.drop >= minDrop)) {
       count += 1;
     }
@@ -867,14 +897,48 @@ export class MoveGenerator {
     node: BlockPos,
     goal: PathGoal,
     options?: PlannerOptions,
+    isStartNode = false,
   ): readonly GeneratedMoveEdge[] {
     const prevOrigin = this.#originPos;
     this.#originPos = baseBot.entity?.position ?? null;
     try {
-      return this.#generateNeighborsInner(baseBot, world, node, goal, options);
+      return this.#generateNeighborsInner(baseBot, world, node, goal, options, isStartNode);
     } finally {
       this.#originPos = prevOrigin;
     }
+  }
+
+  #findWallBaseMicroLedgeFloor(
+    world: VirtualWorldReader,
+    node: BlockPos,
+  ): BlockSemantics | null {
+    const origin = this.#originPos;
+    if (
+      origin === null ||
+      Math.floor(origin.x) !== node.x ||
+      Math.floor(origin.y) !== node.y ||
+      Math.floor(origin.z) !== node.z
+    ) {
+      return null;
+    }
+    const minCx = Math.floor(origin.x - 0.3);
+    const maxCx = Math.floor(origin.x + 0.3);
+    const minCz = Math.floor(origin.z - 0.3);
+    const maxCz = Math.floor(origin.z + 0.3);
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        if (cx === node.x && cz === node.z) continue;
+        const cb = world.readAt({ x: cx, y: node.y - 1, z: cz });
+        if (
+          cb.block !== null &&
+          isDryStandableFloor(cb.semantics) &&
+          Math.abs(origin.y - (node.y - 1 + cb.semantics.topSurfaceOffset)) <= 0.35
+        ) {
+          return cb.semantics;
+        }
+      }
+    }
+    return null;
   }
 
   #generateNeighborsInner(
@@ -883,6 +947,7 @@ export class MoveGenerator {
     node: BlockPos,
     goal: PathGoal,
     options?: PlannerOptions,
+    isStartNode = false,
   ): readonly GeneratedMoveEdge[] {
     const dimension = resolveDimension(baseBot, options);
     const selfVec: Vec3Like = { x: node.x + 0.5, y: node.y, z: node.z + 0.5 };
@@ -921,7 +986,116 @@ export class MoveGenerator {
       const onTall = isTallStandableSurface(below.semantics);
       const onNonDryFloor = !onTall && isNonDryStandableFloor(below.semantics);
       if (!onTall && !onNonDryFloor) {
-        return [];
+        // 仅允许起点节点从悬空/贴墙微沿（如 IEEE-754 ±0.3 碰撞箱挂在实墙底砖边缘、中心脚下为空气）安全落地或侧步脱困
+        if (
+          !isStartNode ||
+          !isDryPassableCell(feet.semantics) ||
+          !isDryPassableCell(head.semantics)
+        ) {
+          return [];
+        }
+        const maxDrop = Math.max(1, Math.min(8, Math.floor(options?.maxDropDown ?? 3)));
+        if (isDryPassableCell(below.semantics) || isSwimmableWaterCell(below.semantics)) {
+          for (let drop = 1; drop <= maxDrop; drop += 1) {
+            const landPos: BlockPos = { x: node.x, y: node.y - drop, z: node.z };
+            const landFeet = world.readAt(landPos);
+            if (landFeet.block === null || isDangerousCell(landFeet.semantics)) {
+              break;
+            }
+            if (isSwimmableWaterCell(landFeet.semantics)) {
+              if (this.#checkAutonomyAndBlacklist(botView, landPos, dimension, options)) {
+                edges.push({
+                  move: {
+                    kind: 'fall',
+                    from: node,
+                    to: landPos,
+                    waypoint: { x: landPos.x + 0.5, y: landPos.y, z: landPos.z + 0.5 },
+                    cost: WALK_OFF_BLOCK_COST + getFallCost(drop) + getDeepWaterDropPenalty(drop),
+                    inWater: true,
+                    blockOps: [],
+                    allowOvershoot: false,
+                  },
+                  nextWorld: world,
+                });
+              }
+              break;
+            }
+            if (!isDryPassableCell(landFeet.semantics)) {
+              break;
+            }
+            const landBelow = world.readAt({ x: landPos.x, y: landPos.y - 1, z: landPos.z });
+            if (landBelow.block === null) {
+              break;
+            }
+            if (isDangerousCell(landBelow.semantics)) {
+              break;
+            }
+            if (isDryStandableFloor(landBelow.semantics)) {
+              if (this.#checkAutonomyAndBlacklist(botView, landPos, dimension, options)) {
+                const wpY =
+                  landBelow.semantics.topSurfaceOffset < 1
+                    ? landPos.y - 1 + landBelow.semantics.topSurfaceOffset
+                    : landPos.y;
+                edges.push({
+                  move: {
+                    kind: drop === 1 ? 'descend' : 'fall',
+                    from: node,
+                    to: landPos,
+                    waypoint: { x: landPos.x + 0.5, y: wpY, z: landPos.z + 0.5 },
+                    cost: WALK_OFF_BLOCK_COST + getFallCost(drop) + getDryDropPenalty(drop),
+                    inWater: false,
+                    blockOps: [],
+                    allowOvershoot: false,
+                  },
+                  nextWorld: world,
+                });
+              }
+              break;
+            }
+          }
+        }
+        const wallMicroLedgeSem = this.#findWallBaseMicroLedgeFloor(world, node);
+        if (wallMicroLedgeSem !== null) {
+          for (const dir of CARDINAL_DIRS) {
+            this.#tryCardinalTraverseOrDoorOrBridge(
+              botView,
+              world,
+              node,
+              feet.block,
+              feet.semantics,
+              wallMicroLedgeSem,
+              dir,
+              dimension,
+              options,
+              edges,
+            );
+            this.#tryCardinalAscend(
+              botView,
+              world,
+              node,
+              feet.block,
+              feet.semantics,
+              wallMicroLedgeSem,
+              dir,
+              dimension,
+              options,
+              edges,
+            );
+            this.#tryCardinalDescendOrFall(
+              botView,
+              world,
+              node,
+              feet.block,
+              feet.semantics,
+              dir,
+              goal,
+              dimension,
+              options,
+              edges,
+            );
+          }
+        }
+        return filterBlockedEdges(edges, options?.blockedEdges);
       }
       // 站在栅栏/石墙顶等 1.5 格高表面或非干实体地面（水浸半砖/营火/岩浆块）上时，允许离开到达干燥地面
       for (const dir of CARDINAL_DIRS) {
@@ -1625,9 +1799,18 @@ export class MoveGenerator {
 
     const belowAfter = workWorld.readAt({ x: nx, y: node.y - 1, z: nz });
     if (belowAfter.block === null) return;
+    const dstFeetAfter = workWorld.readAt(toPos);
+    const enteringClimbable =
+      dstFeetAfter.block !== null &&
+      dstFeetAfter.semantics.isClimbable &&
+      !isDangerousCell(belowAfter.semantics);
 
-    if (isDryStandableFloor(belowAfter.semantics)) {
-      if (blocksLowCeilingStepUp(workWorld, node, toPos, fromBelowSem, belowAfter.semantics)) {
+    if (isDryStandableFloor(belowAfter.semantics) || enteringClimbable) {
+      if (
+        !fromSem.isClimbable &&
+        !enteringClimbable &&
+        blocksLowCeilingStepUp(workWorld, node, toPos, fromBelowSem, belowAfter.semantics)
+      ) {
         return;
       }
       const soulSand =
@@ -1642,6 +1825,8 @@ export class MoveGenerator {
       const allowOvershoot =
         ops.length === 0 &&
         !fromSem.isDoorLike &&
+        !fromSem.isClimbable &&
+        !enteringClimbable &&
         !belowAfter.semantics.isFarmland &&
         !rim.hasHazard &&
         nFeet.semantics.isAir &&
@@ -1654,7 +1839,7 @@ export class MoveGenerator {
           to: toPos,
           waypoint: {
             x: nx + 0.5,
-            y: resolveLandingY(node.y, belowAfter.semantics),
+            y: enteringClimbable ? node.y : resolveLandingY(node.y, belowAfter.semantics),
             z: nz + 0.5,
           },
           cost: baseCost + farmPenalty + breakCost + rim.penalty,
@@ -1721,7 +1906,7 @@ export class MoveGenerator {
         from: node,
         to: toPos,
         waypoint: { x: nx + 0.5, y: node.y, z: nz + 0.5 },
-        cost: SNEAK_ONE_BLOCK_COST + PLACE_BLOCK_PENALTY + breakCost,
+        cost: SNEAK_ONE_BLOCK_COST + PLACE_BLOCK_PENALTY + BRIDGE_EXTRA_PENALTY + breakCost,
         inWater: false,
         blockOps: ops,
         allowOvershoot: false,
@@ -1852,9 +2037,13 @@ export class MoveGenerator {
     const dstFloor = world.readAt({ x: nx, y: node.y, z: nz });
     if (dstFloor.block === null || !isDryStandableFloor(dstFloor.semantics)) return;
 
-    const heightDiff =
-      node.y + dstFloor.semantics.topSurfaceOffset - (node.y - 1 + fromBelowSem.topSurfaceOffset);
-    if (heightDiff > 1.25) return;
+    if (fromSem.isClimbable) {
+      if (dstFloor.semantics.topSurfaceOffset > 1.25) return;
+    } else {
+      const heightDiff =
+        node.y + dstFloor.semantics.topSurfaceOffset - (node.y - 1 + fromBelowSem.topSurfaceOffset);
+      if (heightDiff > 1.25) return;
+    }
 
     let workWorld = world;
     const ops: PlannedBlockOp[] = [];
@@ -1945,9 +2134,12 @@ export class MoveGenerator {
         },
         ...(doorCenter !== undefined ? { doorCenter } : {}),
         cost:
-          WALK_ONE_BLOCK_COST +
-          JUMP_ONE_BLOCK_COST +
-          JUMP_PENALTY +
+          (fromSem.isClimbable
+            ? LADDER_OR_WATER_UP_COST + WALK_ONE_BLOCK_COST
+            : WALK_ONE_BLOCK_COST +
+              JUMP_ONE_BLOCK_COST +
+              JUMP_PENALTY +
+              (isNaturalHillClimbFloor(dstFloor.semantics) ? UPHILL_ASCEND_EXTRA_PENALTY : 0)) +
           breakCost +
           rim.penalty +
           farmPenalty,
@@ -2149,6 +2341,25 @@ export class MoveGenerator {
           },
           nextWorld: workWorld,
         });
+        return;
+      }
+
+      if (k === 1 && probe.semantics.isClimbable && isDryPassableCell(probe.semantics)) {
+        if (this.#checkAutonomyAndBlacklist(botView, probePos, dimension, options)) {
+          edges.push({
+            move: {
+              kind: 'descend',
+              from: node,
+              to: probePos,
+              waypoint: { x: nx + 0.5, y: probePos.y, z: nz + 0.5 },
+              cost: WALK_OFF_BLOCK_COST + LADDER_DOWN_ONE_COST + breakCost,
+              inWater: false,
+              blockOps: ops,
+              allowOvershoot: false,
+            },
+            nextWorld: workWorld,
+          });
+        }
         return;
       }
 
@@ -2517,8 +2728,8 @@ export class MoveGenerator {
       }
 
       const minY = Math.min(node.y, toPos.y);
-      const flank1Drop = probeColumnDrop(world, node.x + dir.dx, minY, node.z, 4);
-      const flank2Drop = probeColumnDrop(world, node.x, minY, node.z + dir.dz, 4);
+      const flank1Drop = probeColumnDrop(world, node.x + dir.dx, minY, node.z, WATER_DROP_PROBE_MAX_DEPTH);
+      const flank2Drop = probeColumnDrop(world, node.x, minY, node.z + dir.dz, WATER_DROP_PROBE_MAX_DEPTH);
       if (
         flank1Drop.isHazard ||
         flank2Drop.isHazard ||
@@ -2543,7 +2754,10 @@ export class MoveGenerator {
         (dy === 0
           ? Math.SQRT2 * WALK_ONE_BLOCK_COST
           : dy === 1
-            ? Math.SQRT2 * WALK_ONE_BLOCK_COST + JUMP_ONE_BLOCK_COST + JUMP_PENALTY
+            ? Math.SQRT2 * WALK_ONE_BLOCK_COST +
+              JUMP_ONE_BLOCK_COST +
+              JUMP_PENALTY +
+              (isNaturalHillClimbFloor(dstBelow.semantics) ? UPHILL_ASCEND_EXTRA_PENALTY : 0)
             : Math.SQRT2 * WALK_OFF_BLOCK_COST + getFallCost(1)) +
         rim.penalty +
         flankPenalty +
@@ -2593,12 +2807,13 @@ export class MoveGenerator {
     const upHead = world.readAt(ceilPos);
     if (upHead.block === null || isDangerousCell(upHead.semantics)) return;
 
-    // 1. 若当前格为梯子/藤蔓/脚手架，免费攀爬向上
+    // 1. 若当前格为梯子/藤蔓/脚手架，免费攀爬向上（梯子/藤蔓要求上一格仍为可攀爬柱体，脚手架可攀至顶层脚手架正上方的空气格）
     if (fromSem.isClimbable && isDryPassableCell(upHead.semantics)) {
       const upFeet = world.readAt(upPos);
       if (
         upFeet.block !== null &&
         !isDangerousCell(upFeet.semantics) &&
+        (upFeet.semantics.isClimbable || fromSem.name === 'scaffolding') &&
         isDryPassableCell(upFeet.semantics)
       ) {
         edges.push({

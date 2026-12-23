@@ -535,4 +535,138 @@ export class FootingGuard {
 
     return { allowed: true, penaltyMultiplier: 1 };
   }
+
+  /**
+   * 禁止拆空其他非旁观在线玩家或同伴正踩着的脚下方块，避免显式挖矿或寻路破障把队友/主人摔进坑洞。
+   */
+  checkOtherPlayerFootingSupport(
+    bot: McBotLike,
+    targetPos: BlockPos,
+    options: { readonly ignoreDanger?: boolean } = {},
+  ): DigProtectionDecision {
+    if (options.ignoreDanger === true) {
+      return { allowed: true, penaltyMultiplier: 1 };
+    }
+    if (
+      !Number.isFinite(targetPos.x) ||
+      !Number.isFinite(targetPos.y) ||
+      !Number.isFinite(targetPos.z)
+    ) {
+      return { allowed: true, penaltyMultiplier: 1 };
+    }
+
+    const tx = Math.floor(targetPos.x);
+    const ty = Math.floor(targetPos.y);
+    const tz = Math.floor(targetPos.z);
+
+    const readVec3 = (raw: unknown): Vec3Like | null => {
+      if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+      }
+      const x = Reflect.get(raw, 'x');
+      const y = Reflect.get(raw, 'y');
+      const z = Reflect.get(raw, 'z');
+      if (
+        typeof x === 'number' &&
+        Number.isFinite(x) &&
+        typeof y === 'number' &&
+        Number.isFinite(y) &&
+        typeof z === 'number' &&
+        Number.isFinite(z)
+      ) {
+        return { x, y, z };
+      }
+      return null;
+    };
+
+    const isStandingOnTarget = (pPos: Vec3Like): boolean => {
+      if (Math.abs(pPos.x - (tx + 0.5)) > 0.85 || Math.abs(pPos.z - (tz + 0.5)) > 0.85) {
+        return false;
+      }
+      if (pPos.y >= ty + 0.45 && pPos.y <= ty + 1.65) {
+        return true;
+      }
+      return ty === this.resolveSupportLayerY(bot, pPos);
+    };
+
+    const selfNameRaw = Reflect.get(bot as object, 'username');
+    const selfName = typeof selfNameRaw === 'string' ? selfNameRaw.trim().toLowerCase() : '';
+    const selfEntityRaw = bot.entity as object | null | undefined;
+    const selfEntityId =
+      selfEntityRaw !== null && selfEntityRaw !== undefined ? Reflect.get(selfEntityRaw, 'id') : undefined;
+
+    const checkedNames = new Set<string>();
+    const checkedEntityIds = new Set<unknown>();
+    const rawPlayers = Reflect.get(bot as object, 'players');
+    if (rawPlayers !== null && rawPlayers !== undefined && typeof rawPlayers === 'object' && !Array.isArray(rawPlayers)) {
+      for (const [uname, pInfo] of Object.entries(rawPlayers as Record<string, unknown>)) {
+        const lowerName = uname.trim().toLowerCase();
+        checkedNames.add(lowerName);
+        if (lowerName !== '' && lowerName === selfName) continue;
+        if (pInfo === null || pInfo === undefined || typeof pInfo !== 'object') continue;
+        const gamemode = Reflect.get(pInfo, 'gamemode');
+        const pEnt = Reflect.get(pInfo, 'entity');
+        const entGamemode =
+          pEnt !== null && pEnt !== undefined && typeof pEnt === 'object'
+            ? Reflect.get(pEnt, 'gamemode')
+            : undefined;
+        if (
+          gamemode === 3 ||
+          gamemode === 'spectator' ||
+          entGamemode === 3 ||
+          entGamemode === 'spectator'
+        ) {
+          continue;
+        }
+        if (pEnt !== null && pEnt !== undefined && typeof pEnt === 'object') {
+          const eid = Reflect.get(pEnt, 'id');
+          if (eid !== undefined) {
+            checkedEntityIds.add(eid);
+            if (selfEntityId !== undefined && eid === selfEntityId) continue;
+          }
+          const pPos = readVec3(Reflect.get(pEnt, 'position'));
+          if (pPos !== null && isStandingOnTarget(pPos)) {
+            return {
+              allowed: false,
+              reason: 'footing_support',
+              detail: `玩家 ${uname} 正站在目标方块 (${tx},${ty},${tz}) 上方，禁止拆空其脚下支撑`,
+            };
+          }
+        }
+      }
+    }
+
+    const rawEntities = bot.entities;
+    if (rawEntities !== null && rawEntities !== undefined && typeof rawEntities === 'object') {
+      for (const ent of Object.values(rawEntities)) {
+        if (ent === null || ent === undefined || typeof ent !== 'object') continue;
+        const entType = Reflect.get(ent, 'type');
+        if (entType !== 'player') continue;
+        const eid = Reflect.get(ent, 'id');
+        if (eid !== undefined && (checkedEntityIds.has(eid) || (selfEntityId !== undefined && eid === selfEntityId))) {
+          continue;
+        }
+        const entUsernameRaw = Reflect.get(ent, 'username') ?? Reflect.get(ent, 'name');
+        const entUsername = typeof entUsernameRaw === 'string' ? entUsernameRaw.trim() : 'player';
+        const entLower = entUsername.toLowerCase();
+        if (entLower !== '' && (entLower === selfName || checkedNames.has(entLower))) {
+          continue;
+        }
+        const entGamemode = Reflect.get(ent, 'gamemode');
+        if (entGamemode === 3 || entGamemode === 'spectator') {
+          continue;
+        }
+        const pPos = readVec3(Reflect.get(ent, 'position'));
+        if (pPos !== null && isStandingOnTarget(pPos)) {
+          return {
+            allowed: false,
+            reason: 'footing_support',
+            detail: `玩家 ${entUsername} 正站在目标方块 (${tx},${ty},${tz}) 上方，禁止拆空其脚下支撑`,
+          };
+        }
+      }
+    }
+
+    return { allowed: true, penaltyMultiplier: 1 };
+  }
 }

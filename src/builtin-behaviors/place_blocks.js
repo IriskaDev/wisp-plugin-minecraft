@@ -2,13 +2,18 @@ export const meta = {
   name: 'place_blocks',
   description: '方块放置、垫脚、搭桥、筑墙/地面/屋顶与局部修补工具：支持 blocks/positions 坐标列表及 wall/floor/roof/pillar/stairs/bridge/line 辅助原语（复杂成套房屋也可配合 mc_blueprint(op="design") + build_blueprint）。',
   params: {
-    blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?}] 或 {dx,dy,dz}；兼容 blocks="dirt"+positions' },
+    blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?,half?,facing?,axis?,face?,supportSide?}] 或 {dx,dy,dz}；支持单格精确放置上半块/下半块(half:"top"|"bottom")、朝向与依附面；兼容 blocks="dirt"+positions' },
     positions: { type: 'array', description: '坐标列表（blocks 别名）' },
     pattern: { type: 'string', default: '', description: '辅助原语: wall/floor/roof/pillar/stairs/bridge/line' },
     origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
     size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
     itemName: { type: 'string', default: '', description: '方块 ID' },
     material: { type: 'string', default: '', description: '方块 ID（itemName 别名）' },
+    half: { type: 'string', default: '', description: '可选：精确半格位置 top|bottom（上半砖/下半砖、倒/正楼梯、上/下活板门、挂/立灯笼），也可写在 blocks 每项里' },
+    facing: { type: 'string', default: '', description: '可选：方块朝向 north|south|east|west|up|down（楼梯/活板门/漏斗/木桶/熔炉/床等），也可写在 blocks 每项里' },
+    axis: { type: 'string', default: '', description: '可选：原木/柱子/锁链轴向 x|y|z，也可写在 blocks 每项里' },
+    face: { type: 'string', default: '', description: '可选：拉杆/按钮附着面 floor|wall|ceiling，也可写在 blocks 每项里' },
+    supportSide: { type: 'string', default: '', description: '可选：显式指定依附相邻方向方块 below|above|north|south|east|west（缺省自动优先整块实心方块并避开同材质半砖合并），也可写在 blocks 每项里' },
     direction: { type: 'string', default: '', description: 'wall/stairs/bridge 方向: north|south|east|west' },
     length: { type: 'number', description: 'wall/stairs/bridge/line 长度' },
     width: { type: 'number', description: 'stairs/bridge/floor/wall 宽度' },
@@ -24,6 +29,7 @@ export const meta = {
     maxDistance: { type: 'number', default: 4.2, description: '手部距离上限(2.5-4.8)' },
     signText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到正面的文字（最多 4 行、每行最多 45 字符，多行用 \\n 分隔）' },
     backText: { type: 'string', default: '', description: '可选：放置告示牌后顺手写到背面的文字（最多 4 行、每行最多 45 字符）' },
+    keepExactFacing: { type: 'boolean', default: false, description: '可选：放床时设为 true 可禁用贴墙自动校正床头朝向，严格按原坐标与 facing 放置' },
   },
 };
 
@@ -59,10 +65,88 @@ const cleanItem = (v) => {
 };
 const parseSide = (v, def = '') => (typeof v === 'string' ? SIDES[v.trim().toLowerCase()] || def : def);
 const parseOptFacing = (v) => { if (typeof v !== 'string') return ''; const n = v.trim().toLowerCase(); return ['north', 'south', 'east', 'west', 'up', 'down'].includes(n) ? n : ''; };
-const parseOptHalf = (v) => { if (typeof v !== 'string') return ''; const n = v.trim().toLowerCase(); return (n === 'top' || n === 'bottom') ? n : ''; };
+const parseOptHalf = (v) => {
+  if (typeof v !== 'string') return '';
+  const n = v.trim().toLowerCase();
+  if (n === 'top' || n === 'upper' || n === '上' || n === '上半' || n === '上半砖' || n === '上半块') return 'top';
+  if (n === 'bottom' || n === 'lower' || n === '下' || n === '下半' || n === '下半砖' || n === '下半块') return 'bottom';
+  return '';
+};
 const parseOptAxis = (v) => { if (typeof v !== 'string') return ''; const n = v.trim().toLowerCase(); return (n === 'x' || n === 'y' || n === 'z') ? n : ''; };
 const parseOptFace = (v) => { if (typeof v !== 'string') return ''; const n = v.trim().toLowerCase(); return (n === 'floor' || n === 'wall' || n === 'ceiling') ? n : ''; };
+const parseOptSupportSide = (v) => {
+  if (typeof v !== 'string') return '';
+  const n = v.trim().toLowerCase();
+  if (n === 'below' || n === 'down' || n === 'bottom' || n === '下') return 'below';
+  if (n === 'above' || n === 'up' || n === 'top' || n === '上') return 'above';
+  if (n === 'north' || n === 'n' || n === '北') return 'north';
+  if (n === 'south' || n === 's' || n === '南') return 'south';
+  if (n === 'east' || n === 'e' || n === '东') return 'east';
+  if (n === 'west' || n === 'w' || n === '西') return 'west';
+  return '';
+};
 const isSignBlockItem = (v) => { const n = cleanItem(v); return Boolean(n) && (n === 'sign' || n === 'wall_sign' || n.endsWith('_sign') || n.endsWith('_hanging_sign')); };
+const isBedBlockItem = (v) => { const n = cleanItem(v); return n === 'bed' || n.endsWith('_bed'); };
+const BED_OPP = { north: 'south', south: 'north', east: 'west', west: 'east' };
+const BED_PERP = { north: [[1, 0], [-1, 0]], south: [[1, 0], [-1, 0]], east: [[0, 1], [0, -1]], west: [[0, 1], [0, -1]] };
+const NON_WALL_FURN = new Set(['chest', 'trapped_chest', 'barrel', 'ender_chest', 'crafting_table', 'furnace', 'blast_furnace', 'smoker', 'lectern', 'loom', 'stonecutter', 'grindstone', 'cartography_table', 'smithing_table', 'anvil', 'chipped_anvil', 'damaged_anvil', 'composter', 'cauldron', 'enchanting_table', 'brewing_stand']);
+async function resolveSmartBedForBlock(api, target, cur, keepExactFacing) {
+  const expDir = VECS[target.facing] ? target.facing : '';
+  if (keepExactFacing || typeof api.sense.inspectBlock !== 'function') {
+    const v = VECS[expDir];
+    return { pos: { x: target.x, y: target.y, z: target.z }, facing: target.facing || '', head: v ? { x: target.x + v[0], y: target.y, z: target.z + v[1] } : null };
+  }
+  const cache = new Map();
+  let anyFound = false;
+  const probe = async (x, y, z) => {
+    const k = `${x},${y},${z}`;
+    if (cache.has(k)) return cache.get(k);
+    if (api.aborted) return null;
+    try { const r = await api.sense.inspectBlock({ position: { x, y, z } }); if (r?.found) anyFound = true; cache.set(k, r ?? null); return r ?? null; }
+    catch { cache.set(k, null); return null; }
+  };
+  const isAir = (b) => Boolean(b && b.found === true && (b.boundingBox === 'empty' || NON_SOLID.has(cleanItem(b.name)) || isClearableFoliage(cleanItem(b.name))));
+  const isFloor = (b) => Boolean(b && b.found === true && b.boundingBox === 'block');
+  const isWallBlk = (b) => {
+    if (!b || b.found !== true || b.boundingBox !== 'block') return false;
+    const bn = cleanItem(b.name);
+    if (!bn || isBedBlockItem(bn) || NON_WALL_FURN.has(bn)) return false;
+    return !bn.endsWith('_door') && !bn.endsWith('_trapdoor') && !bn.endsWith('_fence_gate') && !bn.endsWith('_carpet') && !bn.endsWith('_slab') && !bn.endsWith('_stairs') && !bn.endsWith('_fence');
+  };
+  const isWall = async (x, y, z) => isWallBlk(await probe(x, y, z)) && isWallBlk(await probe(x, y + 1, z));
+  const isFree = async (x, y, z) => isAir(await probe(x, y, z)) && isFloor(await probe(x, y - 1, z));
+  const pos = { x: target.x, y: target.y, z: target.z };
+  if (!(await isFree(pos.x, pos.y, pos.z)) || !anyFound) {
+    const v = VECS[expDir];
+    return { pos, facing: target.facing || '', head: v ? { x: pos.x + v[0], y: pos.y, z: pos.z + v[1] } : null };
+  }
+  if (expDir) {
+    const [dx, dz] = VECS[expDir];
+    if ((await isWall(pos.x + dx, pos.y, pos.z + dz)) && (await isFree(pos.x - dx, pos.y, pos.z - dz))) {
+      return { pos: { x: pos.x - dx, y: pos.y, z: pos.z - dz }, facing: expDir, head: pos };
+    }
+    if ((await isWall(pos.x - dx, pos.y, pos.z - dz)) && (await isFree(pos.x + dx, pos.y, pos.z + dz)) && !(await isWall(pos.x + 2 * dx, pos.y, pos.z + 2 * dz))) {
+      return { pos: { x: pos.x + dx, y: pos.y, z: pos.z + dz }, facing: BED_OPP[expDir], head: pos };
+    }
+    return { pos, facing: expDir, head: { x: pos.x + dx, y: pos.y, z: pos.z + dz } };
+  }
+  let best = null;
+  for (const d of ['north', 'south', 'east', 'west']) {
+    const [dx, dz] = VECS[d];
+    for (const pair of [{ foot: pos, head: { x: pos.x + dx, y: pos.y, z: pos.z + dz }, atPos: true }, { foot: { x: pos.x - dx, y: pos.y, z: pos.z - dz }, head: pos, atPos: false }]) {
+      const other = pair.atPos ? pair.head : pair.foot;
+      if (!(await isFree(other.x, other.y, other.z))) continue;
+      const hw = await isWall(pair.head.x + dx, pair.head.y, pair.head.z + dz);
+      const fw = await isWall(pair.foot.x - dx, pair.foot.y, pair.foot.z - dz);
+      let sw = false;
+      for (const [px, pz] of BED_PERP[d]) if (await isWall(pair.head.x + px, pair.head.y, pair.head.z + pz)) { sw = true; break; }
+      let sc = (hw ? 100 : 0) + (fw && !hw ? -80 : 0) + (sw ? 12 : 0) + (pair.atPos ? 2 : 0);
+      if (cur && ((pair.head.x - pair.foot.x) * (pair.foot.x + 0.5 - cur.x) + (pair.head.z - pair.foot.z) * (pair.foot.z + 0.5 - cur.z)) > 0) sc += 5;
+      if (!best || sc > best.sc) best = { pos: pair.foot, facing: d, head: pair.head, sc };
+    }
+  }
+  return best ? { pos: best.pos, facing: best.facing, head: best.head } : { pos, facing: target.facing || '', head: null };
+}
 const isWallVariantMatch = (existing, target) => {
   if (!existing || !target) return false;
   if (existing === target) return true;
@@ -244,7 +328,7 @@ export async function run(api, params) {
   const hasPat = Boolean((typeof p.pattern === 'string' && p.pattern.trim()) || (typeof p.mode === 'string' && p.mode.trim()) || (typeof p.shape === 'string' && p.shape.trim()) || (typeof p.type === 'string' && p.type.trim()) || p.line);
 
   if (rawList) {
-    const defFacing = parseOptFacing(p.facing), defHalf = parseOptHalf(p.half), defAxis = parseOptAxis(p.axis), defFace = parseOptFace(p.face);
+    const defFacing = parseOptFacing(p.facing), defHalf = parseOptHalf(p.half), defAxis = parseOptAxis(p.axis), defFace = parseOptFace(p.face), defSupportSide = parseOptSupportSide(p.supportSide ?? p.against);
     const defSignText = pickNonEmptySignText(p.signText !== undefined ? p.signText : p.text);
     const defBackText = pickNonEmptySignText(p.backText);
     const defBack = p.back === true;
@@ -252,19 +336,19 @@ export async function run(api, params) {
       if (!b || typeof b !== 'object') continue;
       if (Array.isArray(b)) {
         const c = parseCoord(b);
-        if (c) targets.push({ ...c, itemName: defItem, role: 'explicit', ...(defFacing ? { facing: defFacing } : {}), ...(defHalf ? { half: defHalf } : {}), ...(defAxis ? { axis: defAxis } : {}), ...(defFace ? { face: defFace } : {}), ...(defSignText !== undefined ? { signText: defSignText } : {}), ...(defBackText !== undefined ? { backText: defBackText } : {}), ...(defBack ? { signBack: true } : {}) });
+        if (c) targets.push({ ...c, itemName: defItem, role: 'explicit', ...(defFacing ? { facing: defFacing } : {}), ...(defHalf ? { half: defHalf } : {}), ...(defAxis ? { axis: defAxis } : {}), ...(defFace ? { face: defFace } : {}), ...(defSupportSide ? { supportSide: defSupportSide } : {}), ...(defSignText !== undefined ? { signText: defSignText } : {}), ...(defBackText !== undefined ? { backText: defBackText } : {}), ...(defBack ? { signBack: true } : {}) });
         continue;
       }
       const po = b.position && typeof b.position === 'object' ? b.position : b, rel = !Array.isArray(po) && !Number.isFinite(Number(po.x)) && (Number.isFinite(Number(b.dx)) || Number.isFinite(Number(b.dy)) || Number.isFinite(Number(b.dz)));
       const coord = rel && selfPos ? { x: Math.floor(selfPos.x) + Number(b.dx ?? 0), y: Math.floor(selfPos.y) + Number(b.dy ?? 0), z: Math.floor(selfPos.z) + Number(b.dz ?? 0) } : parseCoord(b);
       if (!coord) continue;
       const bItem = [b.itemName, b.block, b.blockName, b.blockType, b.name, b.type, b.item, b.material, defItem].map(cleanItem).find(Boolean) ?? '';
-      const bFacing = parseOptFacing(b.facing ?? p.facing), bHalf = parseOptHalf(b.half ?? p.half), bAxis = parseOptAxis(b.axis ?? p.axis), bFace = parseOptFace(b.face ?? p.face);
+      const bFacing = parseOptFacing(b.facing ?? p.facing), bHalf = parseOptHalf(b.half ?? p.half), bAxis = parseOptAxis(b.axis ?? p.axis), bFace = parseOptFace(b.face ?? p.face), bSupportSide = parseOptSupportSide(b.supportSide ?? b.against ?? p.supportSide ?? p.against);
       const bSignRaw = b.signText !== undefined ? b.signText : (b.text !== undefined ? b.text : (p.signText !== undefined ? p.signText : p.text));
       const bSignText = pickNonEmptySignText(bSignRaw);
       const bBackText = pickNonEmptySignText(b.backText !== undefined ? b.backText : p.backText);
       const bSignBack = b.back !== undefined ? b.back === true : defBack;
-      targets.push({ x: Math.floor(coord.x), y: Math.floor(coord.y), z: Math.floor(coord.z), itemName: bItem, role: 'explicit', ...(bFacing ? { facing: bFacing } : {}), ...(bHalf ? { half: bHalf } : {}), ...(bAxis ? { axis: bAxis } : {}), ...(bFace ? { face: bFace } : {}), ...(bSignText !== undefined ? { signText: bSignText } : {}), ...(bBackText !== undefined ? { backText: bBackText } : {}), ...(bSignBack ? { signBack: true } : {}) });
+      targets.push({ x: Math.floor(coord.x), y: Math.floor(coord.y), z: Math.floor(coord.z), itemName: bItem, role: 'explicit', ...(bFacing ? { facing: bFacing } : {}), ...(bHalf ? { half: bHalf } : {}), ...(bAxis ? { axis: bAxis } : {}), ...(bFace ? { face: bFace } : {}), ...(bSupportSide ? { supportSide: bSupportSide } : {}), ...(bSignText !== undefined ? { signText: bSignText } : {}), ...(bBackText !== undefined ? { backText: bBackText } : {}), ...(bSignBack ? { signBack: true } : {}) });
     }
   } else if (hasPat) {
     plan = buildPatternPlan(p, selfPos, defItem);
@@ -278,11 +362,11 @@ export async function run(api, params) {
     }
     targets.push(...plan.targets);
   } else if (Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)) && Number.isFinite(Number(p.z))) {
-    const tFacing = parseOptFacing(p.facing), tHalf = parseOptHalf(p.half), tAxis = parseOptAxis(p.axis), tFace = parseOptFace(p.face);
+    const tFacing = parseOptFacing(p.facing), tHalf = parseOptHalf(p.half), tAxis = parseOptAxis(p.axis), tFace = parseOptFace(p.face), tSupportSide = parseOptSupportSide(p.supportSide ?? p.against);
     const tSignText = pickNonEmptySignText(p.signText !== undefined ? p.signText : p.text);
     const tBackText = pickNonEmptySignText(p.backText);
     const tSignBack = p.back === true;
-    targets.push({ x: Math.floor(Number(p.x)), y: Math.floor(Number(p.y)), z: Math.floor(Number(p.z)), itemName: defItem, role: 'explicit', ...(tFacing ? { facing: tFacing } : {}), ...(tHalf ? { half: tHalf } : {}), ...(tAxis ? { axis: tAxis } : {}), ...(tFace ? { face: tFace } : {}), ...(tSignText !== undefined ? { signText: tSignText } : {}), ...(tBackText !== undefined ? { backText: tBackText } : {}), ...(tSignBack ? { signBack: true } : {}) });
+    targets.push({ x: Math.floor(Number(p.x)), y: Math.floor(Number(p.y)), z: Math.floor(Number(p.z)), itemName: defItem, role: 'explicit', ...(tFacing ? { facing: tFacing } : {}), ...(tHalf ? { half: tHalf } : {}), ...(tAxis ? { axis: tAxis } : {}), ...(tFace ? { face: tFace } : {}), ...(tSupportSide ? { supportSide: tSupportSide } : {}), ...(tSignText !== undefined ? { signText: tSignText } : {}), ...(tBackText !== undefined ? { backText: tBackText } : {}), ...(tSignBack ? { signBack: true } : {}) });
   }
   if (targets.length === 0) return { ok: false, outcome: 'failure', reason: 'invalid_position', detail: '未提供有效放置坐标 blocks / positions / pattern' };
 
@@ -342,27 +426,47 @@ export async function run(api, params) {
         cur = (await getV(api))?.position ?? cur;
       }
 
+      let placePos = { x: t.x, y: t.y, z: t.z };
+      let placeFacing = t.facing || '';
+      if (isBedBlockItem(t.itemName)) {
+        const smartB = await resolveSmartBedForBlock(api, t, cur, p.keepExactFacing === true);
+        if (api.aborted) return null;
+        placePos = smartB.pos;
+        placeFacing = smartB.facing;
+        if (cur && (overlapsSelf(cur, placePos) || (smartB.head && overlapsSelf(cur, smartB.head))) && typeof api.actions.moveNear === 'function') {
+          const excl = smartB.head ? [placePos, smartB.head] : [placePos];
+          const sp = typeof api.sense.findSafeSpot === 'function'
+            ? await api.sense.findSafeSpot({ around: placePos, minRadius: 1.5, maxRadius: 3.5, avoidSelfRadius: 0, maxYDelta: 1, requireAirFeet: true, excludePositions: excl })
+            : null;
+          if (sp?.found && sp.position) {
+            await mNear(api, sp.position, 0.7, 4000);
+            if (api.aborted) return null;
+            cur = (await getV(api))?.position ?? cur;
+          }
+        }
+      }
       const orientOpts = {
-        ...(t.facing ? { facing: t.facing } : {}),
+        ...(placeFacing ? { facing: placeFacing } : {}),
         ...(t.half ? { half: t.half } : {}),
         ...(t.axis ? { axis: t.axis } : {}),
         ...(t.face ? { face: t.face } : {}),
+        ...(t.supportSide ? { supportSide: t.supportSide } : {}),
       };
-      let res = await api.actions.place({ position: { x: t.x, y: t.y, z: t.z }, ...(t.itemName ? { itemName: t.itemName } : {}), ...orientOpts });
+      let res = await api.actions.place({ position: placePos, ...(t.itemName ? { itemName: t.itemName } : {}), ...orientOpts });
       if (api.aborted) return null;
       for (let clearTry = 0; !isOk(res) && clearTry < 2 && typeof api.actions.dig === 'function'; clearTry++) {
         const ex = occupiedName(res);
         const exAbove = doorAboveOccupiedName(res);
         const digPos = ex && isClearableFoliage(ex)
-          ? { x: t.x, y: t.y, z: t.z }
+          ? { x: placePos.x, y: placePos.y, z: placePos.z }
           : exAbove && isClearableFoliage(exAbove)
-            ? { x: t.x, y: t.y + 1, z: t.z }
+            ? { x: placePos.x, y: placePos.y + 1, z: placePos.z }
             : null;
         if (!digPos) break;
         const dr = await api.actions.dig({ position: digPos, autoEquipTool: false });
         if (api.aborted) return null;
         if (!isOk(dr)) break;
-        res = await api.actions.place({ position: { x: t.x, y: t.y, z: t.z }, ...(t.itemName ? { itemName: t.itemName } : {}), ...orientOpts });
+        res = await api.actions.place({ position: placePos, ...(t.itemName ? { itemName: t.itemName } : {}), ...orientOpts });
         if (api.aborted) return null;
       }
       if (!isOk(res)) {

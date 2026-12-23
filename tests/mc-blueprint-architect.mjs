@@ -6,10 +6,13 @@ import { compileSchema, validateValue } from '@wisp/plugin-api';
 import {
   BEHAVIOR_API_REFERENCE,
   BehaviorScriptStore,
+  BlueprintCoBuildCoordinator,
   BlueprintStore,
   CharacterRuntime,
   MC_BLUEPRINT_LOOP_KIND,
   MC_BLUEPRINT_TOOL_NAMES,
+  MC_PLUGIN_CONFIG_SCHEMA,
+  DEFAULT_BLUEPRINT_REASONING_EFFORT,
   MAX_BLUEPRINT_BLOCKS,
   MAX_BLUEPRINT_RESERVED_AIR,
   MAX_CONCURRENT_BLUEPRINT_DESIGNS_PER_ENTITY,
@@ -28,6 +31,7 @@ import {
   normalizeMcBlockName,
   registerMcBlueprintArchitect,
   resolveEffectiveAxis,
+  resolveMcPluginConfig,
   runBlueprintDraftJs,
   sampleBlueprintTerrain,
   validateBlueprintDraft,
@@ -36,9 +40,14 @@ import {
 import { EventEmitter } from 'node:events';
 import { McNarrativeTracker } from '../dist/perception/narrative.js';
 import { McReflexChannels } from '../dist/reflex/channels.js';
-import { resolveEffectiveAcceptGroup } from '../dist/runtime/blueprint-store.js';
+import {
+  adoptLiveWorldIntoBlueprint,
+  resolveEffectiveAcceptGroup,
+} from '../dist/runtime/blueprint-store.js';
+import { renderBlueprintQuadPreview } from '../dist/runtime/blueprint-preview-renderer.js';
+import { sampleLocalGeometry, formatLocalGeometryViewLine } from '../dist/perception/local-geometry.js';
 import { AStarPlanner } from '../dist/cerebellum/index.js';
-import { placeBlock } from '../dist/primitives/world.js';
+import { digBlock, placeBlock } from '../dist/primitives/world.js';
 import { run as runDigBlocksBehavior } from '../dist/builtin-behaviors/dig_blocks.js';
 import { run as runBuildBlueprintBehavior } from '../dist/builtin-behaviors/build_blueprint.js';
 import { run as runPlaceUtilityBehavior } from '../dist/builtin-behaviors/place_utility.js';
@@ -1270,7 +1279,7 @@ await test('13. 蓝图子Agent LoopSpec、无墙钟退让重试、mc_blueprint s
 
     await runEntered;
     assert.ok(capturedSpec, 'runOnce must receive LoopSpec');
-    assert.equal(capturedSpec.maxStepsPerTurn, 16);
+    assert.equal(capturedSpec.maxStepsPerTurn, 24);
     assert.equal(capturedSpec.timeoutMs, null);
     assert.equal(capturedSpec.streamIdleTimeoutMs, 180_000);
     assert.equal(capturedSpec.captureReasoning, true);
@@ -1714,7 +1723,7 @@ await test('16. 旱地农田降级 warning、水池防漏/塌坑 missingSupport�
       cottageBlocks.push({ x, y: 77, z, itemName: 'oak_planks' }); // 故意省略 roof role
     }
   }
-  cottageBlocks.push({ x: -1, y: 74, z: 1, itemName: 'white_bed', facing: 'east' });
+  cottageBlocks.push({ x: 0, y: 74, z: 1, itemName: 'white_bed', facing: 'west' });
   cottageBlocks.push({ x: 1, y: 74, z: 1, itemName: 'crafting_table' });
   cottageBlocks.push({ x: 1, y: 74, z: 0, itemName: 'furnace' });
   cottageBlocks.push({ x: 1, y: 74, z: -1, itemName: 'chest' });
@@ -1747,11 +1756,11 @@ await test('16. 旱地农田降级 warning、水池防漏/塌坑 missingSupport�
   };
   for (const b of legacyCottage.blocks) cwMap.set(`${b.x},${b.y},${b.z}`, makeBlock(b.itemName, b.x, b.y, b.z));
   cwMap.set('0,75,-2', makeBlock('oak_door', 0, 75, -2));
-  cwMap.set('0,74,1', makeBlock('white_bed', 0, 74, 1)); // 床头第二格
+  cwMap.set('-1,74,1', makeBlock('white_bed', -1, 74, 1)); // 床头第二格
   cwMap.set('0,75,-3', makeBlock('oak_planks', 0, 75, -3)); // 1:1 挑檐木板堵正门头格
   const blockedDoorRep = verifyBlueprintIntegrity(makeTerrainBot(cwMap), legacyCottage);
   assert.equal(blockedDoorRep.blockedAir.some((a) => a.x === 0 && a.y === 75 && a.z === -3), true, '旧蓝图也能查出正门头格堵门木板');
-  assert.equal(blockedDoorRep.blockedAir.some((a) => a.x === 0 && a.y === 74 && a.z === 1), false, '旧蓝图床头格应豁免');
+  assert.equal(blockedDoorRep.blockedAir.some((a) => a.x === -1 && a.y === 74 && a.z === 1), false, '旧蓝图床头格应豁免');
   const legacyInt = inspectBlueprintInterior(makeTerrainBot(cwMap), legacyCottage);
   assert.equal(legacyInt.hasInterior, true, '省略 roof role 的封闭小屋 inspect_interior 不得报 no_enclosed_interior');
 
@@ -3064,8 +3073,8 @@ await test('21. 蓝图木料按明度色系匹配并禁止跨色系静默混拼�
 });
 
 await test('24. 批 4 松绑：允许 lava/fire/soul_fire 蓝图、furnishing 支承火把、allowOpenWater、allowAnyWoodTone 与 2000 块容量', async () => {
-  assert.equal(MAX_BLUEPRINT_BLOCKS, 2000);
-  assert.equal(MAX_BLUEPRINT_RESERVED_AIR, 1024);
+  assert.equal(MAX_BLUEPRINT_BLOCKS, 0);
+  assert.equal(MAX_BLUEPRINT_RESERVED_AIR, 0);
 
   // 24a. lava / fire / soul_fire 不再被 UNPLACEABLE_OR_FORBIDDEN_ITEMS 禁止，且 furnishing 非玻璃非半砖实心块可支承火把
   const fireWorld = new Map([
@@ -3256,6 +3265,1261 @@ await test('25. build_blueprint 未完工返回最多 8 格缺/错块坐标样�
   assert.equal(okRes.ok, true);
   assert.equal(okRes.missingSamples, undefined);
   assert.equal(okRes.wrongSamples, undefined);
+});
+
+await test('26. 离线 3D 四宫格预览 + 禁静默 oak_planks + 搓衣板/蛋糕顶拦截 + 共建保护/adopt_live + 无污染 renovate', async () => {
+  // 26a. 离线 3D 四宫格渲染与正交立面 ASCII（真楼梯台阶区分正装与反装）
+  const makeTestCabin = (invertRoof) => {
+    const blocks = [];
+    for (let x = 0; x <= 6; x += 1) {
+      for (let z = 0; z <= 6; z += 1) {
+        const edge = x === 0 || x === 6 || z === 0 || z === 6;
+        blocks.push({ x, y: 64, z, role: edge ? 'foundation' : 'floor', itemName: edge ? 'cobblestone' : 'birch_planks' });
+        if (edge) {
+          const isCorner = (x === 0 || x === 6) && (z === 0 || z === 6);
+          for (let y = 65; y <= 67; y += 1) {
+            if (x === 3 && z === 6 && y <= 66) continue;
+            if (!isCorner && y === 66 && (x === 0 || x === 6) && z === 3) {
+              blocks.push({ x, y, z, role: 'window', itemName: 'glass_pane' });
+            } else {
+              blocks.push({ x, y, z, role: 'wall', itemName: isCorner ? 'oak_log' : 'birch_planks', ...(isCorner ? { axis: 'y' } : {}) });
+            }
+          }
+        }
+      }
+    }
+    blocks.push({ x: 3, y: 65, z: 6, role: 'door', itemName: 'oak_door', facing: 'south' });
+    // 严格逐层内收人字坡顶（檐口 y=67 x=-1/7 贴外墙, y=68 x=0/6 坐墙顶, y=69 x=1/5, y=70 x=2/4 + x=3 半砖脊）+ 前后山墙三角封顶
+    for (const gz of [0, 6]) {
+      for (let gx = 1; gx <= 5; gx += 1) blocks.push({ x: gx, y: 68, z: gz, role: 'wall', itemName: 'birch_planks' });
+      for (let gx = 2; gx <= 4; gx += 1) blocks.push({ x: gx, y: 69, z: gz, role: 'wall', itemName: 'birch_planks' });
+      blocks.push({ x: 3, y: 70, z: gz, role: 'wall', itemName: 'birch_planks' });
+    }
+    for (let z = -1; z <= 7; z += 1) {
+      const westDir = invertRoof ? 'west' : 'east';
+      const eastDir = invertRoof ? 'east' : 'west';
+      blocks.push({ x: -1, y: 67, z, role: 'roof', itemName: 'spruce_stairs', facing: westDir, half: 'bottom' });
+      blocks.push({ x: 7, y: 67, z, role: 'roof', itemName: 'spruce_stairs', facing: eastDir, half: 'bottom' });
+      blocks.push({ x: 0, y: 68, z, role: 'roof', itemName: 'spruce_stairs', facing: westDir, half: 'bottom' });
+      blocks.push({ x: 6, y: 68, z, role: 'roof', itemName: 'spruce_stairs', facing: eastDir, half: 'bottom' });
+      blocks.push({ x: 1, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: westDir, half: 'bottom' });
+      blocks.push({ x: 5, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: eastDir, half: 'bottom' });
+      blocks.push({ x: 2, y: 70, z, role: 'roof', itemName: 'spruce_stairs', facing: westDir, half: 'bottom' });
+      blocks.push({ x: 4, y: 70, z, role: 'roof', itemName: 'spruce_stairs', facing: eastDir, half: 'bottom' });
+      blocks.push({ x: 3, y: 71, z, role: 'roof', itemName: 'spruce_slab', half: 'bottom' });
+    }
+    return blocks;
+  };
+
+  const goodVal = validateBlueprintDraft({
+    id: 'pretty_cabin',
+    worldKey: 'w26',
+    label: '精装木石小屋',
+    blocks: makeTestCabin(false),
+    reservedAir: [{ x: 3, y: 65, z: 3, reason: 'interior' }, { x: 2, y: 65, z: 2, reason: 'interior' }],
+  });
+  assert.equal(goodVal.ok, true, `标准真坡顶小屋应通过校验: ${JSON.stringify(goodVal)}`);
+  const preview = renderBlueprintQuadPreview(goodVal.spec);
+  const pngBytes = Buffer.from(preview.pngBase64, 'base64');
+  assert.equal(preview.width, 768);
+  assert.equal(preview.height, 576);
+  assert.deepEqual([...pngBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], '必须生成合法 PNG 头');
+  assert.ok(pngBytes.length > 2_000, `3D 四宫格 PNG 应包含有效像素内容, got ${pngBytes.length}`);
+  assert.ok(preview.elevationAscii.includes('/') && preview.elevationAscii.includes('\\'), `立面 ASCII 应呈现斜坡: ${preview.elevationAscii}`);
+
+  // 26b. name 别名兼容 + 缺 itemName 拒回退 oak_planks + 搓衣板坡面拦截 + 实心蛋糕顶拦截
+  const nameAliasVal = validateBlueprintDraft({
+    id: 'name_alias_test',
+    worldKey: 'w26',
+    blocks: [
+      { x: 0, y: 64, z: 0, role: 'foundation', name: 'cobblestone' },
+      { x: 1, y: 64, z: 0, role: 'roof', name: 'spruce_stairs', facing: 'east', half: 'bottom' },
+    ],
+  });
+  assert.equal(nameAliasVal.ok, true, `name 字段别名必须生效: ${JSON.stringify(nameAliasVal)}`);
+  assert.equal(nameAliasVal.spec.blocks[0].itemName, 'cobblestone');
+  assert.equal(nameAliasVal.spec.blocks[1].itemName, 'spruce_stairs');
+
+  const missingMatVal = validateBlueprintDraft({
+    id: 'missing_mat_test',
+    worldKey: 'w26',
+    blocks: [{ x: 0, y: 64, z: 0, role: 'wall' }],
+  });
+  assert.equal(missingMatVal.ok, false, '缺少 itemName 严禁静默兜底为 oak_planks');
+  assert.ok(missingMatVal.errors.some((e) => e.includes('缺少有效方块材质名')));
+
+  // 上层坡面同高度并排双列同向楼梯（搓衣板）必须硬拦截
+  const corrugatedBlocks = [];
+  for (let z = 0; z < 4; z += 1) {
+    corrugatedBlocks.push({ x: 0, y: 68, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' });
+    corrugatedBlocks.push({ x: 6, y: 68, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' });
+    // Y=69（> minY=68）并排双列同向楼梯！
+    corrugatedBlocks.push({ x: 1, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' });
+    corrugatedBlocks.push({ x: 2, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' });
+    corrugatedBlocks.push({ x: 4, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' });
+    corrugatedBlocks.push({ x: 5, y: 69, z, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' });
+  }
+  const corrugatedVal = validateBlueprintDraft({ id: 'corrugated_roof', worldKey: 'w26', blocks: corrugatedBlocks });
+  assert.equal(corrugatedVal.ok, false, '上层同高度双列同向搓衣板楼梯必须硬拦截');
+  assert.ok(corrugatedVal.errors.some((e) => e.includes('搓衣板')));
+
+  // 跨多层全实心木板蛋糕屋顶必须硬拦截
+  const cakeRoofBlocks = [];
+  for (let x = 0; x < 5; x += 1) {
+    for (let z = 0; z < 5; z += 1) {
+      cakeRoofBlocks.push({ x, y: 74, z, role: 'roof', itemName: 'oak_planks' });
+      if (x >= 1 && x <= 3 && z >= 1 && z <= 3) {
+        cakeRoofBlocks.push({ x, y: 75, z, role: 'roof', itemName: 'oak_planks' });
+      }
+    }
+  }
+  const cakeVal = validateBlueprintDraft({ id: 'cake_roof', worldKey: 'w26', blocks: cakeRoofBlocks });
+  assert.equal(cakeVal.ok, false, '跨多层实心方块蛋糕屋顶必须硬拦截');
+  assert.ok(cakeVal.errors.some((e) => e.includes('蛋糕')));
+
+  // 26c. 共建保护：主人替换建材、屋内加烟熏炉、近距敲洞（非爆炸）全部记入 playerModified 不被破坏；爆炸后恢复自动修补；adopt_live 一键吸收
+  const worldMap = new Map();
+  for (const b of goodVal.spec.blocks) {
+    worldMap.set(`${b.x},${b.y},${b.z}`, {
+      name: b.itemName,
+      position: { x: b.x, y: b.y, z: b.z },
+      _properties: {
+        ...(b.facing ? { facing: b.facing } : {}),
+        ...(b.half ? { half: b.half } : {}),
+        ...(b.axis ? { axis: b.axis } : {}),
+      },
+      getProperties() {
+        return this._properties;
+      },
+    });
+  }
+  // 地面支撑
+  for (let x = -1; x <= 7; x += 1) {
+    for (let z = -1; z <= 7; z += 1) {
+      worldMap.set(`${x},63,${z}`, { name: 'grass_block', position: { x, y: 63, z }, getProperties: () => ({}) });
+    }
+  }
+  // 主人改造 1：把 (1,65,0) 的白桦墙换成石砖 stone_bricks
+  worldMap.set('1,65,0', { name: 'stone_bricks', position: { x: 1, y: 65, z: 0 }, getProperties: () => ({}) });
+  // 主人改造 2：在室内 reservedAir (3,65,3) 放了一台烟熏炉 smoker
+  worldMap.set('3,65,3', { name: 'smoker', position: { x: 3, y: 65, z: 3 }, getProperties: () => ({ facing: 'south' }) });
+  // 机器人自己的残留脚手架：在 reservedAir (2,65,2) 留了一块自放圆石 cobblestone
+  worldMap.set('2,65,2', { name: 'cobblestone', position: { x: 2, y: 65, z: 2 }, getProperties: () => ({}) });
+  // 主人改造 3：亲手敲掉 (2,66,0) 开窗洞（变空气，且在 playerTouched 账本里）
+  worldMap.delete('2,66,0');
+
+  const coopBot = {
+    entity: { position: { x: 3, y: 65, z: 3 } },
+    blockAt(v) {
+      const k = `${Math.floor(v.x)},${Math.floor(v.y)},${Math.floor(v.z)}`;
+      return worldMap.get(k) ?? { name: 'air', position: { x: Math.floor(v.x), y: Math.floor(v.y), z: Math.floor(v.z) }, getProperties: () => ({}) };
+    },
+  };
+  const touched = new Map([
+    ['2,66,0', { action: 'removed', blockName: 'birch_planks', byPlayer: 'IriskaDev', atMs: 1000 }],
+  ]);
+  const coopVerifyOpts = {
+    isSelfPlaced: (pos, actual) => {
+      const k = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+      if (k === '2,65,2' && actual === 'cobblestone') return true;
+      if (k === '1,65,0' || k === '3,65,3') return false;
+      return true;
+    },
+    isPlayerTouched: (pos) => touched.get(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`) ?? null,
+  };
+
+  const coopRep = verifyBlueprintIntegrity(coopBot, goodVal.spec, new Map(), undefined, coopVerifyOpts);
+  assert.equal(coopRep.wrongBlocks.length, 0, `主人换的石砖墙不应计入 wrongBlocks: ${JSON.stringify(coopRep.wrongBlocks)}`);
+  assert.equal(coopRep.missing.length, 0, `主人手敲的窗洞不应计入 missing: ${JSON.stringify(coopRep.missing)}`);
+  assert.equal(coopRep.blockedAir.length, 1, '只有机器人自己的圆石脚手架应进入 blockedAir');
+  assert.equal(coopRep.blockedAir[0].actual, 'cobblestone');
+  assert.equal(coopRep.playerModified?.length, 3, `应准确识别 3 处主人改动(换墙+加烟熏炉+手敲窗洞): ${JSON.stringify(coopRep.playerModified)}`);
+
+  // 模拟苦力怕爆炸清除 touched 标记 -> 缺口立刻恢复为 missing 自动修补
+  touched.delete('2,66,0');
+  const afterBlastRep = verifyBlueprintIntegrity(coopBot, goodVal.spec, new Map(), undefined, coopVerifyOpts);
+  assert.equal(afterBlastRep.missing.length, 1, '爆炸清除标记后缺口必须恢复为 missing 自动修补');
+
+  // 重新恢复主人手敲标记并调用 adoptLiveWorldIntoBlueprint 吸收全部 3 处实景改动
+  touched.set('2,66,0', { action: 'removed', blockName: 'birch_planks', byPlayer: 'IriskaDev', atMs: 2000 });
+  const adopted = adoptLiveWorldIntoBlueprint(coopBot, goodVal.spec, coopVerifyOpts);
+  assert.equal(adopted.ok, true, `adoptLiveWorldIntoBlueprint 应成功: ${JSON.stringify(adopted)}`);
+  assert.equal(adopted.adoptedReplaced, 1, '应吸收 1 处主人换材(stone_bricks)');
+  assert.equal(adopted.adoptedAdded, 1, '应吸收 1 处主人新增家具(smoker)');
+  assert.equal(adopted.adoptedRemoved, 1, '应吸收 1 处主人手拆留空');
+  assert.ok(adopted.spec.blocks.some((b) => b.x === 1 && b.y === 65 && b.z === 0 && b.itemName === 'stone_bricks'));
+  assert.ok(adopted.spec.blocks.some((b) => b.x === 3 && b.y === 65 && b.z === 3 && b.itemName === 'smoker' && b.facing === 'south'));
+  assert.equal(adopted.spec.blocks.some((b) => b.x === 2 && b.y === 66 && b.z === 0), false);
+
+  // 26d. Architect 3D 渲染挂载 + scope="renovate" 无污染去旧代码 + reasoningEffort="max"
+  const regTools = [];
+  let preLlmHandler = null;
+  let capturedPrompt = '';
+  let attachedImagesCount = 0;
+  let draftResultPayload = null;
+  const fakeArchCtx = {
+    kernel: { gate: { running: true } },
+    tools: {
+      register(t) { regTools.push(t); return () => {}; },
+      restrict() { return () => {}; },
+    },
+    prompts: { section() { return () => {}; } },
+    entities: {
+      onAttach(fn) {
+        fn({
+          entityId: 'ent-renovate',
+          ctx: {
+            on(ev, h) {
+              if (ev === 'step/pre-llm') preLlmHandler = h;
+              return () => {};
+            },
+          },
+        });
+        return () => {};
+      },
+      get(eid) {
+        if (eid !== 'ent-renovate') return null;
+        return {
+          entityId: eid,
+          loops: {
+            async runOnce(_spec, trigger) {
+              capturedPrompt = trigger.content;
+              const draftTool = regTools.find((t) => t.name === 'mc_blueprint_draft');
+              const commitTool = regTools.find((t) => t.name === 'mc_blueprint_commit');
+              const execCtx = {
+                entityId: eid,
+                trigger,
+                attachImages(imgs) {
+                  attachedImagesCount += Array.isArray(imgs) ? imgs.length : 0;
+                },
+              };
+              const newCode = `function generate(input) {
+                const blocks = [];
+                const seen = new Set();
+                const add = (b) => { const k = b.x+','+b.y+','+b.z; if (!seen.has(k)) { seen.add(k); blocks.push(b); } };
+                for (const pb of (input.preserveBlocks || [])) add(pb);
+                for (let x = 0; x <= 4; x++) for (let z = 0; z <= 4; z++) {
+                  add({ x, y: 64, z, role: 'foundation', itemName: 'cobblestone' });
+                  if (x === 0 || x === 4 || z === 0 || z === 4) {
+                    add({ x, y: 65, z, role: 'wall', itemName: 'birch_planks' });
+                  }
+                }
+                return { label: '全新翻修小屋', blocks, reservedAir: [] };
+              }`;
+              draftResultPayload = await draftTool.execute({ code: newCode }, execCtx);
+              await commitTool.execute({ architectNotes: '已看 3D 预览图自审通过' }, execCtx);
+              return { status: 'completed' };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  let finishedRes = null;
+  const { controller: archCtrl, dispose: archDispose } = registerMcBlueprintArchitect(fakeArchCtx, {
+    getEntityBlueprintRuntimeContext() {
+      return {
+        bot: null,
+        worldKey: 'w26',
+        selfPos: { x: 2, y: 65, z: 2 },
+        inventoryCounts: new Map([['cobblestone', 64], ['birch_planks', 64]]),
+        ownBlueprints: [],
+        isSelfPlaced: () => false,
+        isProtectedPlayerBlock: () => false,
+      };
+    },
+    async commitDesignedBlueprint(_eid, spec) {
+      return { ok: true, spec };
+    },
+    notifyBlueprintDesignFinished(_eid, res) {
+      finishedRes = res;
+    },
+  });
+
+  try {
+    // 验证 revise 模式也保持 reasoningEffort = 'max'
+    assert.ok(preLlmHandler !== null);
+    const stepSt = {
+      loopKind: MC_BLUEPRINT_LOOP_KIND,
+      scope: { config: { model: { params: { reasoningEffort: 'high' } } } },
+      trigger: { meta: { mode: 'revise' } },
+      reasoningEffort: 'low',
+    };
+    preLlmHandler(stepSt);
+    assert.equal(stepSt.reasoningEffort, 'max', 'revise 也必须拉满 reasoningEffort=max');
+
+    const uglyLegacySpec = {
+      ...goodVal.spec,
+      generatorCode: '/* UGLY_LEGACY_CODE_SHOULD_NOT_LEAK */ function generate() {}',
+      asciiPreview: 'UGLY_LEGACY_ASCII_SHOULD_NOT_LEAK',
+    };
+    const preserveSmoker = { x: 2, y: 65, z: 2, role: 'furnishing', itemName: 'smoker', facing: 'south' };
+    const ack = archCtrl.dispatchDesign({
+      entityId: 'ent-renovate',
+      id: 'pretty_cabin',
+      mode: 'revise',
+      scope: 'renovate',
+      anchor: { x: 0, y: 64, z: 0 },
+      terrainSummary: '平地翻修扩建厨房',
+      prompt: '保留室内烟熏炉，彻底翻修屋顶与外立面为对称木石斜顶',
+      existingSpec: uglyLegacySpec,
+      preserveBlocks: [preserveSmoker],
+    });
+    assert.equal(ack.ok, true);
+    await archCtrl.awaitIdle();
+    assert.ok(finishedRes?.ok === true, `renovate 流程应成功提交: ${JSON.stringify(finishedRes)}`);
+    assert.equal(capturedPrompt.includes('UGLY_LEGACY_CODE_SHOULD_NOT_LEAK'), false, 'renovate 绝不可把旧丑 generatorCode 注入设计师上下文');
+    assert.equal(capturedPrompt.includes('UGLY_LEGACY_ASCII_SHOULD_NOT_LEAK'), false, 'renovate 绝不可把旧丑 asciiPreview 注入设计师上下文');
+    assert.ok(capturedPrompt.includes('smoker'), 'renovate 必须将 preserveBlocks 清单传给设计师');
+    assert.equal(draftResultPayload?.preview3dAttached, true, 'mc_blueprint_draft 必须挂载 3D 四宫格预览图');
+    assert.equal(attachedImagesCount, 1, 'exec.attachImages 必须被调用挂载 PNG');
+    assert.equal(draftResultPayload?.revisionDiff?.warning, undefined, 'renovate 正常重构屋顶/外墙且保留 preserveBlocks 时不应弹 >10% 恐吓警告');
+  } finally {
+    archDispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 27. 床头朝向防朝外全链路回归：蓝图质检硬拦 + place_utility/place_blocks 贴墙自动靠枕 + 感知 part=head 去重与朝外提示
+// ---------------------------------------------------------------------------
+await test('27. 床头靠墙全链路：蓝图反装硬拦截、place_utility/place_blocks 贴墙自动靠枕与本地感知床头朝外标注', async () => {
+  // 25a. 蓝图质检：复现 home9x9 (东墙 x=867，南墙 z=-88) 把床放 (866,71,-89) facing="west"（床尾贴东墙、枕头朝屋内）须硬拦截
+  const makeRoomBlocks = (bedSpec) => {
+    const arr = [];
+    for (let x = 861; x <= 867; x += 1) {
+      for (let z = -93; z <= -88; z += 1) {
+        arr.push({ x, y: 70, z, role: 'floor', itemName: 'birch_planks' });
+        const edge = x === 861 || x === 867 || z === -93 || z === -88;
+        if (edge) {
+          for (let y = 71; y <= 73; y += 1) {
+            if (x === 861 && z === -90 && y <= 72) continue;
+            arr.push({ x, y, z, role: 'wall', itemName: 'birch_planks' });
+          }
+        }
+        arr.push({ x, y: 74, z, role: 'roof', itemName: 'birch_planks' });
+      }
+    }
+    arr.push({ x: 861, y: 71, z: -90, role: 'door', itemName: 'birch_door', facing: 'west' });
+    arr.push(bedSpec);
+    return arr;
+  };
+  const badBedVal = validateBlueprintDraft({
+    id: 'bed_outward_bad',
+    worldKey: 'w-bed25',
+    label: '反装床测试',
+    origin: { x: 864, y: 70, z: -90 },
+    blocks: makeRoomBlocks({ x: 866, y: 71, z: -89, role: 'furnishing', itemName: 'light_gray_bed', facing: 'west' }),
+  });
+  assert.equal(badBedVal.ok, false, `床尾贴东墙、枕头朝西悬空必须被 validateBlueprintDraft 拦截: ${JSON.stringify(badBedVal)}`);
+  assert.ok(
+    badBedVal.errors.some((e) => e.includes('床头装反了') && e.includes('(865,71,-89)') && e.includes('facing="east"')),
+    `错误文案应给出精确修正坐标与 facing="east": ${JSON.stringify(badBedVal.errors)}`,
+  );
+
+  const goodBedVal = validateBlueprintDraft({
+    id: 'bed_wall_good',
+    worldKey: 'w-bed25',
+    label: '正确床头靠墙测试',
+    origin: { x: 864, y: 70, z: -90 },
+    blocks: makeRoomBlocks({ x: 865, y: 71, z: -89, role: 'furnishing', itemName: 'light_gray_bed', facing: 'east' }),
+  });
+  assert.equal(goodBedVal.ok, true, `床尾 (865,71,-89) facing="east"（枕头在 866 贴东墙）应通过质检: ${JSON.stringify(goodBedVal)}`);
+
+  // 房间中央自由摆床（含床尾贴 1 格高储物桶/床尾箱的经典布局）完全放行，绝不误拦
+  const centerBlocks = makeRoomBlocks({ x: 864, y: 71, z: -90, role: 'furnishing', itemName: 'light_gray_bed', facing: 'west' });
+  centerBlocks.push({ x: 865, y: 71, z: -90, role: 'furnishing', itemName: 'barrel', facing: 'up' });
+  const centerBedVal = validateBlueprintDraft({
+    id: 'bed_center_free',
+    worldKey: 'w-bed25',
+    label: '房间中央自由摆床测试',
+    origin: { x: 864, y: 70, z: -90 },
+    blocks: centerBlocks,
+  });
+  assert.equal(centerBedVal.ok, true, `房间中央摆床与床尾放 1 格木桶应完全放行: ${JSON.stringify(centerBedVal)}`);
+  const preview = renderBlueprintQuadPreview(goodBedVal.spec);
+  const pngBuf = Buffer.from(preview.pngBase64, 'base64');
+  assert.ok(pngBuf.length > 200 && preview.width === 768 && preview.height === 576, '3D 四宫格预览渲染双格带枕头床应正常出图');
+
+  // 25b. place_utility 贴墙放床自动靠枕（显式反装 / 显式怼墙 / 省缺朝向 / keepExactFacing 显式豁免）
+  const roomWorld = new Map();
+  for (let x = 861; x <= 868; x += 1) {
+    for (let z = -93; z <= -87; z += 1) {
+      roomWorld.set(`${x},70,${z}`, makeBlock('birch_planks', x, 70, z));
+      for (let y = 71; y <= 73; y += 1) {
+        const isWall = x === 867 || z === -88;
+        roomWorld.set(`${x},${y},${z}`, makeBlock(isWall ? 'birch_planks' : 'air', x, y, z));
+      }
+    }
+  }
+  const makeBedRoomApi = (botPos, placeCalls) => ({
+    aborted: false,
+    sleep: async () => {},
+    sense: {
+      vitals: async () => ({ health: 20, food: 20, position: { ...botPos } }),
+      inventory: async () => ({ readable: true, emptySlots: 20, items: [{ name: 'light_gray_bed', count: 2 }], tools: [] }),
+      findBlock: async () => ({ found: false }),
+      inspectBlock: async ({ position }) => {
+        const b = roomWorld.get(`${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`);
+        if (!b) return { found: false };
+        return { found: true, name: b.name, position, boundingBox: b.name === 'air' ? 'empty' : 'block' };
+      },
+      findSafeSpot: async ({ around }) => ({ found: true, position: { x: around.x - 1.5, y: around.y, z: around.z - 1.5 } }),
+    },
+    actions: {
+      moveNear: async ({ position }) => { botPos.x = position.x; botPos.y = position.y; botPos.z = position.z; return { ok: true, outcome: 'success' }; },
+      stopMove: async () => ({ ok: true }),
+      place: async (args) => {
+        placeCalls.push(args);
+        return { ok: true, outcome: 'success', position: args.position };
+      },
+    },
+  });
+
+  // Case 1: 传靠墙角 (866,71,-89) + facing="west"（原截图反装调用）-> 自动反转为 foot=(865,71,-89), facing="east"（枕头在 866 贴东墙）
+  {
+    const calls = [];
+    const res = await runPlaceUtilityBehavior(makeBedRoomApi({ x: 863.5, y: 71, z: -90.5 }, calls), {
+      itemName: 'light_gray_bed',
+      position: { x: 866, y: 71, z: -89 },
+      facing: 'west',
+      forcePlace: true,
+    });
+    assert.equal(res.ok, true, `反装自动翻转应成功: ${JSON.stringify(res)}`);
+    assert.deepEqual(calls[0].position, { x: 865, y: 71, z: -89 });
+    assert.equal(calls[0].facing, 'east');
+    assert.deepEqual(res.bedHeadPosition, { x: 866, y: 71, z: -89 });
+    assert.equal(res.pillowAutoAlignedToWall, true);
+  }
+
+  // Case 2: 传靠墙角 (866,71,-89) + facing="east"（模型把靠墙格当床头、面向墙体）-> 自动后退一格作床尾 (865,71,-89), facing="east"
+  {
+    const calls = [];
+    const res = await runPlaceUtilityBehavior(makeBedRoomApi({ x: 863.5, y: 71, z: -90.5 }, calls), {
+      itemName: 'light_gray_bed',
+      position: { x: 866, y: 71, z: -89 },
+      facing: 'east',
+      forcePlace: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls[0].position, { x: 865, y: 71, z: -89 });
+    assert.equal(calls[0].facing, 'east');
+    assert.deepEqual(res.bedHeadPosition, { x: 866, y: 71, z: -89 });
+    assert.equal(res.pillowAutoAlignedToWall, true);
+  }
+
+  // Case 3: 传靠墙角 (866,71,-89) 不传 facing -> 自动把枕头放在 (866,71,-89) 贴墙
+  {
+    const calls = [];
+    const res = await runPlaceUtilityBehavior(makeBedRoomApi({ x: 863.5, y: 71, z: -89.5 }, calls), {
+      itemName: 'light_gray_bed',
+      position: { x: 866, y: 71, z: -89 },
+      forcePlace: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.bedHeadPosition, { x: 866, y: 71, z: -89 });
+    assert.ok(calls[0].facing === 'east' || calls[0].facing === 'south', `贴东南墙角自动放床应枕头贴东墙或南墙 (got ${calls[0].facing})`);
+  }
+
+  // Case 4: 显式 keepExactFacing: true 时严格尊重调用方原样放床
+  {
+    const calls = [];
+    const res = await runPlaceUtilityBehavior(makeBedRoomApi({ x: 863.5, y: 71, z: -90.5 }, calls), {
+      itemName: 'light_gray_bed',
+      position: { x: 866, y: 71, z: -89 },
+      facing: 'west',
+      keepExactFacing: true,
+      forcePlace: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls[0].position, { x: 866, y: 71, z: -89 });
+    assert.equal(calls[0].facing, 'west');
+  }
+
+  // Case 5: 房间中央放床（即使床尾紧贴 1 格高木桶，背后无 >=2 格高实体墙）严格按原坐标与原朝向放，绝不擅自翻转
+  {
+    const centerMap = new Map(roomWorld);
+    centerMap.set('865,71,-90', makeBlock('barrel', 865, 71, -90));
+    const calls = [];
+    const centerApi = makeBedRoomApi({ x: 862.5, y: 71, z: -90.5 }, calls);
+    centerApi.sense.inspectBlock = async ({ position }) => {
+      const b = centerMap.get(`${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`);
+      if (!b) return { found: false };
+      return { found: true, name: b.name, position, boundingBox: b.name === 'air' ? 'empty' : 'block' };
+    };
+    const res = await runPlaceUtilityBehavior(centerApi, {
+      itemName: 'light_gray_bed',
+      position: { x: 864, y: 71, z: -90 },
+      facing: 'west',
+      forcePlace: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls[0].position, { x: 864, y: 71, z: -90 });
+    assert.equal(calls[0].facing, 'west');
+    assert.equal(res.pillowAutoAlignedToWall, undefined);
+  }
+
+  // 25c. place_blocks 放床同样支持贴墙自动靠枕
+  {
+    const calls = [];
+    const res = await runPlaceBlocksBehavior(makeBedRoomApi({ x: 863.5, y: 71, z: -90.5 }, calls), {
+      blocks: [{ x: 866, y: 71, z: -89, itemName: 'light_gray_bed', facing: 'west' }],
+    });
+    assert.equal(res.ok, true, `place_blocks 放床自动靠枕应成功: ${JSON.stringify(res)}`);
+    assert.deepEqual(calls[0].position, { x: 865, y: 71, z: -89 });
+    assert.equal(calls[0].facing, 'east');
+  }
+
+  // 25d. 本地感知 (local-geometry)：正确按 MC 1.21.1 part=head 去重为 1 个床标记，并识别床头朝外标注 [床头朝西·床头朝外]
+  {
+    const badGeoMap = new Map(roomWorld);
+    badGeoMap.set('866,71,-89', makeBlock('light_gray_bed', 866, 71, -89, { props: { facing: 'west', part: 'foot' } }));
+    badGeoMap.set('865,71,-89', makeBlock('light_gray_bed', 865, 71, -89, { props: { facing: 'west', part: 'head' } }));
+    const obsPos = { x: 864.5, y: 71, z: -90.5 };
+    const badBot = makeTerrainBot(badGeoMap, obsPos);
+    const badSnap = sampleLocalGeometry(badBot, obsPos, { radius: 5 });
+    const badBeds = badSnap.artificialMarkers.filter((m) => m.kind === 'bed');
+    assert.equal(badBeds.length, 1, `MC 1.21.1 part=head 应正确去重为 1 个床标记: ${JSON.stringify(badBeds)}`);
+    assert.equal(badBeds[0].bedHeadFacingOutward, true);
+    const badText = formatLocalGeometryViewLine(badSnap) ?? '';
+    assert.ok(badText.includes('[床头朝西·床头朝外]'), `床尾贴墙床头悬空时视野应清晰提示床头朝外: ${badText}`);
+
+    const goodGeoMap = new Map(roomWorld);
+    goodGeoMap.set('865,71,-89', makeBlock('light_gray_bed', 865, 71, -89, { props: { facing: 'east', part: 'foot' } }));
+    goodGeoMap.set('866,71,-89', makeBlock('light_gray_bed', 866, 71, -89, { props: { facing: 'east', part: 'head' } }));
+    const goodBot = makeTerrainBot(goodGeoMap, obsPos);
+    const goodSnap = sampleLocalGeometry(goodBot, obsPos, { radius: 5 });
+    const goodBeds = goodSnap.artificialMarkers.filter((m) => m.kind === 'bed');
+    assert.equal(goodBeds.length, 1);
+    assert.equal(goodBeds[0].bedHeadFacingOutward, undefined);
+    const goodText = formatLocalGeometryViewLine(goodSnap) ?? '';
+    assert.ok(goodText.includes('[床头朝东]') && !goodText.includes('床头朝外'), `正确床头贴墙时应显示 [床头朝东] 且不误报朝外: ${goodText}`);
+  }
+});
+
+// -------------------------------------------------------------------------
+// 26. blueprintReasoningEffort 配置项：Schema 暴露 + inherit/显式档位/none 总开关生效
+// -------------------------------------------------------------------------
+await test('26. blueprintReasoningEffort 支持在 MC 插件配置栏显式配置并准确作用于蓝图设计 step/pre-llm', async () => {
+  assert.equal(DEFAULT_BLUEPRINT_REASONING_EFFORT, 'max');
+  assert.equal(resolveMcPluginConfig().blueprintReasoningEffort, 'max');
+  assert.equal(resolveMcPluginConfig({ blueprintReasoningEffort: 'inherit' }).blueprintReasoningEffort, 'inherit');
+  assert.equal(resolveMcPluginConfig({ blueprintReasoningEffort: 'medium' }).blueprintReasoningEffort, 'medium');
+  assert.equal(resolveMcPluginConfig({ blueprintReasoningEffort: 'invalid' }).blueprintReasoningEffort, 'max');
+  assert.ok(
+    MC_PLUGIN_CONFIG_SCHEMA.properties.blueprintReasoningEffort,
+    'MC_PLUGIN_CONFIG_SCHEMA 应暴露 blueprintReasoningEffort 配置项',
+  );
+  assert.equal(
+    JSON.stringify(MC_PLUGIN_CONFIG_SCHEMA).includes('副脑'),
+    false,
+    'MC 插件配置 Schema 不得出现「副脑」字样',
+  );
+
+  let configuredEffort = 'max';
+  let preLlmHandler = null;
+  const mockScope = {
+    entityId: 'ent-bp-effort',
+    config: { model: { params: { reasoningEffort: 'low' } } },
+    ctx: {
+      on: (ev, fn) => {
+        if (ev === 'step/pre-llm') preLlmHandler = fn;
+        return () => {};
+      },
+    },
+    loops: { runOnce: async () => ({ status: 'completed', text: '', stepsUsed: 0 }) },
+  };
+  const mockCtx = {
+    kernel: { gate: { running: true } },
+    tools: { register: () => () => {}, restrict: () => () => {} },
+    prompts: { section: () => () => {} },
+    entities: {
+      get: () => mockScope,
+      onAttach: (fn) => {
+        const detach = fn(mockScope);
+        return () => detach?.();
+      },
+    },
+  };
+  const { dispose } = registerMcBlueprintArchitect(mockCtx, {
+    getEntityBlueprintRuntimeContext: () => null,
+    commitDesignedBlueprint: async (_eid, spec) => ({ ok: true, spec }),
+    notifyBlueprintDesignFinished: () => {},
+    getBlueprintReasoningEffort: () => configuredEffort,
+  });
+  try {
+    assert.ok(typeof preLlmHandler === 'function');
+
+    // 1) 默认 max：伙伴主设置 low 时覆写为 max
+    const s1 = { loopKind: MC_BLUEPRINT_LOOP_KIND, scope: mockScope, reasoningEffort: 'low' };
+    preLlmHandler(s1);
+    assert.equal(s1.reasoningEffort, 'max');
+
+    // 2) 配置 medium：覆写为 medium
+    configuredEffort = 'medium';
+    const s2 = { loopKind: MC_BLUEPRINT_LOOP_KIND, scope: mockScope, reasoningEffort: 'low' };
+    preLlmHandler(s2);
+    assert.equal(s2.reasoningEffort, 'medium');
+
+    // 3) 配置 inherit：完全跟随伙伴主设置 low
+    configuredEffort = 'inherit';
+    const s3 = { loopKind: MC_BLUEPRINT_LOOP_KIND, scope: mockScope, reasoningEffort: 'max' };
+    preLlmHandler(s3);
+    assert.equal(s3.reasoningEffort, 'low');
+
+    // 4) 伙伴主设置为 none 时尊重关闭总开关，不强开高思考
+    configuredEffort = 'max';
+    const noneScope = { ...mockScope, config: { model: { params: { reasoningEffort: 'none' } } } };
+    const s4 = { loopKind: MC_BLUEPRINT_LOOP_KIND, scope: noneScope, reasoningEffort: 'none' };
+    preLlmHandler(s4);
+    assert.equal(s4.reasoningEffort, 'none');
+
+    // 5) 非蓝图循环不受影响
+    const s5 = { loopKind: 'main', scope: mockScope, reasoningEffort: 'low' };
+    preLlmHandler(s5);
+    assert.equal(s5.reasoningEffort, 'low');
+  } finally {
+    dispose();
+  }
+});
+
+await test('28. 同世界共享蓝图库、历史实体蓝图无损迁入、双人空间分区认领、团队方块互认与防抽梯协同施工', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mc33-cobuild-'));
+  try {
+    // 28a. 历史单实体目录蓝图自动无损迁入同世界共享库 + 世界严格隔离 + 删除后不复活
+    const legacyStore = new BlueprintStore({ dataDir: dir, sharedByWorld: false });
+    const makeSampleSpec = (id, worldKey, label, x0 = 0) => {
+      const val = validateBlueprintDraft({
+        id,
+        worldKey,
+        label,
+        origin: { x: x0, y: 64, z: 0 },
+        blocks: [
+          { x: x0, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+          { x: x0 + 1, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+          { x: x0 + 2, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+          { x: x0 + 3, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+        ],
+      });
+      assert.equal(val.ok, true);
+      return val.spec;
+    };
+
+    const legacyAlpha = makeSampleSpec('home_shared', 'world_alpha', '旧实体小屋', 0);
+    const legacyBeta = makeSampleSpec('other_server_hut', 'world_beta', '另一服小屋', 20);
+    await legacyStore.save('ent_deepseek', legacyAlpha);
+    await legacyStore.save('ent_deepseek', legacyBeta);
+
+    const sharedStore = new BlueprintStore({ dataDir: dir, sharedByWorld: true });
+    assert.equal(sharedStore.isSharedByWorld, true);
+
+    // 另一位伙伴 ent_gemini 在同一 world_alpha 下立即可见 DeepSeek 的旧蓝图，且与 world_beta 严格隔离
+    const geminiListAlpha = await sharedStore.list('ent_gemini', 'world_alpha');
+    assert.equal(geminiListAlpha.blueprints.length, 1);
+    assert.equal(geminiListAlpha.blueprints[0]?.id, 'home_shared');
+    assert.equal(geminiListAlpha.blueprints[0]?.authorEntityId, 'ent_deepseek');
+    assert.equal(geminiListAlpha.blueprints[0]?.revision, 1);
+
+    const geminiListBeta = await sharedStore.list('ent_gemini', 'world_beta');
+    assert.equal(geminiListBeta.blueprints.length, 1);
+    assert.equal(geminiListBeta.blueprints[0]?.id, 'other_server_hut');
+
+    // DeepSeek 修订保存 -> revision 自动递增至 2，Gemini 立即读到最新 revision 2
+    const revisedSpec = {
+      ...legacyAlpha,
+      label: '旧实体小屋·双人扩建版',
+      authorName: 'DeepSeek',
+      updatedAt: new Date(Date.now() + 1000).toISOString(),
+    };
+    const saveRev = await sharedStore.save('ent_deepseek', revisedSpec);
+    assert.equal(saveRev.ok, true);
+    assert.equal(saveRev.spec.revision, 2);
+    const geminiFetched = await sharedStore.get('ent_gemini', 'home_shared', 'world_alpha');
+    assert.equal(geminiFetched?.label, '旧实体小屋·双人扩建版');
+    assert.equal(geminiFetched?.authorName, 'DeepSeek');
+    assert.equal(geminiFetched?.revision, 2);
+
+    // 删除后重启重新实例化共享库，不得从旧实体文件把已删蓝图复活
+    const delRes = await sharedStore.remove('ent_gemini', 'home_shared', 'world_alpha');
+    assert.equal(delRes.removed, true);
+    const sharedStoreReloaded = new BlueprintStore({ dataDir: dir, sharedByWorld: true });
+    assert.equal(await sharedStoreReloaded.get('ent_deepseek', 'home_shared', 'world_alpha'), null);
+    assert.ok(await sharedStoreReloaded.get('ent_deepseek', 'other_server_hut', 'world_beta'));
+
+    // 28b. BlueprintCoBuildCoordinator：同点起步两端分区无重叠 + 租约过期自动释放 + 防抽梯判定
+    let fakeNow = 10_000;
+    const coord = new BlueprintCoBuildCoordinator({
+      now: () => fakeNow,
+      claimTtlMs: 15_000,
+      builderTtlMs: 30_000,
+    });
+    const candidates12 = Array.from({ length: 12 }, (_, i) => ({
+      key: `${i},64,0`,
+      x: i,
+      y: 64,
+      z: 0,
+      role: 'floor',
+    }));
+    coord.enterBuilder('world_alpha', 'coop_hall', 'ent_a', 'DeepSeek', { x: 5.5, y: 64, z: 2.5 });
+    coord.enterBuilder('world_alpha', 'coop_hall', 'ent_b', 'GeminiCat', { x: 5.5, y: 64, z: 2.5 });
+
+    const claimA = coord.claimBatch({
+      worldKey: 'world_alpha',
+      blueprintId: 'coop_hall',
+      entityId: 'ent_a',
+      username: 'DeepSeek',
+      selfPos: { x: 5.5, y: 64, z: 2.5 },
+      candidates: candidates12,
+    });
+    const claimB = coord.claimBatch({
+      worldKey: 'world_alpha',
+      blueprintId: 'coop_hall',
+      entityId: 'ent_b',
+      username: 'GeminiCat',
+      selfPos: { x: 5.5, y: 64, z: 2.5 },
+      candidates: candidates12,
+    });
+    assert.equal(claimA.coBuildActive, true);
+    assert.equal(claimB.coBuildActive, true);
+    assert.ok(claimA.claimedKeys.length >= 4 && claimB.claimedKeys.length >= 4);
+    const setA = new Set(claimA.claimedKeys);
+    const overlap = claimB.claimedKeys.filter((k) => setA.has(k));
+    assert.equal(overlap.length, 0, '双人同层并发认领必须零重叠');
+    const meanXA =
+      claimA.claimedKeys.reduce((acc, k) => acc + Number(k.split(',')[0]), 0) / claimA.claimedKeys.length;
+    const meanXB =
+      claimB.claimedKeys.reduce((acc, k) => acc + Number(k.split(',')[0]), 0) / claimB.claimedKeys.length;
+    assert.ok(Math.abs(meanXA - meanXB) >= 4, `双人作业区应稳定分居两端 (meanXA=${meanXA}, meanXB=${meanXB})`);
+
+    // 防抽梯：B 仍在施工时 A 不可自动拆脚手架；B 离开后立即放行
+    assert.equal(coord.canAutoCleanScaffolds('world_alpha', 'coop_hall', 'ent_a').allowed, false);
+    // 超过 claimTtlMs 后 A 掉线认领自动释放
+    fakeNow += 16_000;
+    const claimBAfterExpiry = coord.claimBatch({
+      worldKey: 'world_alpha',
+      blueprintId: 'coop_hall',
+      entityId: 'ent_b',
+      username: 'GeminiCat',
+      selfPos: { x: 0.5, y: 64, z: 1.5 },
+      candidates: candidates12.slice(0, 4),
+    });
+    assert.ok(claimBAfterExpiry.claimedKeys.length > 0, '过期租约后同伴可接手剩余方块');
+    coord.leaveBuilder('world_alpha', 'coop_hall', 'ent_b');
+    assert.equal(coord.canAutoCleanScaffolds('world_alpha', 'coop_hall', 'ent_a').allowed, true);
+
+    // 28c. build_blueprint.js 协同施工全链路：跳过同伴刚放好的格 + 同伴未完工时延迟拆脚手架（防抽梯）
+    {
+      let partnerStillActive = true;
+      let reclaimCalls = 0;
+      const worldPlaced = new Set(['1,64,0']); // 模拟同伴刚放好 (1,64,0)
+      const bpBlocks = [
+        { x: 0, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+        { x: 1, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+      ];
+      const placedBySelf = [];
+      const mockApi = {
+        aborted: false,
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 64, z: 1.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'oak_planks', count: 16 }] }),
+          inspectBlock: async ({ position }) => {
+            const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+            return worldPlaced.has(k)
+              ? { found: true, name: 'oak_planks', boundingBox: 'block' }
+              : { found: true, name: 'air', boundingBox: 'empty' };
+          },
+          blueprintStore: async (a) => {
+            if (a.action === 'verify') {
+              const missing = bpBlocks.filter((b) => !worldPlaced.has(`${b.x},${b.y},${b.z}`));
+              return {
+                ok: true,
+                blueprint: {
+                  id: 'coop_deck',
+                  label: '协同木台',
+                  bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 1, y: 64, z: 0 } },
+                  blocks: bpBlocks,
+                },
+                report: {
+                  summary: {
+                    state: missing.length === 0 ? 'intact' : 'in_progress',
+                    intactCount: bpBlocks.length - missing.length,
+                    checkedBlocks: bpBlocks.length,
+                    totalBlocks: bpBlocks.length,
+                    missingCount: missing.length,
+                  },
+                  missing,
+                  wrongBlocks: [],
+                  blockedAir: [],
+                  materialShortfall: {},
+                },
+              };
+            }
+            if (a.action === 'cobuild_claim') {
+              return {
+                ok: true,
+                coBuild: true,
+                coBuildActive: true,
+                claimedKeys: a.candidates.map((c) => c.key),
+                partnerClaimedKeys: [],
+                activeBuilders: [
+                  { entityId: 'ent_a', username: 'DeepSeek' },
+                  ...(partnerStillActive ? [{ entityId: 'ent_b', username: 'GeminiCat' }] : []),
+                ],
+                otherActiveBuilders: partnerStillActive ? [{ entityId: 'ent_b', username: 'GeminiCat' }] : [],
+                deferredAllToPartners: false,
+              };
+            }
+            if (a.action === 'cobuild_status') {
+              return {
+                ok: true,
+                coBuild: true,
+                activeBuilders: partnerStillActive ? [{ entityId: 'ent_b', username: 'GeminiCat' }] : [],
+                otherActiveBuilders: partnerStillActive ? [{ entityId: 'ent_b', username: 'GeminiCat' }] : [],
+                canAutoCleanScaffolds: !partnerStillActive,
+                activeClaimsCount: 0,
+              };
+            }
+            if (a.action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: 2,
+                columnCount: 1,
+                columns: [{ x: 2, z: 0, minY: 64, maxY: 65, height: 2, blockNames: ['cobblestone'], inReservedAir: false, distance: 2 }],
+                positions: [{ x: 2, y: 64, z: 0 }, { x: 2, y: 65, z: 0 }],
+                summaryCn: '当前共有 2 格自搭脚手架',
+              };
+            }
+            return { ok: true };
+          },
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          place: async ({ position }) => {
+            const k = `${position.x},${position.y},${position.z}`;
+            placedBySelf.push(k);
+            worldPlaced.add(k);
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async () => {
+            reclaimCalls += 1;
+            return { ok: true, outcome: 'success', reclaimedCount: 2, remainingPositions: [] };
+          },
+          manageBlueprint: async (a) => {
+            if (a.action === 'cobuild_enter') {
+              return {
+                ok: true,
+                outcome: 'success',
+                coBuild: true,
+                otherActiveBuilders: partnerStillActive ? [{ entityId: 'ent_b', username: 'GeminiCat' }] : [],
+              };
+            }
+            if (a.action === 'cobuild_leave') {
+              return { ok: true, outcome: 'success', coBuild: true };
+            }
+            return {
+              ok: true,
+              outcome: 'success',
+              report: {
+                summary: { state: 'intact', intactCount: 2, checkedBlocks: 2, totalBlocks: 2, missingCount: 0 },
+                missing: [],
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+      };
+
+      const resWhilePartnerBusy = await runBuildBlueprintBehavior(mockApi, { id: 'coop_deck' });
+      assert.equal(resWhilePartnerBusy.ok, true);
+      assert.deepEqual(placedBySelf, ['0,64,0'], '同伴已实景放好的 (1,64,0) 应自动跳过不重复放置');
+      assert.deepEqual(resWhilePartnerBusy.coBuilders, ['GeminiCat']);
+      assert.deepEqual(resWhilePartnerBusy.scaffoldsDeferredForCoBuilders, ['GeminiCat']);
+      assert.equal(reclaimCalls, 0, '同伴仍在施工时严禁自动拆除脚手架抽梯');
+      assert.ok(String(resWhilePartnerBusy.scaffoldNote || '').includes('避免抽梯'));
+
+      // 同伴离开后，最后完工者自动清理脚手架
+      partnerStillActive = false;
+      const resAfterPartnerLeft = await runBuildBlueprintBehavior(mockApi, { id: 'coop_deck' });
+      assert.equal(resAfterPartnerLeft.ok, true);
+      assert.ok(reclaimCalls >= 1, '最后一位完工后应正常自动清理脚手架');
+    }
+
+    // 28d. 双 CharacterRuntime 共享蓝图库 + 团队方块互认（不误报为主人改建）+ 同伴方块更新不污染 playerModified
+    {
+      const worldMap = new Map();
+      for (let x = -4; x <= 6; x++) {
+        for (let z = -4; z <= 4; z++) {
+          worldMap.set(`${x},63,${z}`, makeBlock('stone', x, 63, z));
+          for (let y = 64; y <= 68; y++) {
+            worldMap.set(`${x},${y},${z}`, makeBlock('air', x, y, z));
+          }
+        }
+      }
+      const makeDualBot = (username, pos, otherPlayers) => {
+        const em = new EventEmitter();
+        return Object.assign(em, {
+          username,
+          version: '1.21.4',
+          entity: {
+            id: username === 'DeepSeek' ? 1 : 2,
+            position: { ...pos },
+            velocity: { x: 0, y: 0, z: 0 },
+            yaw: 0,
+            pitch: 0,
+            onGround: true,
+            isInWater: false,
+          },
+          physics: { gravity: 0.08 },
+          health: 20,
+          food: 20,
+          game: { dimension: 'overworld', gameMode: 'survival' },
+          time: { timeOfDay: 2000 },
+          entities: {},
+          players: otherPlayers,
+          inventory: { items: () => [] },
+          heldItem: null,
+          blockAt: (p) => worldMap.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+          quit: () => {},
+          end: () => {},
+        });
+      };
+
+      const sharedBotA = makeDualBot('DeepSeek', { x: 0.5, y: 64, z: 2.5 }, {
+        DeepSeek: { username: 'DeepSeek', entity: { position: { x: 0.5, y: 64, z: 2.5 } } },
+        GeminiCat: { username: 'GeminiCat', entity: { position: { x: 3.5, y: 64, z: 2.5 } } },
+      });
+      const sharedBotB = makeDualBot('GeminiCat', { x: 3.5, y: 64, z: 2.5 }, {
+        DeepSeek: { username: 'DeepSeek', entity: { position: { x: 0.5, y: 64, z: 2.5 } } },
+        GeminiCat: { username: 'GeminiCat', entity: { position: { x: 3.5, y: 64, z: 2.5 } } },
+      });
+
+      const connA = new McConnection(
+        { host: '127.0.0.1', port: 25565, username: 'DeepSeek', offlineMode: true, viewDistance: 32 },
+        async () => sharedBotA,
+      );
+      const connB = new McConnection(
+        { host: '127.0.0.1', port: 25565, username: 'GeminiCat', offlineMode: true, viewDistance: 32 },
+        async () => sharedBotB,
+      );
+      await connA.connect();
+      await connB.connect();
+
+      const runner = new WorkerScriptRunner();
+      const scriptStore = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+      const dualStore = new BlueprintStore({ dataDir: dir, sharedByWorld: true });
+      const dualCoord = new BlueprintCoBuildCoordinator();
+      const reflex = new McReflexChannels();
+      const narrative = new McNarrativeTracker();
+
+      let rtBRef = null;
+      const rtA = new CharacterRuntime({
+        entityId: 'ent-dual-a',
+        username: 'DeepSeek',
+        host: '127.0.0.1',
+        port: 25565,
+        connection: connA,
+        haltBarrier: new PerEntityHaltBarrier('ent-dual-a'),
+        reflexChannels: reflex,
+        narrative,
+        scriptRunner: runner,
+        scriptStore,
+        blueprintStore: dualStore,
+        blueprintCoBuild: dualCoord,
+        onWorldBlueprintsChanged: (wk) => {
+          void rtBRef?.refreshSharedBlueprints(wk);
+        },
+        defaultViewDistance: 32,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 5000,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 0,
+        now: () => Date.now(),
+      });
+      const rtB = new CharacterRuntime({
+        entityId: 'ent-dual-b',
+        username: 'GeminiCat',
+        host: '127.0.0.1',
+        port: 25565,
+        connection: connB,
+        haltBarrier: new PerEntityHaltBarrier('ent-dual-b'),
+        reflexChannels: reflex,
+        narrative,
+        scriptRunner: runner,
+        scriptStore,
+        blueprintStore: dualStore,
+        blueprintCoBuild: dualCoord,
+        onWorldBlueprintsChanged: (wk) => {
+          void rtA.refreshSharedBlueprints(wk);
+        },
+        defaultViewDistance: 32,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 5000,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 0,
+        now: () => Date.now(),
+      });
+      rtBRef = rtB;
+
+      try {
+        const wk = rtA.currentWorldKey();
+        assert.equal(wk, rtB.currentWorldKey());
+        const bpDraft = validateBlueprintDraft({
+          id: 'twin_patio',
+          worldKey: wk,
+          label: '双人露台',
+          origin: { x: 0, y: 64, z: 0 },
+          blocks: [
+            { x: 0, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+            { x: 1, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+            { x: 2, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' },
+          ],
+        });
+        assert.equal(bpDraft.ok, true);
+
+        // DeepSeek 提交蓝图 -> Gemini 立刻能在 list 里看到并附带 authorName='DeepSeek' & sharedWorld=true
+        const commitRes = await rtA.commitDesignedBlueprint(bpDraft.spec);
+        assert.equal(commitRes.ok, true);
+        const listB = await rtB.handleBlueprintTool({ op: 'list' });
+        assert.equal(listB.ok, true);
+        assert.equal(listB.sharedWorld, true);
+        const twinEntry = listB.blueprints.find((b) => b.id === 'twin_patio');
+        assert.ok(twinEntry, 'Gemini 必须立即可见 DeepSeek 刚提交的共享蓝图');
+        assert.equal(twinEntry.authorName, 'DeepSeek');
+        assert.equal(twinEntry.revision, 1);
+
+        // 模拟 DeepSeek 放错一块石砖在 (0,64,0)（团队自放）：Gemini 体检时必须归为可修 wrongBlocks，而非误判为主人改建 playerModified！
+        worldMap.set('0,64,0', makeBlock('stone_bricks', 0, 64, 0));
+        worldMap.set('1,64,0', makeBlock('oak_planks', 1, 64, 0));
+        dualCoord.recordTeamPlacedBlock(wk, { x: 0, y: 64, z: 0 }, 'stone_bricks', 'ent-dual-a');
+        dualCoord.recordTeamPlacedBlock(wk, { x: 1, y: 64, z: 0 }, 'oak_planks', 'ent-dual-a');
+
+        const verifyB = await rtB.handleBlueprintTool({ op: 'verify', id: 'twin_patio' });
+        assert.equal(verifyB.ok, true);
+        assert.equal(verifyB.playerModifiedCount ?? 0, 0, '同伴放的方块绝不能被误判为主人实景改建');
+        assert.equal(verifyB.wrongBlocksCount, 1, '同伴放错的材质应正常进入 wrongBlocks 便于协作修正');
+
+        // 对照：若主人把 (2,64,0) 改成石砖（非团队账本记录），Gemini 体检必须照常保护为主人改建！
+        worldMap.set('2,64,0', makeBlock('stone_bricks', 2, 64, 0));
+        const verifyWithHuman = await rtB.handleBlueprintTool({ op: 'verify', id: 'twin_patio' });
+        assert.equal(verifyWithHuman.playerModifiedCount, 1, '真正的人类主人改建仍须保持 100% 保护');
+      } finally {
+        await rtA.dispose();
+        await rtB.dispose();
+        await connA.disconnect().catch(() => {});
+        await connB.disconnect().catch(() => {});
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+await test('29. 精准半砖/上下半块放置：优先整块实心依附、防同材质半砖合并成 double、多候选依附面回退与 place_blocks schema 透传', async () => {
+  const ctx = { checkAlive: () => ({ ok: true }), remainingMs: 5000, signal: new AbortController().signal };
+
+  // 29a. 精准复现跨河石砖桥边角：(827,66,-88) 放下半砖时，北侧是同材质上半砖(827,66,-89)、南侧是楼梯、西侧是整块石砖(826,66,-88)
+  {
+    const blocks = new Map();
+    blocks.set('827,66,-89', makeBlock('stone_brick_slab', 827, 66, -89, { props: { type: 'top' } }));
+    blocks.set('827,66,-87', makeBlock('stone_brick_stairs', 827, 66, -87, { props: { facing: 'west', half: 'bottom' } }));
+    blocks.set('826,66,-88', makeBlock('stone_bricks', 826, 66, -88));
+    blocks.set('827,66,-88', makeBlock('air', 827, 66, -88));
+
+    const calls = [];
+    const bot = {
+      entity: { position: { x: 828.5, y: 66, z: -87.5 } },
+      heldItem: { name: 'stone_brick_slab', count: 8 },
+      blockAt: (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+      _placeBlockWithOptions: async (ref, face, opts) => {
+        calls.push({ refPos: { ...ref.position }, face: { ...face }, opts });
+        const tx = ref.position.x + face.x;
+        const ty = ref.position.y + face.y;
+        const tz = ref.position.z + face.z;
+        blocks.set(`${tx},${ty},${tz}`, makeBlock('stone_brick_slab', tx, ty, tz, { props: { type: opts.half } }));
+      },
+      placeBlock: async () => {
+        throw new Error('should use _placeBlockWithOptions for half');
+      },
+    };
+
+    const res = await placeBlock(bot)({ placePos: { x: 827, y: 66, z: -88 }, half: 'bottom' }, ctx);
+    assert.equal(res.outcome, 'success');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(
+      calls[0].refPos,
+      { x: 826, y: 66, z: -88 },
+      '必须跳过北侧同材质上半砖与南侧楼梯，优先依附西侧整块实心石砖',
+    );
+    assert.equal(calls[0].opts.half, 'bottom');
+    assert.equal(res.output?.actualProperties?.type, 'bottom');
+  }
+
+  // 29b. 四周仅存在同材质上半砖时放下半砖：宁可明确拦截，绝不触发 MC 双层合并把邻居半砖改坏
+  {
+    const blocks = new Map();
+    blocks.set('827,66,-89', makeBlock('stone_brick_slab', 827, 66, -89, { props: { type: 'top' } }));
+    blocks.set('827,66,-88', makeBlock('air', 827, 66, -88));
+    let called = false;
+    const bot = {
+      entity: { position: { x: 828.5, y: 66, z: -87.5 } },
+      heldItem: { name: 'stone_brick_slab', count: 4 },
+      blockAt: (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+      _placeBlockWithOptions: async () => {
+        called = true;
+      },
+      placeBlock: async () => {
+        called = true;
+      },
+    };
+    const res = await placeBlock(bot)({ placePos: { x: 827, y: 66, z: -88 }, half: 'bottom' }, ctx);
+    assert.equal(res.outcome, 'failure');
+    assert.equal(called, false, '不得点击会触发 type=double 合并的同材质半砖面');
+    assert.ok(String(res.reason || '').includes('合并'), `应提示双层合并避让，实际: ${res.reason}`);
+  }
+
+  // 29c. 显式 supportSide + 多候选依附面自动回退
+  {
+    const blocks = new Map();
+    blocks.set('0,64,-1', makeBlock('stone_bricks', 0, 64, -1)); // north（首次模拟服务端拒放）
+    blocks.set('-1,64,0', makeBlock('stone_bricks', -1, 64, 0)); // west（二次自动回退成功）
+    blocks.set('0,64,0', makeBlock('air', 0, 64, 0));
+    const triedRefs = [];
+    const bot = {
+      entity: { position: { x: 1.5, y: 64, z: 1.5 } },
+      heldItem: { name: 'stone_brick_slab', count: 4 },
+      blockAt: (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+      _placeBlockWithOptions: async (ref, face, opts) => {
+        triedRefs.push({ x: ref.position.x, y: ref.position.y, z: ref.position.z });
+        if (ref.position.z === -1) return; // 模拟首个依附面目标格仍为空气
+        blocks.set('0,64,0', makeBlock('stone_brick_slab', 0, 64, 0, { props: { type: opts.half } }));
+      },
+      placeBlock: async () => {},
+    };
+    const fallbackRes = await placeBlock(bot)({ placePos: { x: 0, y: 64, z: 0 }, half: 'top' }, ctx);
+    assert.equal(fallbackRes.outcome, 'success');
+    assert.equal(triedRefs.length, 2, '首个依附面未落块时应自动切换下一个候选实心面重试');
+    assert.deepEqual(triedRefs[1], { x: -1, y: 64, z: 0 });
+    assert.equal(fallbackRes.output?.actualProperties?.type, 'top');
+
+    // 显式指定 supportSide='below' 与 half='top' 冲突应明确报错
+    blocks.set('0,64,0', makeBlock('air', 0, 64, 0));
+    const badSide = await placeBlock(bot)(
+      { placePos: { x: 0, y: 64, z: 0 }, half: 'top', supportSide: 'below' },
+      ctx,
+    );
+    assert.equal(badSide.outcome, 'failure');
+    assert.ok(String(badSide.reason || '').includes('不兼容'));
+  }
+
+  // 29d. place_blocks schema 明确暴露 half/facing/axis/face/supportSide 且支持中文半块别名透传
+  {
+    const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+    const pbMeta = builtins.get('place_blocks')?.meta?.params;
+    assert.ok(pbMeta?.half && pbMeta?.facing && pbMeta?.axis && pbMeta?.face && pbMeta?.supportSide);
+
+    const captured = [];
+    const mockApi = {
+      aborted: false,
+      sense: {
+        vitals: async () => ({ position: { x: 1.5, y: 64, z: 1.5 } }),
+        inventory: async () => ({ readable: true, items: [{ name: 'stone_brick_slab', count: 8 }] }),
+        inspectBlock: async () => ({ found: true, name: 'air', boundingBox: 'empty' }),
+      },
+      actions: {
+        place: async (args) => {
+          captured.push(args);
+          return { ok: true, outcome: 'success', actualProperties: { type: args.half } };
+        },
+      },
+    };
+    const pbRes = await runPlaceBlocksBehavior(mockApi, {
+      blocks: [
+        { x: 0, y: 64, z: 0, itemName: 'stone_brick_slab', half: '上半砖', supportSide: '西' },
+        { x: 1, y: 64, z: 0, itemName: 'stone_brick_slab', half: 'bottom', supportSide: 'below' },
+      ],
+    });
+    assert.equal(pbRes.ok, true);
+    assert.equal(captured.length, 2);
+    assert.equal(captured[0].half, 'top');
+    assert.equal(captured[0].supportSide, 'west');
+    assert.equal(captured[1].half, 'bottom');
+    assert.equal(captured[1].supportSide, 'below');
+  }
+});
+
+await test('30. 蓝图修补与显式坐标拆改允许手长内隔方块挖掘（allowOccluded），野外按名挖矿仍保持防透视视线校验', async () => {
+  const ctx = { checkAlive: () => ({ ok: true }), remainingMs: 4000, signal: new AbortController().signal };
+  const blocks = new Map();
+  // 站 (822.5, 63, -89.5)，前方 (823,64,-88) 被整面石砖墙遮挡，背后 (823,63,-87) 为埋在桥墩里的泥土
+  for (let y = 62; y <= 66; y++) {
+    for (let x = 822; x <= 825; x++) {
+      blocks.set(`${x},${y},-88`, makeBlock('stone_bricks', x, y, -88));
+    }
+  }
+  blocks.set('823,63,-87', { ...makeBlock('dirt', 823, 63, -87), diggable: true });
+  const bot = {
+    entity: { position: { x: 823.5, y: 63, z: -89.5 } },
+    heldItem: { name: 'iron_shovel', count: 1 },
+    blockAt: (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+    lookAt: async () => {},
+    dig: async (blk) => {
+      blocks.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, makeBlock('air', blk.position.x, blk.position.y, blk.position.z));
+    },
+  };
+
+  // 默认严格视线：隔墙被拦截 line_of_sight_blocked
+  const strictRes = await digBlock(bot)({ digPos: { x: 823, y: 63, z: -87 } }, ctx);
+  assert.equal(strictRes.outcome, 'failure');
+  assert.equal(strictRes.reason, 'line_of_sight_blocked');
+
+  // 开启 allowOccluded（蓝图/自建/显式坐标拆改）：手长内隔墙可正常挖掉埋着的泥土
+  const occRes = await digBlock(bot)({ digPos: { x: 823, y: 63, z: -87 }, allowOccluded: true }, ctx);
+  assert.equal(occRes.outcome, 'success');
+  assert.equal(blocks.get('823,63,-87')?.name, 'air');
+
+  // 超出手长（> 5.2 格）即使 allowOccluded 也仍被距离硬拦截
+  blocks.set('823,63,-80', { ...makeBlock('dirt', 823, 63, -80), diggable: true });
+  const farRes = await digBlock(bot)({ digPos: { x: 823, y: 63, z: -80 }, allowOccluded: true }, ctx);
+  assert.equal(farRes.outcome, 'failure');
+  assert.ok(String(farRes.reason || '').includes('太远'));
+
+  // dig_blocks 显式 positions 自动带 allowOccluded: true，而按 blockName 野外找矿不带
+  const digArgs = [];
+  const mockApi = {
+    aborted: false,
+    sense: {
+      vitals: async () => ({ position: { x: 823.5, y: 63, z: -89.5 } }),
+      inspectBlock: async () => ({ found: true, name: 'dirt', boundingBox: 'block' }),
+      findBlock: async () => ({ found: true, name: 'iron_ore', position: { x: 823, y: 63, z: -89 } }),
+    },
+    actions: {
+      moveNear: async () => ({ ok: true, outcome: 'success' }),
+      dig: async (args) => {
+        digArgs.push(args);
+        return { ok: true, outcome: 'success', before: 'dirt', after: 'air' };
+      },
+    },
+  };
+  const expDig = await runDigBlocksBehavior(mockApi, {
+    positions: [{ x: 823, y: 63, z: -87 }],
+    collectDrops: false,
+    followVein: false,
+  });
+  assert.equal(expDig.ok, true);
+  assert.equal(digArgs[0]?.allowOccluded, true, '显式坐标拆改应带 allowOccluded: true');
+
+  digArgs.length = 0;
+  const wildDig = await runDigBlocksBehavior(mockApi, {
+    blockName: 'iron_ore',
+    count: 1,
+    collectDrops: false,
+  });
+  assert.equal(wildDig.ok, true);
+  assert.equal(digArgs[0]?.allowOccluded, undefined, '野外按方块名找矿不得带 allowOccluded');
 });
 
 console.log(`\n[MC33 blueprint-architect] 总结: ${passed}/${passed + failed} 通过`);

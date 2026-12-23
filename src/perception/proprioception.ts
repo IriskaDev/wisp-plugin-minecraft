@@ -336,11 +336,50 @@ function readOxygenLevel(bot: BotLike | McBotLike | null | undefined): number | 
   if (typeof rawEntOxy === 'number' && Number.isFinite(rawEntOxy)) {
     return Math.max(0, Math.min(20, Math.round(rawEntOxy)));
   }
+  const rawMeta = bot.entity ? Reflect.get(bot.entity as object, 'metadata') : undefined;
+  const hasRealEntityMetadata =
+    (Array.isArray(rawMeta) && rawMeta.length > 0) ||
+    (rawMeta !== null &&
+      rawMeta !== undefined &&
+      typeof rawMeta === 'object' &&
+      Object.keys(rawMeta as object).length > 0);
+  const entInWater = bot.entity ? Reflect.get(bot.entity as object, 'isInWater') === true : false;
+  if (hasRealEntityMetadata && !entInWater) {
+    // 陆地且服务端未发送 metadata[1] 说明氧气满值(300)，严禁回退到被其他生物污染的 bot.oxygenLevel
+    return 20;
+  }
   const rawBotOxy = Reflect.get(bot as object, 'oxygenLevel');
   if (typeof rawBotOxy === 'number' && Number.isFinite(rawBotOxy)) {
     return Math.max(0, Math.min(20, Math.round(rawBotOxy)));
   }
   return null;
+}
+
+function readSelfEyeHeight(bot: BotLike | McBotLike | null | undefined, isSleeping: boolean): number {
+  if (isSleeping) return 0.20;
+  const pose = readEntityMetadataValue(bot, 6);
+  if (pose === 2) return 0.20;
+  const ent = bot?.entity;
+  const entRec = ent ? (ent as unknown as Record<string, unknown>) : null;
+  if (
+    pose === 1 ||
+    pose === 3 ||
+    pose === 4 ||
+    entRec?.['swimming'] === true ||
+    entRec?.['elytraFlying'] === true ||
+    entRec?.['isGliding'] === true
+  ) {
+    return 0.40;
+  }
+  if (
+    pose === 5 ||
+    entRec?.['crouching'] === true ||
+    entRec?.['sneaking'] === true ||
+    entRec?.['isSneaking'] === true
+  ) {
+    return 1.27;
+  }
+  return 1.62;
 }
 
 function readExperienceLevel(bot: BotLike | McBotLike | null | undefined): number | null {
@@ -546,6 +585,25 @@ function readVehicleLabel(bot: BotLike | McBotLike | null | undefined): string |
   const entVeh = bot.entity ? Reflect.get(bot.entity as object, 'vehicle') : undefined;
   const veh = botVeh && typeof botVeh === 'object' ? botVeh : entVeh && typeof entVeh === 'object' ? entVeh : null;
   if (veh === null) return null;
+  // 空间与存活一致性校验：防止上游未清 bot.vehicle 时误报“坐在 30 格外的小船上”
+  const vehIdRaw = Reflect.get(veh as object, 'id');
+  const vehId = typeof vehIdRaw === 'number' && Number.isFinite(vehIdRaw) ? Math.trunc(vehIdRaw) : null;
+  const entities = Reflect.get(bot as object, 'entities') as Record<string, unknown> | undefined;
+  if (vehId !== null && entities && typeof entities === 'object' && Object.keys(entities).length > 0 && !Object.hasOwn(entities, String(vehId))) {
+    return null;
+  }
+  const selfPos = bot.entity?.position;
+  const vehPos = Reflect.get(veh as object, 'position') as { x?: unknown; y?: unknown; z?: unknown } | undefined;
+  if (
+    selfPos &&
+    vehPos &&
+    typeof vehPos.x === 'number' &&
+    typeof vehPos.y === 'number' &&
+    typeof vehPos.z === 'number' &&
+    Math.hypot(selfPos.x - vehPos.x, selfPos.y - vehPos.y, selfPos.z - vehPos.z) > 4.2
+  ) {
+    return null;
+  }
   const rawName = Reflect.get(veh as object, 'name') ?? Reflect.get(veh as object, 'displayName');
   if (typeof rawName !== 'string' || rawName.trim() === '') return '载具';
   const norm = normalizeMcBlockName(rawName.replace(/\s+/g, '_'));
@@ -566,8 +624,14 @@ function readEdgeCornerBelowSample(
   for (const [ox, oz] of offsets) {
     const cx = Math.floor(pos.x + ox);
     const cz = Math.floor(pos.z + oz);
-    const sample = safeReadBlockAt(bot, { x: cx, y: fy - 1, z: cz });
-    if (sample !== null && !isAirBlockName(sample.name)) {
+    const sample = safeReadBlockAt(bot, { x: cx, y: fy - 1, z: cz }, { includeBiome: false });
+    if (
+      sample !== null &&
+      !isAirBlockName(sample.name) &&
+      !isWaterBlockName(sample.name) &&
+      !isLavaBlockName(sample.name) &&
+      sample.boundingBox !== 'empty'
+    ) {
       return sample;
     }
   }
@@ -580,10 +644,11 @@ export function sampleProprioception(
   vitals: BodyVitals,
   extras?: McEnvironmentExtras | null,
 ): ProprioceptionSnapshot {
+  const isRainingNow = extras?.isRaining === true;
   const weather: 'clear' | 'rain' | 'thunder' =
-    typeof extras?.thunderState === 'number' && extras.thunderState > 0
+    isRainingNow && typeof extras?.thunderState === 'number' && extras.thunderState > 0
       ? 'thunder'
-      : extras?.isRaining === true
+      : isRainingNow
         ? 'rain'
         : 'clear';
   const oxygenLevel = readOxygenLevel(bot);
@@ -717,8 +782,13 @@ export function sampleProprioception(
   const headSample = safeReadBlockAt(bot, { x: fx, y: fy + 1, z: fz });
   const centerBelowSample = safeReadBlockAt(bot, { x: fx, y: fy - 1, z: fz });
   const entOnGround = bot.entity ? Reflect.get(bot.entity as object, 'onGround') : undefined;
+  const centerBelowIsEmptyOrFluid =
+    centerBelowSample === null ||
+    isAirBlockName(centerBelowSample.name) ||
+    isWaterBlockName(centerBelowSample.name) ||
+    isLavaBlockName(centerBelowSample.name);
   const edgeBelowSample =
-    (centerBelowSample === null || isAirBlockName(centerBelowSample.name)) && entOnGround !== false
+    centerBelowIsEmptyOrFluid && entOnGround !== false
       ? readEdgeCornerBelowSample(bot, pos, fy)
       : null;
   const belowSample = edgeBelowSample ?? centerBelowSample;
@@ -776,11 +846,17 @@ export function sampleProprioception(
     bubbleDrag = drag === true ? 'down' : drag === false ? 'up' : null;
   }
 
-  // 危害与异常物理微环境识别（眼部碰撞箱 ±0.24 格水平包络对齐 MC Entity.isInWall()）
+  // 危害与异常物理微环境识别（按姿态眼高 + ±0.24 格水平包络对齐 MC Entity.isInWall()）
   const hazards: string[] = [];
   const eyeHalfWidth = 0.24 - 1e-6;
-  const eyeY = Math.floor(pos.y + 1.62);
-  const eyeCenterSample = eyeY === fy + 1 ? headSample : safeReadBlockAt(bot, { x: fx, y: eyeY, z: fz });
+  const eyeHeight = readSelfEyeHeight(bot, isSleeping);
+  const eyeY = Math.floor(pos.y + eyeHeight);
+  const eyeCenterSample =
+    eyeY === fy + 1
+      ? headSample
+      : eyeY === fy
+        ? footSample
+        : safeReadBlockAt(bot, { x: fx, y: eyeY, z: fz }, { includeBiome: false });
   let suffocating = eyeCenterSample !== null && isOpaqueVisualOccluder(eyeCenterSample);
   if (!suffocating) {
     const minX = Math.floor(pos.x - eyeHalfWidth);
@@ -876,9 +952,22 @@ export function sampleProprioception(
       medium = 'shallow_water';
       mediumLabelCn = footWaterlogged ? '身处含水方块中' : '涉水站立（浅水）';
     }
-  } else if (entOnGround === false && belowSample !== null && isAirBlockName(belowSample.name)) {
+  } else if (vehicleLabelCn !== null && isWaterBlockName(belowBlock)) {
+    medium = 'shallow_water';
+    mediumLabelCn = '水面乘船/载具航行';
+  } else if (
+    entOnGround === false &&
+    belowSample !== null &&
+    (isAirBlockName(belowSample.name) || isWaterBlockName(belowSample.name))
+  ) {
     medium = 'airborne';
-    mediumLabelCn = fallingFast ? '高空快速下坠中' : '空中/下落中';
+    mediumLabelCn = isWaterBlockName(belowSample.name)
+      ? fallingFast
+        ? '高空快速下坠中（下方为水）'
+        : '水面悬空/跳跃中'
+      : fallingFast
+        ? '高空快速下坠中'
+        : '空中/下落中';
   } else if (belowSample !== null || footSample !== null) {
     medium = 'dry_land';
     // 优先展示脚下非整格支撑块 / 危险块 / 爬行块，避免被地底方块掩盖
@@ -890,9 +979,15 @@ export function sampleProprioception(
         isClimbableBlockName(footBlock));
     const groundName = preferFoot
       ? formatBlockReadableCn(footBlock)
-      : belowBlock !== null && !isAirBlockName(belowBlock)
+      : belowBlock !== null &&
+          !isAirBlockName(belowBlock) &&
+          !isWaterBlockName(belowBlock) &&
+          !isLavaBlockName(belowBlock)
         ? formatBlockReadableCn(belowBlock)
-        : footBlock !== null && !isAirBlockName(footBlock)
+        : footBlock !== null &&
+            !isAirBlockName(footBlock) &&
+            !isWaterBlockName(footBlock) &&
+            !isLavaBlockName(footBlock)
           ? formatBlockReadableCn(footBlock)
           : null;
     mediumLabelCn = groundName !== null ? `干地·脚踩${groundName}` : '干地站立';

@@ -100,7 +100,7 @@ async function equipBestWeapon(api) {
 
 export async function run(api, params) {
   const p = params && typeof params === 'object' ? params : {};
-  const targetName = String(p.targetName ?? p.target ?? p.species ?? '').trim().toLowerCase();
+  const targetName = String(p.targetName ?? p.target ?? p.species ?? p.targetKind ?? '').trim().toLowerCase();
   const maxDistance = Math.max(4, Math.min(32, Math.floor(Number(p.maxDistance ?? p.radius ?? 24) || 24)));
   const minHp = Number.isFinite(Number(p.minHp)) ? Math.max(0, Math.min(18, Number(p.minHp))) : 0;
   const collectDrops = p.collectDrops !== false;

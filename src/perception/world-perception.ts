@@ -27,7 +27,9 @@ import {
   formatLocalGeometryViewLine,
   formatLocalSurroundingsViewLine,
   formatNearMinimapLines,
+  isLavaBlockName,
   resolveDirectionVector,
+  safeReadBlockAt,
   sampleLocalGeometry,
   UNTRUSTED_SIGN_TEXT_NOTICE,
   type DirectionalFineViewSnapshot,
@@ -36,12 +38,14 @@ import {
 } from './local-geometry.js';
 import {
   determineMacroMode,
+  formatMacroPanoramaCompactLine,
   formatMacroTopographyViewLines,
   sampleMacroTopography,
   type MacroTargetKind,
   type MacroTopographyMode,
   type MacroTopographySnapshot,
 } from './macro-topography.js';
+import { formatBotForwardSightlineLine } from './player-gaze-raycast.js';
 import {
   formatBiomeReadableCn,
   formatProprioceptionViewLine,
@@ -162,7 +166,9 @@ export interface WorldPerceptionObserveInput {
   readonly lookWidth?: number | undefined;
   readonly nowMs: number;
   readonly enclosedSheltered?: boolean | undefined;
+  readonly hasIndoorOpenExit?: boolean | undefined;
   readonly includeMaps?: boolean | undefined;
+  readonly ownerName?: string | null | undefined;
   readonly worldLedger?: WorldLedger | null | undefined;
   readonly isBlockVisible?: ((pos: BlockPos, sample: RawBlockSample) => boolean) | undefined;
   readonly isSelfPlacedBlock?: ((pos: BlockPos, blockName: string) => boolean) | undefined;
@@ -180,7 +186,10 @@ export interface WorldPerceptionWorldViewInput {
   readonly farHorizon?: number | undefined;
   readonly nowMs: number;
   readonly enclosedSheltered?: boolean | undefined;
+  readonly hasIndoorOpenExit?: boolean | undefined;
   readonly includeMaps?: boolean | undefined;
+  readonly ownerName?: string | null | undefined;
+  readonly isActivelyMoving?: boolean | undefined;
   readonly worldLedger?: WorldLedger | null | undefined;
   readonly isBlockVisible?: ((pos: BlockPos, sample: RawBlockSample) => boolean) | undefined;
   readonly isSelfPlacedBlock?: ((pos: BlockPos, blockName: string) => boolean) | undefined;
@@ -190,10 +199,13 @@ export interface WorldPerceptionWorldViewInput {
 
 export interface WorldPerceptionWorldViewSupplement {
   readonly proprioceptionLine: string | null;
+  readonly proprioceptionMedium: ProprioceptionSnapshot['medium'];
   readonly entitiesText: string;
   readonly farEntitiesLine: string | null;
+  readonly forwardSightlineLine: string | null;
   readonly localGeometryLine: string | null;
   readonly localSurroundingsLine: string | null;
+  readonly macroPanoramaLine: string | null;
   readonly nearMinimapLines: readonly string[];
   readonly forwardStripLines: readonly string[];
   readonly macroLines: readonly string[];
@@ -204,6 +216,7 @@ export interface WorldPerceptionWorldViewSupplement {
   readonly worldMemoryLine: string | null;
   readonly baseMemoryLine: string | null;
   readonly localResources: LocalGeometrySnapshot['nearbyResources'];
+  readonly distantOres: NonNullable<LocalGeometrySnapshot['distantOres']>;
 }
 
 const MACRO_CACHE_REUSE_DIST = 6;
@@ -221,6 +234,8 @@ function normalizeDimensionName(dim: string | null | undefined): string | null {
 
 export class WorldPerception {
   readonly #trail = new ShortTermTrail();
+  #lastPitGuard: { readonly x: number; readonly y: number; readonly z: number; readonly inPitOrPerch: boolean } | null =
+    null;
   #macroCache: {
     readonly pos: BodyPosition;
     readonly dimension: string | null;
@@ -246,12 +261,15 @@ export class WorldPerception {
     string,
     { readonly sig: string; readonly atMs: number }
   >();
+  #lastAutoPassageRecordAtMs = Number.NEGATIVE_INFINITY;
+  #lastAutoPassageSignature: string | null = null;
 
   reset(): void {
     this.#trail.reset();
     this.#macroCache = null;
     this.#buildingsCache = null;
     this.#lastRegionPersist.clear();
+    this.#lastAutoPassageSignature = null;
   }
 
   invalidateMacroCache(): void {
@@ -613,10 +631,11 @@ export class WorldPerception {
     const pos = input.vitals.position;
     const entityReadBlock =
       input.bot !== null && typeof Reflect.get(input.bot as object, 'blockAt') === 'function'
-        ? createCachedBlockReader(input.bot)
+        ? createCachedBlockReader(input.bot, { includeBiome: false })
         : undefined;
     const entities = enrichObservedEntities(input.observedEntities, input.bot, pos, {
       dimension: dim,
+      ownerName: input.ownerName ?? null,
       readBlock: entityReadBlock,
     });
     const proprioception = sampleProprioception(input.bot, input.vitals, input.extras);
@@ -627,6 +646,7 @@ export class WorldPerception {
       includeBlocks: input.includeBlocks === true,
       includeGrid: input.includeGrid === true || input.includeBlocks === true || scope === 'full',
       includeFluids: input.includeFluids === true,
+      entities,
       isBlockVisible: input.isBlockVisible,
       isSelfPlacedBlock: input.isSelfPlacedBlock,
       isBlockAllowedForResource: input.isBlockAllowedForResource,
@@ -634,10 +654,19 @@ export class WorldPerception {
     const inPitOrPerch =
       localGeometry.pitTopology !== null &&
       (localGeometry.pitTopology.trapped || localGeometry.pitTopology.perchTrapped === true);
+    if (pos !== null) {
+      this.#lastPitGuard = {
+        x: Math.floor(pos.x),
+        y: Math.floor(pos.y),
+        z: Math.floor(pos.z),
+        inPitOrPerch,
+      };
+    }
     const nearLava = localGeometry.edges.some((e) => e.kind === 'lava_edge' && e.distance <= 3.5);
     this.#trail.recordSample(pos, proprioception.medium, proprioception.biomeLabelCn, dim, {
-      inPitOrPerch,
+      inPitOrPerch: inPitOrPerch || proprioception.vehicleLabelCn !== null,
       nearLava,
+      readOnlySeed: true,
     });
 
     const nearbyBlocks = localGeometry.visibleBlocks.map((b) => ({
@@ -768,6 +797,7 @@ export class WorldPerception {
               ...entities,
               ...enrichObservedEntities(input.farObservedEntities, input.bot, pos, {
                 dimension: dim,
+                ownerName: input.ownerName ?? null,
                 readBlock: entityReadBlock,
               }),
             ]
@@ -801,6 +831,7 @@ export class WorldPerception {
               ...entities,
               ...enrichObservedEntities(input.farObservedEntities, input.bot, pos, {
                 dimension: dim,
+                ownerName: input.ownerName ?? null,
                 readBlock: entityReadBlock,
               }),
             ]
@@ -866,6 +897,7 @@ export class WorldPerception {
     readonly vitals: BodyVitals;
     readonly extras: McEnvironmentExtras;
     readonly nowMs: number;
+    readonly isActivelyMoving?: boolean | undefined;
     readonly worldLedger?: WorldLedger | null;
     readonly isSelfPlacedBlock?: ((pos: BlockPos, blockName: string) => boolean) | undefined;
     readonly onIsolatedError?: (err: unknown, context: string) => void;
@@ -873,12 +905,50 @@ export class WorldPerception {
     const dim = normalizeDimensionName(input.extras.dimension);
     const pos = input.vitals.position;
     const proprioception = sampleProprioception(input.bot, input.vitals, input.extras);
-    this.#trail.recordSample(pos, proprioception.medium, proprioception.biomeLabelCn, dim);
-
     const hasBlockAt =
       input.bot !== null &&
       typeof Reflect.get(input.bot as object, 'blockAt') === 'function' &&
       pos !== null;
+    let nearLavaTick = false;
+    if (hasBlockAt && pos !== null && proprioception.medium === 'dry_land') {
+      const fx = Math.floor(pos.x);
+      const fy = Math.floor(pos.y);
+      const fz = Math.floor(pos.z);
+      outerLava: for (let dx = -2; dx <= 2; dx += 1) {
+        for (let dz = -2; dz <= 2; dz += 1) {
+          if (Math.abs(dx) + Math.abs(dz) > 3) continue;
+          const b0 = safeReadBlockAt(input.bot, { x: fx + dx, y: fy, z: fz + dz }, { includeBiome: false });
+          const b1 = safeReadBlockAt(input.bot, { x: fx + dx, y: fy - 1, z: fz + dz }, { includeBiome: false });
+          if (isLavaBlockName(b0?.name) || isLavaBlockName(b1?.name)) {
+            nearLavaTick = true;
+            break outerLava;
+          }
+        }
+      }
+    }
+    const inPitOrPerchTick =
+      pos !== null &&
+      this.#lastPitGuard !== null &&
+      this.#lastPitGuard.inPitOrPerch &&
+      Math.hypot(
+        Math.floor(pos.x) - this.#lastPitGuard.x,
+        Math.floor(pos.y) - this.#lastPitGuard.y,
+        Math.floor(pos.z) - this.#lastPitGuard.z,
+      ) <= 2;
+    this.#trail.recordSample(pos, proprioception.medium, proprioception.biomeLabelCn, dim, {
+      inPitOrPerch: inPitOrPerchTick || proprioception.vehicleLabelCn !== null,
+      nearLava: nearLavaTick,
+      isMoving: input.isActivelyMoving === true,
+    });
+    this.#maybeRecordMinePassageFromTrail(
+      input.worldLedger,
+      hasBlockAt ? input.bot : null,
+      pos,
+      dim,
+      input.nowMs,
+      input.onIsolatedError,
+    );
+
     if (!hasBlockAt || pos === null) return;
 
     const macro = this.#getOrComputeMacro(
@@ -908,10 +978,11 @@ export class WorldPerception {
     const pos = input.vitals.position;
     const entityReadBlock =
       input.bot !== null && typeof Reflect.get(input.bot as object, 'blockAt') === 'function'
-        ? createCachedBlockReader(input.bot)
+        ? createCachedBlockReader(input.bot, { includeBiome: false })
         : undefined;
     const enrichedEntities = enrichObservedEntities(input.observedEntities, input.bot, pos, {
       dimension: dim,
+      ownerName: input.ownerName ?? null,
       readBlock: entityReadBlock,
     });
     const entitiesText = formatPrioritizedEntitiesViewText(enrichedEntities);
@@ -940,6 +1011,7 @@ export class WorldPerception {
       ? sampleLocalGeometry(input.bot, pos, {
           radius: LOCAL_GEOMETRY_MAX_RADIUS,
           includeBlocks: false,
+          entities: enrichedEntities,
           isBlockVisible: input.isBlockVisible,
           isSelfPlacedBlock: input.isSelfPlacedBlock,
           isBlockAllowedForResource: input.isBlockAllowedForResource,
@@ -949,18 +1021,32 @@ export class WorldPerception {
       localGeometry !== null &&
       localGeometry.pitTopology !== null &&
       (localGeometry.pitTopology.trapped || localGeometry.pitTopology.perchTrapped === true);
+    if (pos !== null) {
+      this.#lastPitGuard = {
+        x: Math.floor(pos.x),
+        y: Math.floor(pos.y),
+        z: Math.floor(pos.z),
+        inPitOrPerch,
+      };
+    }
     const nearLava =
       localGeometry !== null &&
       localGeometry.edges.some((e) => e.kind === 'lava_edge' && e.distance <= 3.5);
     this.#trail.recordSample(pos, proprioception.medium, proprioception.biomeLabelCn, dim, {
-      inPitOrPerch,
+      inPitOrPerch: inPitOrPerch || proprioception.vehicleLabelCn !== null,
       nearLava,
+      readOnlySeed: true,
     });
+    const forwardSightlineLine =
+      hasBlockAt && input.bot !== null
+        ? formatBotForwardSightlineLine(input.bot as BotLike, { maxDistance: 20 })
+        : null;
     const localGeometryLine = localGeometry !== null ? formatLocalGeometryViewLine(localGeometry) : null;
     const localSurroundingsLine =
       localGeometry !== null
         ? formatLocalSurroundingsViewLine(localGeometry, {
             enclosedSheltered: input.enclosedSheltered === true,
+            hasIndoorOpenExit: input.hasIndoorOpenExit === true,
             health: input.vitals.health,
           })
         : null;
@@ -975,6 +1061,7 @@ export class WorldPerception {
               ...enrichedEntities,
               ...enrichObservedEntities(input.farObservedEntities, input.bot, pos, {
                 dimension: dim,
+                ownerName: input.ownerName ?? null,
                 readBlock: entityReadBlock,
               }),
             ]
@@ -1019,12 +1106,7 @@ export class WorldPerception {
         input.enclosedSheltered === true,
       );
       macroLines = formatMacroTopographyViewLines(macroSnapshot);
-    } else if (
-      hasBlockAt &&
-      pos !== null &&
-      input.enclosedSheltered !== true &&
-      determineMacroMode(input.bot, pos, dim, proprioception, false) === 'surface'
-    ) {
+    } else if (hasBlockAt && pos !== null && input.enclosedSheltered !== true) {
       macroSnapshot = this.#getOrComputeMacro(
         input.bot,
         pos,
@@ -1037,6 +1119,8 @@ export class WorldPerception {
         false,
       );
     }
+    const macroPanoramaLine =
+      input.enclosedSheltered === true ? null : formatMacroPanoramaCompactLine(macroSnapshot);
 
     let visibleBuildingsLine: string | null = null;
     let hasExternalVisibleBuildings = false;
@@ -1085,17 +1169,22 @@ export class WorldPerception {
     }
 
     const trailSnap = this.#trail.snapshot(pos);
-    const shortTermTrailLine = formatShortTermTrailViewLine(trailSnap, proprioception.medium);
+    const shortTermTrailLine = formatShortTermTrailViewLine(trailSnap, proprioception.medium, {
+      ...(input.isActivelyMoving !== undefined ? { isActivelyMoving: input.isActivelyMoving } : {}),
+    });
 
-    const worldMemoryLine = this.#formatCachedRegionsViewLine(input.worldLedger, pos, proprioception.medium);
+    const worldMemoryLine = this.#formatCachedRegionsViewLine(input.worldLedger, pos, proprioception.medium, dim);
     const baseMemoryLine = this.#formatCachedBaseViewLine(input.worldLedger, pos);
 
     return {
       proprioceptionLine,
+      proprioceptionMedium: proprioception.medium,
       entitiesText,
       farEntitiesLine,
+      forwardSightlineLine,
       localGeometryLine,
       localSurroundingsLine,
+      macroPanoramaLine,
       nearMinimapLines,
       forwardStripLines,
       macroLines,
@@ -1106,6 +1195,7 @@ export class WorldPerception {
       worldMemoryLine,
       baseMemoryLine,
       localResources: localGeometry?.nearbyResources ?? [],
+      distantOres: localGeometry?.distantOres ?? [],
     };
   }
 
@@ -1113,9 +1203,12 @@ export class WorldPerception {
     ledger: WorldLedger | null | undefined,
     pos: BodyPosition | null,
     medium: ProprioceptionSnapshot['medium'],
+    dimension?: string | null,
   ): string | null {
     if (ledger === null || ledger === undefined || pos === null) return null;
-    const cached = ledger.listCachedRegionsSync(24);
+    const isEndDim = dimension === 'the_end' || dimension === 'end';
+    const rawCached = ledger.listCachedRegionsSync(24);
+    const cached = isEndDim ? rawCached : rawCached.filter((r) => !r.summary.includes('虚空/深谷'));
     if (cached.length === 0) return null;
 
     const inWater = medium === 'shallow_water' || medium === 'deep_water' || medium === 'underwater';
@@ -1144,10 +1237,11 @@ export class WorldPerception {
     if (scored.length === 0) return null;
     const parts = scored.map((item) => {
       const dir = formatCompassShortCn(item.refX - pos.x, item.refZ - pos.z);
+      const displayDist = item.dist >= 30 ? Math.round(item.dist / 10) * 10 : item.dist;
       const coord = item.r.samplePoint
         ? `(${item.r.samplePoint.x}, ${item.r.samplePoint.y}, ${item.r.samplePoint.z})`
         : `中心(${Math.round(item.refX)},${Math.round(item.refZ)})`;
-      return `${dir}约${item.dist}格「${item.r.summary}」${coord}`;
+      return `${dir}约${displayDist}格「${item.r.summary}」${coord}`;
     });
     return `- 世界模糊记忆（历史印象，非实时；更多请查 scope="memory"）：${parts.join('｜')}`;
   }
@@ -1168,5 +1262,108 @@ export class WorldPerception {
     if (nearest === undefined || nearest.dist <= 12) return null;
     const dir = formatCompassShortCn(nearest.base.center.x - pos.x, nearest.base.center.z - pos.z);
     return `- 基地记忆（历史印象，非实时）：「${nearest.base.baseName}」在${dir}约 ${nearest.dist} 格 (${nearest.base.center.x}, ${nearest.base.center.y}, ${nearest.base.center.z})`;
+  }
+
+  #hasSolidOverheadRoof(bot: BotLike | McBotLike, pos: BlockPos): boolean {
+    for (let dy = 2; dy <= 10; dy += 1) {
+      const blk = safeReadBlockAt(bot, { x: pos.x, y: pos.y + dy, z: pos.z }, { includeBiome: false });
+      if (blk === null) continue;
+      if (blk.boundingBox !== 'block') continue;
+      const n = blk.name;
+      if (
+        n === '' ||
+        n === 'air' ||
+        n === 'cave_air' ||
+        n === 'void_air' ||
+        n.endsWith('_leaves') ||
+        n.includes('water') ||
+        n.includes('glass')
+      ) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  #maybeRecordMinePassageFromTrail(
+    ledger: WorldLedger | null | undefined,
+    bot: BotLike | McBotLike | null,
+    pos: BodyPosition | null,
+    dimension: string | null,
+    nowMs: number,
+    onIsolatedError?: ((err: unknown, context: string) => void) | undefined,
+  ): void {
+    if (ledger === null || ledger === undefined || pos === null) return;
+    if (nowMs - this.#lastAutoPassageRecordAtMs < 15_000) return;
+
+    const snap = this.#trail.snapshot(pos);
+    const dryWaypoints = snap.recentWaypoints.filter((w) => w.medium === 'dry_land');
+    if (dryWaypoints.length < 2) return;
+
+    let topIdx = 0;
+    let botIdx = 0;
+    for (let i = 1; i < dryWaypoints.length; i += 1) {
+      if (dryWaypoints[i]!.position.y > dryWaypoints[topIdx]!.position.y) topIdx = i;
+      if (dryWaypoints[i]!.position.y < dryWaypoints[botIdx]!.position.y) botIdx = i;
+    }
+    const topPos = dryWaypoints[topIdx]!.position;
+    const botPos = dryWaypoints[botIdx]!.position;
+    if (topPos.y - botPos.y < 12) return;
+    if (
+      bot !== null &&
+      botPos.y >= 60 &&
+      !this.#hasSolidOverheadRoof(bot, botPos) &&
+      !this.#hasSolidOverheadRoof(bot, topPos)
+    ) {
+      return;
+    }
+    if (Math.hypot(topPos.x - botPos.x, topPos.y - botPos.y, topPos.z - botPos.z) > 160) return;
+
+    const loIdx = Math.min(topIdx, botIdx);
+    const hiIdx = Math.max(topIdx, botIdx);
+    for (let i = loIdx + 1; i <= hiIdx; i += 1) {
+      const prev = dryWaypoints[i - 1]!.position;
+      const cur = dryWaypoints[i]!.position;
+      if (Math.hypot(cur.x - prev.x, cur.y - prev.y, cur.z - prev.z) > 32) {
+        return;
+      }
+    }
+
+    const rawMids: BlockPos[] = [];
+    if (topIdx <= botIdx) {
+      for (let i = topIdx + 1; i < botIdx; i += 1) rawMids.push(dryWaypoints[i]!.position);
+    } else {
+      for (let i = topIdx - 1; i > botIdx; i -= 1) rawMids.push(dryWaypoints[i]!.position);
+    }
+    const midWaypoints: BlockPos[] = [];
+    if (rawMids.length <= 3) {
+      midWaypoints.push(...rawMids);
+    } else {
+      for (let i = 0; i < 3; i += 1) {
+        const idx = Math.min(rawMids.length - 1, Math.floor(((i + 0.5) * rawMids.length) / 3));
+        midWaypoints.push(rawMids[idx]!);
+      }
+    }
+
+    const sig = `${topPos.x},${topPos.y},${topPos.z}|${botPos.x},${botPos.y},${botPos.z}|${dimension ?? ''}`;
+    if (this.#lastAutoPassageSignature === sig) return;
+
+    this.#lastAutoPassageRecordAtMs = nowMs;
+    this.#lastAutoPassageSignature = sig;
+    void ledger
+      .recordMinePassage({
+        label: '已探索矿道',
+        entryPos: topPos,
+        exitPos: botPos,
+        waypoints: midWaypoints,
+        isStairs: false,
+        hasTorches: false,
+        observedAtMs: nowMs,
+        dimension,
+      })
+      .catch((err) => {
+        onIsolatedError?.(err, 'world-ledger:auto-passage-trail');
+      });
   }
 }

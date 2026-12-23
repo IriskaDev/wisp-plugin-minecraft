@@ -35,6 +35,11 @@ import type {
   BehaviorSelectTarget,
   BehaviorSummary,
 } from './sandbox/types.js';
+import type {
+  VisionCameraMode,
+  VisionCaptureRequest,
+  VisionDepthOverlayMode,
+} from './vision/index.js';
 
 /** 标准 15 个 `mc_*` 工具名称清单（顺序稳定）。 */
 export const MC_TOOL_NAMES = [
@@ -69,7 +74,12 @@ const MC_BLOCK_POS_SCHEMA: JsonSchema = {
 const MC_TACTIC_MATCHER_SCHEMA: JsonSchema = {
   type: 'object',
   properties: {
-    entityTypes: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 48 } },
+    entityTypes: {
+      type: 'array',
+      items: { type: 'string', minLength: 1, maxLength: 48 },
+      description:
+        '目标怪列表：同类变体（如 skeleton/stray/pillager、zombie/husk/drowned/zombie_villager、spider/cave_spider）写在一起表示“任一命中”；不同族群（如 creeper+zombie、zombie+skeleton）表示“同时在场组合”。',
+    },
     countTier: { type: 'string', enum: ['single', 'pair', 'pack'] },
     hasRanged: { type: 'boolean' },
     hasExplosive: { type: 'boolean' },
@@ -80,6 +90,350 @@ const MC_TACTIC_MATCHER_SCHEMA: JsonSchema = {
   },
   additionalProperties: false,
 };
+
+function isPlainObj(v: unknown): v is Record<string, Json> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function round1(v: unknown): unknown {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : v;
+}
+
+function compactPos1(v: unknown): unknown {
+  if (!isPlainObj(v)) return v;
+  const x = v['x'];
+  const y = v['y'];
+  const z = v['z'];
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return v;
+  return { x: round1(x), y: round1(y), z: round1(z) };
+}
+
+function compactBlockPos(v: unknown): unknown {
+  if (!isPlainObj(v)) return v;
+  const x = v['x'];
+  const y = v['y'];
+  const z = v['z'];
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return v;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+
+function compactResourceHit(r: unknown): unknown {
+  if (!isPlainObj(r)) return r;
+  const label = r['label'] ?? r['kind'] ?? r['name'];
+  const otherVeins = Array.isArray(r['otherVeins']) && r['otherVeins'].length > 0
+    ? r['otherVeins'].slice(0, 3).map((v) =>
+        isPlainObj(v)
+          ? {
+              ...(v['directionCn'] !== undefined ? { dir: v['directionCn'] } : {}),
+              ...(v['distance'] !== undefined ? { dist: round1(v['distance']) } : {}),
+              ...(v['position'] !== undefined ? { pos: compactBlockPos(v['position']) } : {}),
+              ...(v['visibleCount'] !== undefined ? { count: v['visibleCount'] } : {}),
+            }
+          : v,
+      )
+    : undefined;
+  return {
+    ...(label !== undefined ? { label } : {}),
+    ...(r['directionCn'] !== undefined ? { dir: r['directionCn'] } : {}),
+    ...(r['distance'] !== undefined ? { dist: round1(r['distance']) } : {}),
+    ...(r['position'] !== undefined && r['position'] !== null ? { pos: compactBlockPos(r['position']) } : {}),
+    ...(r['visibleCount'] !== undefined ? { count: r['visibleCount'] } : {}),
+    ...(otherVeins !== undefined ? { otherVeins } : {}),
+  };
+}
+
+/**
+ * 裁剪 `mc_observe` 的模型可见文本，去除与世界视野/记忆重叠的冗余大块字段并压缩坐标精度，
+ * 同时保留 `execute()` 返回的完整结构供程序调用与全量测试读取。
+ */
+export function renderCompactMcObserve(args: Json, value: Json): string {
+  const argsObj = isPlainObj(args) ? args : {};
+  const scope = typeof argsObj['scope'] === 'string' ? argsObj['scope'] : 'local';
+  const includeGrid = argsObj['includeGrid'] === true;
+
+  if (!isPlainObj(value) || scope === 'player_gaze' || !('vitals' in value)) {
+    return JSON.stringify(value);
+  }
+
+  const out: Record<string, unknown> = {};
+
+  if (isPlainObj(value['vitals'])) {
+    const v = value['vitals'];
+    out['vitals'] = {
+      ...(v['health'] !== undefined ? { health: round1(v['health']) } : {}),
+      ...(v['food'] !== undefined ? { food: round1(v['food']) } : {}),
+      ...(v['oxygen'] !== undefined ? { oxygen: v['oxygen'] } : {}),
+      ...(v['oxygenLevel'] !== undefined ? { oxygenLevel: v['oxygenLevel'] } : {}),
+      ...(v['inWater'] !== undefined ? { inWater: v['inWater'] } : {}),
+      ...(v['airborne'] !== undefined ? { airborne: v['airborne'] } : {}),
+      ...(v['position'] !== undefined ? { position: compactPos1(v['position']) } : {}),
+    };
+  }
+  if (value['position'] !== undefined) {
+    out['position'] = compactPos1(value['position']);
+  }
+
+  for (const key of [
+    'skyPhase',
+    'skyCue',
+    'day',
+    'isRaining',
+    'thunderState',
+    'isSleeping',
+    'dimension',
+    'heldItem',
+    'activeBehavior',
+    'indoorStatus',
+    'combatSnapshot',
+    'onlineSpectators',
+    'perceptionMeta',
+    'nearMinimap',
+    'forwardStrip',
+    'directionalView',
+    'macroTopography',
+    'visibleBuildings',
+    'nearbyBlocks',
+  ] as const) {
+    if (value[key] !== undefined) {
+      out[key] = value[key];
+    }
+  }
+
+  if (isPlainObj(value['proprioception'])) {
+    const p = value['proprioception'];
+    out['proprioception'] = {
+      ...(p['medium'] !== undefined ? { medium: p['medium'] } : {}),
+      ...(p['waterDepth'] !== undefined ? { waterDepth: p['waterDepth'] } : {}),
+      ...(p['oxygen'] !== undefined ? { oxygen: p['oxygen'] } : {}),
+      ...(p['lightLevel'] !== undefined ? { lightLevel: p['lightLevel'] } : {}),
+      ...(p['biome'] !== undefined ? { biome: p['biome'] } : {}),
+      ...(p['facingCn'] !== undefined
+        ? { facing: p['facingCn'] }
+        : p['facing'] !== undefined
+          ? { facing: p['facing'] }
+          : {}),
+      ...(p['isUnderground'] !== undefined ? { isUnderground: p['isUnderground'] } : {}),
+      ...(p['grounded'] !== undefined ? { grounded: p['grounded'] } : {}),
+    };
+  }
+
+  if (isPlainObj(value['localGeometry'])) {
+    const g = value['localGeometry'];
+    const compactGeo: Record<string, unknown> = {};
+    if (g['overhead'] !== undefined) compactGeo['overhead'] = g['overhead'];
+    if (Array.isArray(g['surroundings'])) {
+      compactGeo['surroundings'] = g['surroundings'].map((s) => {
+        if (!isPlainObj(s)) return s;
+        const dirCn = typeof s['directionCn'] === 'string' ? s['directionCn'] : '';
+        const axis = typeof s['axisHint'] === 'string' ? s['axisHint'] : '';
+        const label = typeof s['labelCn'] === 'string' ? s['labelCn'] : String(s['status'] ?? '');
+        const clr = typeof s['clearanceAhead'] === 'number' && s['clearanceAhead'] > 0
+          ? `(净${String(s['clearanceAhead'])})`
+          : '';
+        return `${dirCn}${axis !== '' ? `(${axis})` : ''}:${label}${clr}`;
+      });
+    }
+    if (Array.isArray(g['edges']) && g['edges'].length > 0) {
+      compactGeo['edges'] = g['edges'].slice(0, 6).map((e) =>
+        isPlainObj(e)
+          ? {
+              ...(e['label'] !== undefined ? { label: e['label'] } : {}),
+              ...(e['directionCn'] !== undefined ? { dir: e['directionCn'] } : {}),
+              ...(e['distance'] !== undefined ? { dist: round1(e['distance']) } : {}),
+              ...(e['position'] !== undefined ? { pos: compactBlockPos(e['position']) } : {}),
+            }
+          : e,
+      );
+    }
+    if (isPlainObj(g['pitTopology'])) {
+      const pit = g['pitTopology'];
+      const hasPit =
+        pit['trapped'] === true ||
+        pit['perchTrapped'] === true ||
+        (typeof pit['topologyKind'] === 'string' && pit['topologyKind'] !== 'none');
+      if (hasPit) compactGeo['pitTopology'] = pit;
+    }
+    if (Array.isArray(g['artificialMarkers']) && g['artificialMarkers'].length > 0) {
+      compactGeo['artificialMarkers'] = g['artificialMarkers'].slice(0, 6).map((m) =>
+        isPlainObj(m)
+          ? {
+              ...(m['kind'] !== undefined ? { kind: m['kind'] } : {}),
+              ...(m['label'] !== undefined ? { label: m['label'] } : {}),
+              ...(m['directionCn'] !== undefined ? { dir: m['directionCn'] } : {}),
+              ...(m['distance'] !== undefined ? { dist: round1(m['distance']) } : {}),
+              ...(m['position'] !== undefined ? { pos: compactBlockPos(m['position']) } : {}),
+              ...(m['open'] !== undefined ? { open: m['open'] } : {}),
+              ...(m['lit'] !== undefined ? { lit: m['lit'] } : {}),
+              ...(m['signText'] !== undefined ? { signText: m['signText'] } : {}),
+              ...(m['chestBlockedTop'] !== undefined ? { chestBlockedTop: m['chestBlockedTop'] } : {}),
+              ...(m['occupied'] !== undefined ? { occupied: m['occupied'] } : {}),
+            }
+          : m,
+      );
+    }
+    if (Array.isArray(g['nearbyResources']) && g['nearbyResources'].length > 0) {
+      compactGeo['nearbyResources'] = g['nearbyResources'].slice(0, 8).map(compactResourceHit);
+    }
+    if (Array.isArray(g['distantOres']) && g['distantOres'].length > 0) {
+      compactGeo['distantOres'] = g['distantOres'].slice(0, 6).map(compactResourceHit);
+    }
+    if (isPlainObj(g['farmSummary'])) {
+      const f = g['farmSummary'];
+      const crops = Array.isArray(f['crops'])
+        ? f['crops'].map((c) =>
+            isPlainObj(c)
+              ? {
+                  label: c['label'] ?? c['name'],
+                  ...(c['total'] !== undefined ? { total: c['total'] } : {}),
+                  ...(c['mature'] !== undefined ? { mature: c['mature'] } : {}),
+                  ...(typeof c['lowLightCount'] === 'number' && c['lowLightCount'] > 0
+                    ? { lowLight: c['lowLightCount'] }
+                    : {}),
+                }
+              : c,
+          )
+        : undefined;
+      compactGeo['farmSummary'] = {
+        ...(f['farmlandTotal'] !== undefined ? { farmlandTotal: f['farmlandTotal'] } : {}),
+        ...(f['farmlandHydrated'] !== undefined ? { farmlandHydrated: f['farmlandHydrated'] } : {}),
+        ...(typeof f['farmlandDry'] === 'number' && f['farmlandDry'] > 0 ? { farmlandDry: f['farmlandDry'] } : {}),
+        ...(crops !== undefined ? { crops } : {}),
+      };
+    } else if (g['farmSummary'] !== undefined) {
+      compactGeo['farmSummary'] = g['farmSummary'];
+    }
+    if (isPlainObj(g['waterSummary'])) {
+      const w = g['waterSummary'];
+      compactGeo['waterSummary'] = {
+        ...(w['waterTotal'] !== undefined ? { waterTotal: w['waterTotal'] } : {}),
+        ...(w['sourceCount'] !== undefined ? { sourceCount: w['sourceCount'] } : {}),
+        ...(typeof w['flowingCount'] === 'number' && w['flowingCount'] > 0 ? { flowingCount: w['flowingCount'] } : {}),
+        ...(typeof w['fallingCount'] === 'number' && w['fallingCount'] > 0 ? { fallingCount: w['fallingCount'] } : {}),
+        ...(w['nearestSourcePos'] !== undefined && w['nearestSourcePos'] !== null
+          ? { nearestSourcePos: compactBlockPos(w['nearestSourcePos']) }
+          : {}),
+        ...(w['nearestFlowingPos'] !== undefined && w['nearestFlowingPos'] !== null
+          ? { nearestFlowingPos: compactBlockPos(w['nearestFlowingPos']) }
+          : {}),
+      };
+    } else if (g['waterSummary'] !== undefined) {
+      compactGeo['waterSummary'] = g['waterSummary'];
+    }
+    if (Array.isArray(g['fenceEnclosures']) && g['fenceEnclosures'].length > 0) {
+      compactGeo['fenceEnclosures'] = g['fenceEnclosures'].slice(0, 3).map((pen) =>
+        isPlainObj(pen)
+          ? {
+              ...(isPlainObj(pen['outerBounds'])
+                ? {
+                    bounds: {
+                      min: compactBlockPos(pen['outerBounds']['min']),
+                      max: compactBlockPos(pen['outerBounds']['max']),
+                    },
+                  }
+                : {}),
+              ...(typeof pen['innerWidth'] === 'number' && typeof pen['innerDepth'] === 'number'
+                ? { innerSize: `${String(pen['innerWidth'])}x${String(pen['innerDepth'])}` }
+                : {}),
+              ...(pen['directionCn'] !== undefined ? { dir: pen['directionCn'] } : {}),
+              ...(pen['distance'] !== undefined ? { dist: round1(pen['distance']) } : {}),
+              ...(pen['botInside'] === true ? { botInside: true } : {}),
+              ...(Array.isArray(pen['gates']) && pen['gates'].length > 0
+                ? {
+                    gates: pen['gates'].slice(0, 3).map((gt) =>
+                      isPlainObj(gt)
+                        ? { pos: compactBlockPos(gt['position']), open: gt['open'] === true }
+                        : gt,
+                    ),
+                  }
+                : {}),
+              ...(Array.isArray(pen['livestock']) && pen['livestock'].length > 0
+                ? {
+                    livestock: pen['livestock'].map((lv) =>
+                      isPlainObj(lv) ? { label: lv['labelCn'] ?? lv['species'], count: lv['count'] } : lv,
+                    ),
+                  }
+                : {}),
+              ...(typeof pen['livestockTotal'] === 'number' ? { livestockTotal: pen['livestockTotal'] } : {}),
+            }
+          : pen,
+      );
+    }
+    if (
+      isPlainObj(g['darkSpots']) &&
+      typeof g['darkSpots']['count'] === 'number' &&
+      g['darkSpots']['count'] > 0
+    ) {
+      compactGeo['darkSpots'] = g['darkSpots'];
+    }
+    if (includeGrid && g['localGrid'] !== undefined) {
+      compactGeo['localGrid'] = g['localGrid'];
+    }
+    out['localGeometry'] = compactGeo;
+  }
+
+  if (Array.isArray(value['entities'])) {
+    out['entities'] = value['entities'].slice(0, 12).map((e) => {
+      if (!isPlainObj(e)) return e;
+      const compact: Record<string, unknown> = {};
+      if (e['name'] !== undefined) compact['name'] = e['name'];
+      if (e['displayName'] !== undefined && e['displayName'] !== e['name']) {
+        compact['displayName'] = e['displayName'];
+      }
+      if (e['kind'] !== undefined && e['kind'] !== e['name']) compact['kind'] = e['kind'];
+      if (e['bucket'] !== undefined && e['bucket'] !== e['kind']) compact['bucket'] = e['bucket'];
+      if (e['directionCn'] !== undefined && e['directionCn'] !== null) compact['dir'] = e['directionCn'];
+      if (e['distance'] !== undefined && e['distance'] !== null) compact['dist'] = round1(e['distance']);
+      if (typeof e['dy'] === 'number' && e['dy'] !== 0) compact['dy'] = round1(e['dy']);
+      if (e['position'] !== undefined && e['position'] !== null) compact['pos'] = compactPos1(e['position']);
+      if (e['health'] !== undefined && e['health'] !== null) compact['hp'] = round1(e['health']);
+      if (e['itemName'] !== undefined && e['itemName'] !== null) compact['item'] = e['itemName'];
+      if (e['itemCount'] !== undefined && e['itemCount'] !== null) compact['count'] = e['itemCount'];
+      if (e['heldItemName'] !== undefined && e['heldItemName'] !== null) compact['held'] = e['heldItemName'];
+      if (e['offhandItemName'] !== undefined && e['offhandItemName'] !== null) compact['offhand'] = e['offhandItemName'];
+      if (Array.isArray(e['armorSummary']) && e['armorSummary'].length > 0) compact['armor'] = e['armorSummary'];
+      if (e['gamemode'] !== undefined && e['gamemode'] !== null && e['gamemode'] !== 'survival') compact['gamemode'] = e['gamemode'];
+      if (e['isSpectator'] === true) compact['isSpectator'] = true;
+      if (e['isOwner'] === true) compact['isOwner'] = true;
+      if (e['crouching'] === true) compact['crouching'] = true;
+      if (e['onFire'] === true) compact['onFire'] = true;
+      if (e['hasLineOfSight'] === false) compact['los'] = false;
+      return compact;
+    });
+  }
+  if (value['farEntitiesSummary'] !== undefined) {
+    out['farEntitiesSummary'] = value['farEntitiesSummary'];
+  } else if (value['farEntities'] !== undefined) {
+    out['farEntities'] = value['farEntities'];
+  }
+
+  if (value['inventory'] !== undefined) {
+    if (scope === 'full' || !isPlainObj(value['inventory'])) {
+      out['inventory'] = value['inventory'];
+    } else {
+      const inv = value['inventory'];
+      const toolsList = Array.isArray(inv['tools']) ? inv['tools'] : [];
+      const lowDurTools = toolsList.filter(
+        (t) =>
+          isPlainObj(t) &&
+          typeof t['remainingDurability'] === 'number' &&
+          t['remainingDurability'] <= 15,
+      );
+      out['inventory'] = {
+        ...(inv['emptySlots'] !== undefined ? { emptySlots: inv['emptySlots'] } : {}),
+        ...(inv['totalSlots'] !== undefined ? { totalSlots: inv['totalSlots'] } : {}),
+        ...(inv['keyMaterials'] !== undefined ? { keyMaterials: inv['keyMaterials'] } : {}),
+        ...(lowDurTools.length > 0 ? { lowDurabilityTools: lowDurTools } : {}),
+        note: '完整背包见世界视野或调 mc_inventory',
+      };
+    }
+  }
+
+  if ((scope === 'memory' || scope === 'full') && value['memory'] !== undefined) {
+    out['memory'] = value['memory'];
+  }
+
+  return JSON.stringify(out);
+}
 
 function parseCombatTacticSlot(raw: unknown): CombatTacticSlot | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -103,6 +457,15 @@ export type McAppearanceToolName = (typeof MC_APPEARANCE_TOOL_NAMES)[number];
 export const MC_EMOTE_TOOL_NAMES = ['mc_play_ysm_emote'] as const;
 
 export type McEmoteToolName = (typeof MC_EMOTE_TOOL_NAMES)[number];
+
+/** 可选双轨 RGB-D 视觉与 OpenCV 工具名称清单（仅在配置 `vision.enabled === true` 时挂载）。 */
+export const MC_VISION_TOOL_NAMES = [
+  'mc_vision_look',
+  'mc_vision_cv',
+  'mc_vision_pattern',
+] as const;
+
+export type McVisionToolName = (typeof MC_VISION_TOOL_NAMES)[number];
 
 /** `mc-world-view` 动态提示词上下文名称。 */
 export const MC_WORLD_VIEW_CONTEXT_NAME = 'mc-world-view';
@@ -188,7 +551,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcObserve = defineTool<Json, Json>({
     name: 'mc_observe',
     description:
-      '读取当前 Minecraft 角色的生命体征、位置、本体微环境（介质/水深/氧气/群系/朝向/光照）、近场 3D 几何（上限 12 格）、分级实体视野（默认 32 格内详细实体列表，32–96 格附带远方生物/玩家简略概览）、近场 17×17（±8 格）地形细图、前向 9×16 延伸带与背包。默认世界视野上下文不含字符地形图；需要周围 17×17/9×9 精细地形网格或宏观地貌雷达时按需调用本工具。想朝特定方向细看最远 32 格地形/平地/树干基部/风险/实体时可传 direction（如 "east"/"东北"/"forward"）或 lookAt: {x, z}（配合 lookDepth 12–32、lookWidth 7–15）；传 includeGrid=true 可获取周围 9×9 相对高差与脚/头/顶层平面字符图；传 scope="macro"（或 "full"）可读取 ±64–96 格宏观地貌雷达与地标；传 scope="memory" 可读取分世界历史记忆与开箱记录。',
+      '观察 Minecraft 角色体征、微环境、近场几何、实体视野与地形网格。scope 默认 local；按需查玩家视线传 scope="player_gaze"；朝某方向细看最远 32 格传 direction 或 lookAt；includeGrid=true 返回 9×9 三维网格；scope="macro" 查 ±64–96 格宏观地貌；scope="memory" 查世界地貌/箱存历史；scope="full" 返回全量。',
     mode: 'read',
     loops: ['main'],
     parameters: {
@@ -198,61 +561,67 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'integer',
           minimum: 1,
           maximum: 128,
-          description: '实体感知半径（格，默认使用配置视距；近场方块摘要受性能与局部视野限制上限 12 格）',
+          description: '实体感知半径（格，默认视距；近场方块上限 12 格）',
         },
         includeBlocks: {
           type: 'boolean',
-          description: '是否附带近场（≤12 格）代表性可见方块摘要（默认 false）',
+          description: '附带 <=12 格可视方块摘要（默认 false）',
         },
         includeGrid: {
           type: 'boolean',
-          description: '是否附带自身周围 9×9 局部 3D 空间网格（相对高差矩阵 + 脚层/头层/顶层 ASCII 平面图，建房/装门/脱坑/挖台阶时强烈建议开启，默认 false）',
+          description: '附带 9×9 相对高差与脚/头/顶层平面图（默认 false）',
         },
         scope: {
           type: 'string',
-          enum: ['local', 'macro', 'memory', 'full'],
-          description: '感知层级：local（本体与近场，默认）、macro（±64–96 格宏观地貌与地标）、memory（分世界模糊地貌记忆/基地/开箱历史）、full（全量）',
+          enum: ['local', 'macro', 'memory', 'full', 'player_gaze'],
+          description: '感知层级：local | macro | memory | full | player_gaze',
+        },
+        playerName: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'scope="player_gaze" 可选指定玩家名',
         },
         macroRadius: {
           type: 'integer',
           minimum: 16,
           maximum: 96,
-          description: '宏观地貌采样半径（格，16–96，默认 64；仅 scope 为 macro 或 full 时生效）',
+          description: 'macro/full 采样半径（16–96，默认 64）',
         },
         targetKind: {
           type: 'string',
           enum: ['all', 'trees', 'dry_land', 'stone', 'water', 'markers', 'structure'],
-          description: '宏观地标筛选类别（默认 all）',
+          description: '宏观地标过滤（默认 all）',
         },
         includeFluids: {
           type: 'boolean',
-          description: 'includeBlocks=true 时是否保留水/岩浆边界方块（默认 false）',
+          description: 'includeBlocks=true 时保留流体边界（默认 false）',
         },
         direction: {
           type: 'string',
-          description: '可选定向细看方位（如 "north"/"south"/"east"/"west"/"northeast"/"西北"/"东"/"forward"）；返回沿该方向 1 格精度走廊图与平地/树干/实体要点，并在空闲时转向该方向',
+          description: '定向细看方位（如 north/东北/forward）',
         },
         lookAt: {
           type: 'object',
           properties: {
-            x: { type: 'number', description: '目标水平 X 坐标' },
-            z: { type: 'number', description: '目标水平 Z 坐标' },
+            x: { type: 'number', description: 'X' },
+            z: { type: 'number', description: 'Z' },
           },
           required: ['x', 'z'],
           additionalProperties: false,
-          description: '可选朝向参考坐标 { x, z }，朝该点做长距 1 格精度定向细看（优先于 direction）',
+          description: '朝 { x, z } 定向细看（优先于 direction）',
         },
         lookDepth: {
           type: 'integer',
           minimum: 12,
           maximum: 32,
-          description: '定向细看纵深（格，12–32，默认 28）',
+          description: '定向纵深（12–32，默认 28）',
         },
         lookWidth: {
           type: 'integer',
           minimum: 7,
           maximum: 15,
-          description: '定向细看宽度（格，7–15 的奇数，默认 11）',
+          description: '定向宽度（7–15 奇数，默认 11）',
         },
       },
       additionalProperties: false,
@@ -261,6 +630,19 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
       const a = (args !== null && typeof args === 'object' && !Array.isArray(args)
         ? args
         : {}) as Record<string, Json>;
+      const rawPlayerName = typeof a['playerName'] === 'string' ? a['playerName'].trim() : '';
+      if (a['scope'] === 'player_gaze' || (a['scope'] === undefined && rawPlayerName !== '')) {
+        const gazeMaxDist =
+          typeof a['radius'] === 'number' && Number.isFinite(a['radius'])
+            ? Math.max(1, Math.min(64, Math.floor(a['radius'])))
+            : undefined;
+        return asJson(
+          runtime.inspectPlayerGaze({
+            ...(rawPlayerName !== '' ? { playerName: rawPlayerName } : {}),
+            ...(gazeMaxDist !== undefined ? { maxDistance: gazeMaxDist } : {}),
+          }),
+        );
+      }
       const scope =
         a['scope'] === 'local' ||
         a['scope'] === 'macro' ||
@@ -317,12 +699,13 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
         ...(skyCue !== null ? { skyCue } : {}),
       });
     },
+    render: renderCompactMcObserve,
   });
 
   const mcSay = defineTool<Json, Json>({
     name: 'mc_say',
     description:
-      '向 Minecraft 游戏公屏发送单行聊天消息（禁止靠普通输出文本在游戏内发言）。受急停拦截、单实体限速与 256 字符上限保护（超长直接拒发，不截断）。默认在当前工具批次完成后结束本回合；若发言后还需继续多步操作，设 continueTurn: true。说话纪律：一律用当前对话的自然语言口语发言，将所有物品/方块/生物英文 ID（如 spruce_log）译为自然名称，严禁把英文下划线注册名、X/20 数值、工具耐久分数、内部脚本名/错误码或“反射/避险反射/反射平息”等系统术语说进聊天（英文 ID 仅用于工具传参）；需要报点时附坐标，健康血量/饱食不要主动报数，仅在危急或偏饿时用玩家口语（如“快没血了，只剩两三格”“有点饿了”）表达；向玩家请求食物/补给最多问一次，对方说明自己也没有或稍后给后勿反复催要。',
+      '向 MC 公屏发送单行消息（<=256字符；无关消息请调 stay_silent 勿抢答）。默认结束本回合；还需操作设 continueTurn: true。使用当前对话口语，把 ID（如 spruce_log）译为自然名称，严禁输出注册名、X/20 数值、耐久分数或系统/脚本/反射术语；补给最多问一次。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -332,13 +715,11 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'string',
           minLength: 1,
           maxLength: 512,
-          description:
-            '要发送到游戏公屏的单行自然口语文本（清洗后上限 256 字符；禁止含英文下划线 ID、X/20 分数、耐久分数或内部代码）',
+          description: '单行口语文本（<=256字符，禁英文 ID/X/20/耐久/内部词）',
         },
         continueTurn: {
           type: 'boolean',
-          description:
-            '默认为 false（当前工具批次完成后结束本回合）；仅当发言后还需继续多步操作时设为 true',
+          description: '是否发言后继续本回合（默认 false）',
         },
       },
       required: ['text'],
@@ -371,7 +752,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcSetIdle = defineTool<Json, Json>({
     name: 'mc_set_idle',
     description:
-      '挂载、切换或卸载角色的「空闲小动作插槽（Idle Slot）」，默认空置（null，安静发呆）。适合在安全闲暇思考间隙挂一个自编/已保存的无害小动作脚本（仅开放只读感知 api.sense.* 与 moveTo/moveNear/moveDirection/lookAt/lookAround/emote/wait/stopMovement，严禁世界变更/容器/建造/攻击原语）；传 name: null 卸载恢复安静发呆。遇到前台 mc_run_behavior 或 P1 反射会在 0ms 立刻让位，仅在回到完全空闲且仍挂载时重新挂起。调用后请结束本回合交还控制权，严禁同回合调用 mc_status 或 mc_observe 轮询进度。',
+      '挂载/切换/卸载无害空闲小动作插槽（name=null 恢复发呆），仅可用只读感知与基础移动/表情，遇前台行动或反射立即让位。调用后请结束回合，严禁同回合调用 mc_status 或 mc_observe 轮询进度。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -381,18 +762,16 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: ['string', 'null'],
           minLength: 1,
           maxLength: 64,
-          description:
-            '要挂载/切换的空闲小动作脚本名（匹配 [a-z][a-z0-9_-]*），传 null 则卸载恢复安静发呆',
+          description: '空闲脚本名（[a-z][a-z0-9_-]*），null 卸载',
         },
         params: {
           type: 'object',
           additionalProperties: true,
-          description: '可选：传给空闲小动作脚本 run(api, params) 的可选参数对象',
+          description: '可选参数对象',
         },
         continueTurn: {
           type: 'boolean',
-          description:
-            '默认 false（成功设置或卸载空闲小动作后直接交还控制权，无需再补调 stay_silent）；仅当本回合还需继续发言或追加其他工具时设为 true',
+          description: '默认 false 直接交还控制权；还需操作设 true',
         },
       },
       required: ['name'],
@@ -424,7 +803,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcRunBehavior = defineTool<Json, Json>({
     name: 'mc_run_behavior',
     description:
-      '在隔离 Worker 沙箱中异步启动一次性行动（或预设 1–16 步行动队列 `queue` 步间零停顿连做，并可登记 `watchEvents` 关注的事件——一旦发生立即中断队列并拉起思考介入）。参数传错或缺少必要目标时会同步拦截并返回 `expectedParams` 字段说明（不启动 Worker），不确定某行为的参数怎么传时建议先调 `mc_list_behaviors({ name })` 查精确 schema。返回 status: "running"/"queued" 后请结束本回合交还控制权，不要在同回合调用 mc_status 或 mc_observe 轮询进度。内置常用脚本包括 build_blueprint、place_blocks（wall/floor/roof/pillar/stairs/bridge/line）、dig_blocks、interact_block、use_item_on_block、fight_hostile、hunt_animal、harvest_crops、move_direction、run_sequence、craft_item、ensure_tools、smelt_item、store_or_fetch_chest、collect_drops、eat_food、equip_item、goto_position、drop_to_player、sleep_in_bed 等。',
+      '异步启动单步行为脚本或 1–16 步队列 queue（可配 watchEvents）。参数不明查 mc_list_behaviors({ name })；启动后请结束回合，不要在同回合调用 mc_status 或 mc_observe 轮询进度。常用脚本含 build_blueprint、place_blocks、dig_blocks、interact_block、use_item_on_block、fight_hostile、hunt_animal、harvest_crops、move_direction、run_sequence、craft_item、ensure_tools、smelt_item、store_or_fetch_chest、collect_drops、eat_food、equip_item、goto_position、drop_to_player、sleep_in_bed 等。',
     mode: 'background',
     loops: ['main'],
     parameters: {
@@ -434,50 +813,44 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description:
-            '单步行动脚本名（与 queue 二选一；常用：place_blocks / place_utility / dig_blocks / interact_block / hunt_animal / harvest_crops / move_direction / craft_item / smelt_item / collect_drops / eat_food / equip_item / goto_position / store_or_fetch_chest / sleep_in_bed）',
+          description: '单步脚本名（与 queue 二选一）',
         },
         params: {
           type: 'object',
           additionalProperties: true,
-          description: '传给单步脚本 run(api, params) 的可选参数对象',
+          description: '脚本参数对象',
         },
         queue: {
           type: 'array',
           minItems: 1,
           maxItems: 16,
-          description:
-            '预设行动队列（1–16 步），每项为 { name, params?, label?, ignoreDanger? }（兼容 action/behavior 字段）；步间无缝连续执行无 LLM 停顿，配合 watchEvents 可在关注事件发生时立即中断并拉起思考',
+          description: '行动队列（1–16 步）：[{ name, params?, label?, ignoreDanger? }]',
         },
         queueMode: {
           type: 'string',
           enum: ['replace', 'append'],
-          description: '队列模式：replace（默认，清空旧队列并立即启动第 1 步）或 append（追加到当前在跑队列末尾）',
+          description: 'replace（默认）| append',
         },
         stopOnFailure: {
           type: 'boolean',
-          description: '队列某一步失败时是否立即中止后续步骤并回报（默认 true）',
+          description: '单步失败即停（默认 true）',
         },
         watchEvents: {
           type: 'array',
           maxItems: 12,
-          description:
-            '关注事件清单（最多 12 项；执行期间发生任一事件立即中断队列并拉起思考介入），支持简写字符串或 { kind, distance?, threshold?, species?, playerName?, blockName?, itemName?, position? }；常用：hostile_nearby / animal_nearby / player_nearby / player_chat / damaged / health_below / food_below / dusk / night / dawn / rain / inventory_full / item_acquired / reflex_triggered / block_nearby / near_position',
+          description: '中断并唤醒的事件清单（<=12 项，字符串或 { kind, ... }）',
         },
         overrideReflex: {
           type: 'boolean',
-          description:
-            '可选。当角色刚经历或正在执行生物遇险/挨打躲避时，下达新行动默认会自动接管并覆盖生物避险（指令完成后自动恢复本能躲避）；仅传 false 才会礼让正在进行的躲避，岩浆/着火/窒息/溺水等致命环境自救永不可中止。',
+          description: '默认覆盖生物避险反射并在完成后恢复；false 礼让（环境自救不可中止）',
         },
         ignoreDanger: {
           type: 'boolean',
-          description:
-            '可选，默认 false。单一危险/归属权总闸门：开启后统一放开高风险主动动作（自挖脚下支撑/岩浆/深坑、垂直直挖 straight_down/straight_up、缺镐强行徒手破开方块（无掉落）、非标准燃料烧炼、自封活埋、回收固定基地或非空熔炉、引爆 TNT/非主世界床/重生锚、使用岩浆打火石、攻打村民/铁傀儡/驯服宠物或迎战苦力怕与红线接敌）与触碰他人归属物（他人建筑、箱子/容器、告示牌、圈养牲畜）；物理不可达与底层隔离护栏永不放开。队列 queue 单步也可传 ignoreDanger 覆盖队列级设定。',
+          description: '默认 false；开启后放开高危主动操作与他人归属物（物理底线永不放开，queue 单步可覆盖）',
         },
         continueTurn: {
           type: 'boolean',
-          description:
-            '默认 false（自主观察/巡检回合成功启动行动后直接交还控制权，无需再补调 stay_silent）；仅当本回合还需继续发言或追加其他工具时设为 true',
+          description: '默认 false 交还控制权；还需操作设 true',
         },
       },
       additionalProperties: false,
@@ -537,8 +910,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
 
   const mcStopBehavior = defineTool<Json, Json>({
     name: 'mc_stop_behavior',
-    description:
-      '立即硬终止当前正在运行的 Minecraft 行动脚本 Worker 并清零移动控制状态；若当前运行的是前台 Task 且未传 includeIdle=true，停止后若仍挂载有空闲小动作插槽（Idle Slot）可重新挂起；传入 includeIdle: true 则同时卸载空闲插槽。',
+    description: '硬终止当前行为并清零移动；默认停前台后可恢复空闲插槽，传 includeIdle: true 一并卸载。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -547,11 +919,11 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
         reason: {
           type: 'string',
           maxLength: 200,
-          description: '可选停止原因说明',
+          description: '停止原因',
         },
         includeIdle: {
           type: 'boolean',
-          description: '若为 true，同时卸载已挂载的空闲小动作插槽（默认 false）',
+          description: '同时卸载空闲插槽（默认 false）',
         },
       },
       additionalProperties: false,
@@ -570,7 +942,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcStatus = defineTool<Json, Json>({
     name: 'mc_status',
     description:
-      '仅用于在交还控制权后排查未预期的异常或确认状态；严禁在刚调用完 mc_run_behavior 或 mc_set_idle 的同一回合内调用本工具轮询进度。只读查询角色运行时状态机、当前空闲插槽、活跃脚本、最近 5 次脚本结果、可选活动半径与反射通道状态。',
+      '只读查询运行时状态机、插槽、最近结果与反射开关；严禁在刚调用完 mc_run_behavior 或 mc_set_idle 的同一回合内调用本工具轮询进度。',
     mode: 'read',
     loops: ['main'],
     parameters: {
@@ -586,7 +958,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcListBehaviors = defineTool<Json, Json>({
     name: 'mc_list_behaviors',
     description:
-      '查询行动脚本实时能力清单与入参结构 `paramsSchema`。默认无参调用仅返回轻量目录（name、一句话 description、source/version 等，省略完整 `paramsSchema`）；仅当显式传入 `name` 或 `names`（最多 8 个，如 `["dig_blocks", "craft_item"]`）时才返回对应脚本的完整 `paramsSchema`。已在【常用行动参数速查】中列出核心字段的动作可直接调 mc_run_behavior 执行，仅对速查未列出的行为或参数报错时才按需传 `name`/`names` 查询。',
+      '查询行动脚本实时能力清单与入参结构 `paramsSchema`：无参返回轻量目录；仅传入 `name` 或 `names`（<=8个）时才返回完整 `paramsSchema`。速查已列脚本可直接运行。',
     mode: 'read',
     loops: ['main'],
     parameters: {
@@ -596,13 +968,13 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: '可选：精确过滤只查单个行为脚本的描述与完整 paramsSchema（如 "dig_blocks"）；不传 name/names 时仅返回轻量目录（省略 paramsSchema）',
+          description: '查单个脚本完整 paramsSchema（省略返回目录）',
         },
         names: {
           type: 'array',
           maxItems: 8,
           items: { type: 'string', minLength: 1, maxLength: 64 },
-          description: '可选：一次批量查询多个行为脚本的描述与完整 paramsSchema（最多 8 个，如 ["dig_blocks", "craft_item"]）',
+          description: '批量查最多 8 个脚本 paramsSchema',
         },
       },
       additionalProperties: false,
@@ -747,7 +1119,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcSelectBehavior = defineTool<Json, Json>({
     name: 'mc_select_behavior',
     description:
-      '由主脑显式切换指定行动脚本当前线上生效的实现版本：可选 builtin（插件内置原版）、latest（仓库最新存入候选版）或指定版本 version。选用 version 前必须先用 `fs_read` 读 `minecraft/behaviors/<name>@v<N>.js` 审阅确认；版本号 N 取自 mc_list_behaviors 返回的 storedVersions[].version，`fs_ls` 需传 includeHidden: true 才会列出 `@v*` 文件（`fs_read` 可直接读指定路径）。',
+      '显式切换脚本线上版本：builtin / latest / version（切指定 version 前须先用 fs_read 读 @v<N>.js 确认）。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -757,17 +1129,17 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: '行动脚本名称',
+          description: '脚本名',
         },
         target: {
           type: 'string',
           enum: ['builtin', 'version', 'latest'],
-          description: '切换目标：builtin（切回内置原版）/ latest（启用最新存入版）/ version（启用指定版本号）',
+          description: 'builtin | latest | version',
         },
         version: {
           type: 'integer',
           minimum: 1,
-          description: '当 target="version" 时必填的正整数版本号（v1, v2, ...）',
+          description: 'target="version" 时必填版本号',
         },
       },
       required: ['name', 'target'],
@@ -799,7 +1171,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcSetReflexPolicy = defineTool<Json, Json>({
     name: 'mc_set_reflex_policy',
     description:
-      '查看或调整单条 Minecraft 反射通道策略。全部 9 条反射通道默认开启（enabled: true），角色可按需关闭或重新开启任意单条反射（关闭 on-drowning 也会暂停空闲水面自动踩水；已关闭通道会显示在当前世界视野，并在死亡重生后保持）；不传 policy 或 channel="all" 时只读返回当前全部通道开关。硬性安全底线：player / knownAlly / unknown 通道严禁开启 allowAttack。',
+      '查询或开关 9 条反射通道（默认全开；省略 policy 或 channel="all" 只读查询；player/knownAlly/unknown 严禁开启 allowAttack）。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -809,32 +1181,31 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description:
-            '反射通道 ID（on-lava-fire / on-suffocating / on-drowning / on-creeper-fuse / on-threat-nearby / on-damaged / on-player-damage / on-unknown-damage / on-player-approach），或传 "all" 仅查询全部通道开关',
+          description: '通道 ID 或 "all"（仅查询）',
         },
         policy: {
           type: 'object',
           properties: {
-            enabled: { type: 'boolean', description: '是否启用该反射通道' },
+            enabled: { type: 'boolean', description: '是否启用' },
             prefer: {
               type: 'array',
               items: { type: 'string', minLength: 1 },
               maxItems: 8,
-              description: '优先选择的候选动作 ID 列表',
+              description: '优先动作 ID 列表',
             },
             allowAttack: {
               type: 'boolean',
-              description: '是否允许攻击候选（player/knownAlly/unknown 强制为 false）',
+              description: '允许反击（player/knownAlly/unknown 强制 false）',
             },
             priority: {
               type: 'integer',
               minimum: 0,
               maximum: 1000,
-              description: '可选通道优先级覆盖',
+              description: '通道优先级',
             },
           },
           additionalProperties: false,
-          description: '可选：要更新的通道反射策略字段；省略时仅返回当前通道开关状态',
+          description: '更新策略（省略则只读查询）',
         },
       },
       required: ['channel'],
@@ -993,7 +1364,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcBlueprint = defineTool<Json, Json>({
     name: 'mc_blueprint',
     description:
-      '无模板蓝图设计与实景体检/留档工具：建房、搭桥或开垦成片农田前，须先调用 mc_observe 看清周边地形并理清方案，再调 op="design"（全新规划）或 op="revise"（基于已有蓝图 ID 修订/扩建），把锚点、近场地形描述 terrainSummary 与完整详细设计需求 prompt 发起蓝图规划（异步后台演算尺寸、做结构防错检查并生成分层草图留档，画好后自动提醒；支持多张不同 ID 蓝图并行起草）；支持 status（查看后台正在起草的蓝图阶段与进度）、cancel（取消指定或全部进行中的后台起草）、list（查当前世界所有留档蓝图与在制任务）、get（读设计简报/说明/分层切片/清单）、verify（只读图纸完整性校验：核对蓝图已登记 blocks 缺块/错材坐标、预设 reservedAir 阻挡与材料缺口，不扫屋内其他区域）、inspect_interior（闭合房屋室内净空与多余物排查：扫描整座房屋内部三维空间，查出蓝图外多余泥土/脚手架/杂物及额外家具，返回具体名称与精确坐标，盖完房或清理室内时调用）与 delete。施工、中断续建或灾后损毁修补统一调 mc_run_behavior({ name: "build_blueprint", params: { id } })。',
+      '共享无模板蓝图规划与体检工具（同伴可共享协同）：先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）；支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。施工、续建或拆脚手架调 build_blueprint。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -1001,20 +1372,34 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
       properties: {
         op: {
           type: 'string',
-          enum: ['design', 'revise', 'status', 'cancel', 'list', 'get', 'verify', 'inspect_interior', 'delete'],
-          description:
-            '操作类型：design(新设计) | revise(改图/扩建) | status(查在制进度) | cancel(取消在制) | list | get | verify(查图纸已登记方块缺块/错材与缺料，不扫屋内杂物) | inspect_interior(专门扫描闭合房屋内部蓝图外多余泥土/脚手架/杂物/额外家具与坐标，与 verify 分开) | delete',
+          enum: ['design', 'revise', 'adopt_live', 'status', 'cancel', 'list', 'get', 'verify', 'scaffolds', 'inspect_interior', 'delete'],
+          description: 'design | revise | adopt_live | status | cancel | list | get | verify | scaffolds | inspect_interior | delete',
+        },
+        perimeterMargin: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 12,
+          description: 'scaffolds 外围半径（默认 6）',
+        },
+        scope: {
+          type: 'string',
+          enum: ['patch', 'renovate'],
+          description: 'revise 范围：patch（微调）| renovate（原地翻修）',
+        },
+        adoptMissingAsRemoved: {
+          type: 'boolean',
+          description: 'adopt_live 时同步删去实景缺失格（默认 false）',
         },
         id: {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: '蓝图 ID（小写字母开头，匹配 [a-z][a-z0-9_-]*，如 home_cabin / east_farm）',
+          description: '蓝图 ID（[a-z][a-z0-9_-]*）',
         },
         label: {
           type: 'string',
           maxLength: 80,
-          description: '可选可读标题（如 "河畔木石斜顶小屋"、"全封闭小麦农田"）',
+          description: '可读标题',
         },
         anchor: {
           type: 'object',
@@ -1025,44 +1410,42 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           },
           required: ['x', 'y', 'z'],
           additionalProperties: false,
-          description: 'design/revise 可选建造锚点 { x, y, z }；留空默认取当前脚下位置',
+          description: '锚点 { x, y, z }（默认脚下）',
         },
         footprintHint: {
           type: 'string',
           maxLength: 120,
-          description: 'design/revise 可选期望占地与层高提示（如 "7x7 含门廊，檐高4坡顶至6"、"5x5 耕地加一圈闭合围栏"）',
+          description: '期望占地与层高提示',
         },
         terrainSummary: {
           type: 'string',
           minLength: 4,
           maxLength: 1200,
-          description:
-            'design/revise 建议提供：你观察到的近场地形情况（坡度高低、是否有杂树土包需要削平/填高、旁边水体是静态真水源还是流水、老屋/玩家建筑方位避让等；自然地形可按需修整）',
+          description: '近场地形摘要（坡度/水源/需避让建筑）',
         },
         prompt: {
           type: 'string',
           minLength: 10,
           maxLength: 2400,
-          description:
-            'design/revise 必填：写清你的完整详细设计要求（建筑风格与分区布局、建材搭配[如圆石地基+木柱+木板墙]、坡屋顶/挑檐、玻璃窗与门廊台阶、室内家具照明配置或农田静水源/全闭合围栏与栅栏门要求、地形如何因地制宜或铲平、与材料预算约束）。禁止只写两三个字敷衍。',
+          description: 'design/revise 必填完整详细设计需求（风格/建材/结构/内饰/地形与材料预算）',
         },
         strictMaterials: {
           type: 'boolean',
-          description: '是否严格要求与蓝图完全一致的建材（默认 false，允许同类木板/石料互代）',
+          description: '禁止同类木石互代（默认 false）',
         },
         includeBlocks: {
           type: 'boolean',
-          description: 'op="get" 时设为 true 返回完整 blocks 坐标数组（默认 >256 格省略）',
+          description: 'get 时返回完整 blocks（默认 >256 格省略）',
         },
         status: {
           type: 'string',
           enum: ['planned', 'in_progress', 'completed', 'damaged', 'demolished'],
-          description: 'list 时按状态过滤',
+          description: 'list 状态过滤',
         },
         reason: {
           type: 'string',
           maxLength: 200,
-          description: 'cancel 时可选取消原因说明',
+          description: 'cancel 原因',
         },
       },
       required: ['op'],
@@ -1080,7 +1463,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcTactic = defineTool<Json, Json>({
     name: 'mc_tactic',
     description:
-      '伙伴自主配置三类战斗战术路由的工具（只看说明与战绩摘要，不展示源码）：支持 list（查看战术库中各方案的简要行为说明、实战统计及当前三槽位已挂载的路由）、set_route（在 combat_engage 主动迎敌 / combat_assist 日常自卫护主 / encounter_reaction 遇怪瞬间反应 的指定条件分支启用某战术，无使用门槛、立即生效）、remove_route（从分支撤下某条规则回到默认打法）与 reset（一键恢复单槽或全部默认打法）。不喜欢的方案可随时替换或撤下。',
+      '查看或覆盖三类战斗战术路由（只看说明与战绩；冒烟新战术会自动试跑挂载，也可手动固定或退回默认）：list | set_route | remove_route | reset。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -1089,26 +1472,29 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
         op: {
           type: 'string',
           enum: ['list', 'set_route', 'remove_route', 'reset'],
-          description: '操作类型：list | set_route | remove_route | reset',
+          description: '操作：list | set_route | remove_route | reset',
         },
         slot: {
           type: 'string',
           enum: ['combat_engage', 'combat_assist', 'encounter_reaction'],
-          description: '目标战斗槽位：主动迎敌 combat_engage / 日常自卫护主 combat_assist / 遇怪第一反应 encounter_reaction',
+          description: '槽位：combat_engage | combat_assist | encounter_reaction',
         },
         tacticId: {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: 'set_route 时填入要启用的战术 ID（来自 op="list" 的 library）',
+          description: 'set_route 战术 ID',
         },
         ruleId: {
           type: 'string',
           minLength: 1,
           maxLength: 96,
-          description: 'remove_route 时指定要删除的规则 ID',
+          description: 'remove_route 规则 ID',
         },
-        matcher: MC_TACTIC_MATCHER_SCHEMA,
+        matcher: {
+          ...MC_TACTIC_MATCHER_SCHEMA,
+          description: '可选匹配条件（set_route 省略时默认沿用该战术自身的 suggestedMatcher）',
+        },
       },
       required: ['op'],
       additionalProperties: false,
@@ -1124,54 +1510,53 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
 
   const mcInspectBlocks = defineTool({
     name: 'mc_inspect_blocks',
-    description:
-      '按需精确检查当前可视方块（严守 Anti-Xray 视线遮挡）：可查单坐标完整方块名/BlockState/光照/告示牌/展示框、按方块名或包围盒检索位置，或输出垂直立面剖面（含原木轴向/楼梯朝向/混材统计/屋檐高度提示）。',
+    description: '精确检查可视方块状态、按名/范围检索或输出垂直立面剖面（严守视线遮挡）。',
     loops: ['main'],
     parameters: {
       type: 'object',
       properties: {
         targetPos: {
           ...MC_BLOCK_POS_SCHEMA,
-          description: '单点精确检查的目标方块坐标，或立面剖面参考中心点',
+          description: '单点或剖面中心坐标',
         },
         from: {
           ...MC_BLOCK_POS_SCHEMA,
-          description: '范围检索/立面剖面起点坐标（需与 to 成对使用，单次最多 2048 格）',
+          description: '起点（配 to；默认 <=2048 格，有 blockName <=32768 格）',
         },
         to: {
           ...MC_BLOCK_POS_SCHEMA,
-          description: '范围检索/立面剖面终点坐标（需与 from 成对使用，单次最多 2048 格）',
+          description: '终点（配 from）',
         },
         blockName: {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: '按方块英文名或中文名检索可视范围内的方块位置',
+          description: '中英文方块名过滤',
         },
         radius: {
           type: 'number',
           minimum: 1,
-          maximum: 16,
-          description: '检查最大视距半径（1-16 格，默认 12）',
+          maximum: 24,
+          description: '视距半径（1–16，有 blockName 可达 24，默认 12）',
         },
         limit: {
           type: 'number',
           minimum: 1,
           maximum: 128,
-          description: '检索返回的最大匹配条数（1-128，默认 48）',
+          description: '最大条数（默认 48）',
         },
         crossSection: {
           type: 'string',
           enum: ['xy', 'zy', 'facade'],
-          description: '垂直剖面方向：xy / zy / facade（自动选正对观察者的立面）',
+          description: '剖面方向：xy | zy | facade',
         },
         yMin: {
           type: 'number',
-          description: '剖面或检索的最小高度 Y 坐标',
+          description: '最小 Y',
         },
         yMax: {
           type: 'number',
-          description: '剖面或检索的最大高度 Y 坐标',
+          description: '最大 Y',
         },
       },
       additionalProperties: false,
@@ -1187,21 +1572,20 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
 
   const mcInventory = defineTool({
     name: 'mc_inventory',
-    description:
-      '精确查看角色当前完整背包、装备、特殊道具与已知箱存/熔炉缓存：列出所有工具独立实例耐久、附魔名称与等级、穿戴护甲、副手物品、快捷栏 0-8 槽布局与可选物品过滤。',
+    description: '查看完整背包、工具耐久/附魔、装备、副手与已知箱存/熔炉缓存。',
     loops: ['main'],
     parameters: {
       type: 'object',
       properties: {
         includeLedger: {
           type: 'boolean',
-          description: '是否附带当前世界与维度已记忆的箱子/熔炉物品缓存（默认 true）',
+          description: '附带箱存/熔炉缓存（默认 true）',
         },
         itemFilter: {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: '可选按英文或中文物品名子串过滤背包、装备与箱存缓存',
+          description: '中英文物品名过滤',
         },
       },
       additionalProperties: false,
@@ -1334,6 +1718,389 @@ export function createMcEmoteTools(
   return [mcPlayYsmEmote];
 }
 
+function parseVisionCaptureArgs(
+  a: Record<string, Json>,
+  selfYsmModelId: string | null,
+): VisionCaptureRequest {
+  const cameraModeRaw = a['cameraMode'];
+  const cameraMode: VisionCameraMode | undefined =
+    cameraModeRaw === 'first_person' ||
+    cameraModeRaw === 'third_person_back' ||
+    cameraModeRaw === 'third_person_front'
+      ? cameraModeRaw
+      : undefined;
+  const depthOverlayRaw = a['depthOverlay'];
+  const depthOverlay: VisionDepthOverlayMode | undefined =
+    depthOverlayRaw === 'none' || depthOverlayRaw === 'grid' || depthOverlayRaw === 'side_by_side'
+      ? depthOverlayRaw
+      : undefined;
+
+  let lookAt: VisionCaptureRequest['lookAt'];
+  const lookAtEntity = typeof a['lookAtEntity'] === 'string' ? a['lookAtEntity'].trim() : '';
+  const lookAtPos = a['lookAtPos'];
+  if (lookAtEntity !== '') {
+    lookAt = { entityName: lookAtEntity };
+  } else if (
+    lookAtPos !== null &&
+    typeof lookAtPos === 'object' &&
+    !Array.isArray(lookAtPos) &&
+    typeof (lookAtPos as Record<string, unknown>)['x'] === 'number' &&
+    typeof (lookAtPos as Record<string, unknown>)['y'] === 'number' &&
+    typeof (lookAtPos as Record<string, unknown>)['z'] === 'number'
+  ) {
+    const p = lookAtPos as Record<string, number>;
+    lookAt = { x: p['x']!, y: p['y']!, z: p['z']! };
+  }
+
+  return {
+    ...(cameraMode !== undefined ? { cameraMode } : {}),
+    ...(depthOverlay !== undefined ? { depthOverlay } : {}),
+    ...(lookAt !== undefined ? { lookAt } : {}),
+    ...(typeof a['yawOffsetDeg'] === 'number' ? { yawOffsetDeg: a['yawOffsetDeg'] } : {}),
+    ...(typeof a['pitchOffsetDeg'] === 'number' ? { pitchOffsetDeg: a['pitchOffsetDeg'] } : {}),
+    ...(typeof a['fov'] === 'number' ? { fov: a['fov'] } : {}),
+    ...(typeof a['width'] === 'number' ? { width: a['width'] } : {}),
+    ...(typeof a['height'] === 'number' ? { height: a['height'] } : {}),
+    ...(typeof a['maxDistance'] === 'number' ? { maxDistance: a['maxDistance'] } : {}),
+    selfYsmModelId,
+  };
+}
+
+/**
+ * 为启用 `vision.enabled` 的实体构造双轨 RGB-D 视觉与 OpenCV 快速识别工具：
+ *   - `mc_vision_look`（慢速真看图）
+ *   - `mc_vision_cv`（快速 OpenCV+景深，默认纯文字；可选返回标注图）
+ *   - `mc_vision_pattern`（管理/测试自编 OpenCV+景深模式）
+ */
+export function createMcVisionTools(
+  runtime: CharacterRuntime,
+): readonly ToolDefinition<Json, Json>[] {
+  const asObj = (raw: unknown): Record<string, Json> =>
+    raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, Json>)
+      : {};
+
+  const mcVisionLook = defineTool<Json, Json>({
+    name: 'mc_vision_look',
+    description: '【慢速·真实图像】按需渲染 MC 3D 实景图并附上；日常快速测距/障碍检测优先用 mc_vision_cv。',
+    mode: 'read',
+    loops: ['main'],
+    parameters: {
+      type: 'object',
+      properties: {
+        cameraMode: {
+          type: 'string',
+          enum: ['first_person', 'third_person_back', 'third_person_front'],
+          description: '视角：first_person（默认）| third_person_back | third_person_front',
+        },
+        lookAtPos: MC_BLOCK_POS_SCHEMA,
+        lookAtEntity: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '镜头对准玩家或生物名',
+        },
+        yawOffsetDeg: {
+          type: 'number',
+          minimum: -180,
+          maximum: 180,
+          description: '水平偏角（度，正右负左）',
+        },
+        pitchOffsetDeg: {
+          type: 'number',
+          minimum: -85,
+          maximum: 85,
+          description: '垂直偏角（度，正上负下）',
+        },
+        fov: {
+          type: 'number',
+          minimum: 40,
+          maximum: 105,
+          description: '垂直 FOV（默认 75）',
+        },
+        depthOverlay: {
+          type: 'string',
+          enum: ['none', 'grid', 'side_by_side'],
+          description: '景深叠加：grid（默认）| side_by_side | none',
+        },
+        width: { type: 'integer', minimum: 240, maximum: 800, description: '宽（默认 640）' },
+        height: { type: 'integer', minimum: 160, maximum: 480, description: '高（默认 360）' },
+        maxDistance: {
+          type: 'integer',
+          minimum: 12,
+          maximum: 160,
+          description: '渲染视距（默认 96，上限 160）',
+        },
+      },
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      const vision = runtime.getVisionService();
+      const ctx = runtime.getVisionCaptureContext();
+      if (vision === null || ctx === null) {
+        return { ok: false, error: '当前身体未在线或视觉模块未启用' };
+      }
+      const req = parseVisionCaptureArgs(asObj(args), ctx.selfYsmModelId);
+      const res = await vision.look(ctx.bot, ctx.entityId, req, exec.signal);
+      exec.attachImages?.([
+        {
+          type: 'image',
+          mimeType: 'image/png',
+          base64: res.pngBase64,
+          altText: res.altText,
+        },
+      ]);
+      return asJson({
+        ok: true,
+        speedNote: '真实图像已附带在本轮上下文中（仅本轮临时可见，不会写入长期记忆）。',
+        cameraMode: res.frame.pose.cameraMode,
+        source: res.frame.source,
+        width: res.imageWidth,
+        height: res.imageHeight,
+        depthOverlay: res.depthOverlay,
+        renderMs: res.frame.meta.renderMs,
+        blockCount: res.frame.meta.blockCount,
+        entityCount: res.frame.meta.entityCount,
+        ysmTaggedEntities: res.frame.meta.ysmTaggedEntities,
+        depthSummaryBlocks: res.depthSummary,
+      });
+    },
+  });
+
+  const mcVisionCv = defineTool<Json, Json>({
+    name: 'mc_vision_cv',
+    description:
+      '【快速·OpenCV+景深】本地运行视觉模式（corridor_depth / building_outline_check / color_depth_locator / scene_change_diff 或自定义），默认纯文字返回（returnAnnotatedImage=true 才附标注图）。',
+    mode: 'read',
+    loops: ['main'],
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '内置或自定义模式名',
+        },
+        params: {
+          type: 'object',
+          description: '模式参数',
+        },
+        returnAnnotatedImage: {
+          type: 'boolean',
+          description: '是否附带标注图（默认 false）',
+        },
+        cameraMode: {
+          type: 'string',
+          enum: ['first_person', 'third_person_back', 'third_person_front'],
+        },
+        lookAtPos: MC_BLOCK_POS_SCHEMA,
+        lookAtEntity: { type: 'string', minLength: 1, maxLength: 64 },
+        yawOffsetDeg: { type: 'number', minimum: -180, maximum: 180 },
+        pitchOffsetDeg: { type: 'number', minimum: -85, maximum: 85 },
+        maxDistance: { type: 'integer', minimum: 12, maximum: 160 },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      const vision = runtime.getVisionService();
+      const ctx = runtime.getVisionCaptureContext();
+      if (vision === null || ctx === null) {
+        return { ok: false, error: '当前身体未在线或视觉模块未启用' };
+      }
+      const a = asObj(args);
+      const pattern = typeof a['pattern'] === 'string' ? a['pattern'].trim() : '';
+      const params =
+        a['params'] !== null && typeof a['params'] === 'object' && !Array.isArray(a['params'])
+          ? (a['params'] as Record<string, unknown>)
+          : undefined;
+      const returnAnnotatedImage = a['returnAnnotatedImage'] === true;
+      const capture = parseVisionCaptureArgs(a, ctx.selfYsmModelId);
+
+      const res = await vision.runCvPattern(
+        ctx.bot,
+        ctx.entityId,
+        {
+          pattern,
+          ...(params !== undefined ? { params } : {}),
+          capture,
+          returnAnnotatedImage,
+        },
+        exec.signal,
+      );
+
+      let annotatedImageAttached = false;
+      if (returnAnnotatedImage && res.annotatedPngBase64 !== undefined) {
+        exec.attachImages?.([
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            base64: res.annotatedPngBase64,
+            ...(res.altText !== undefined ? { altText: res.altText } : {}),
+          },
+        ]);
+        annotatedImageAttached = true;
+      }
+
+      return asJson({
+        ok: res.ok,
+        pattern: res.pattern,
+        source: res.source,
+        renderMs: res.renderMs,
+        cvDurationMs: res.cvDurationMs,
+        centerDepthBlocks: res.centerDepthBlocks,
+        drawCommandCount: res.drawCommandCount,
+        annotatedImageAttached,
+        ...(res.result !== undefined ? { result: res.result } : {}),
+        ...(res.error !== undefined ? { error: res.error } : {}),
+      });
+    },
+  });
+
+  const mcVisionPattern = defineTool<Json, Json>({
+    name: 'mc_vision_pattern',
+    description:
+      '管理与调试你自己的 OpenCV + 景深快速视觉识别模式：list 列出所有内置与自定义模式；get 查看源码与默认参数；save 保存/更新自定义 JS 模式；test 在当前实景帧上试跑一段模式代码（可选 returnAnnotatedImage:true 亲眼看标注效果）；delete 删除自定义模式。模式入口签名：function run(frame, cv, draw, params)。',
+    mode: 'write',
+    loops: ['main'],
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'save', 'test', 'delete'],
+          description: '操作类型',
+        },
+        name: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '模式名称（get / save / delete 必填；小写字母开头，仅含 a-z/0-9/_/-）',
+        },
+        description: {
+          type: 'string',
+          maxLength: 300,
+          description: '模式用途简述（save 时推荐填写）',
+        },
+        code: {
+          type: 'string',
+          description: 'JS 代码（save / test 必填），需定义 function run(frame, cv, draw, params) 并返回 JSON 摘要',
+        },
+        defaultParams: {
+          type: 'object',
+          description: '可选：模式默认参数对象（save 时使用）',
+        },
+        params: {
+          type: 'object',
+          description: '可选：试跑参数对象（test 时使用）',
+        },
+        returnAnnotatedImage: {
+          type: 'boolean',
+          description: '可选：test 时是否回传标注图供亲眼调试（默认 false）',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    async execute(args, exec) {
+      const vision = runtime.getVisionService();
+      const ctx = runtime.getVisionCaptureContext();
+      if (vision === null || ctx === null) {
+        return { ok: false, error: '当前身体未在线或视觉模块未启用' };
+      }
+      const a = asObj(args);
+      const action = typeof a['action'] === 'string' ? a['action'] : '';
+      const store = vision.getPatternStore(ctx.entityId);
+
+      if (action === 'list') {
+        const list = await store.list();
+        return asJson({
+          ok: true,
+          count: list.length,
+          patterns: list.map((p) => ({
+            name: p.name,
+            builtin: p.builtin,
+            description: p.description,
+            defaultParams: p.defaultParams,
+          })),
+        });
+      }
+
+      if (action === 'get') {
+        const name = typeof a['name'] === 'string' ? a['name'].trim() : '';
+        if (name === '') return { ok: false, error: '缺少模式名称 name' };
+        const rec = await store.get(name);
+        if (rec === null) return { ok: false, error: `未找到视觉模式 "${name}"` };
+        return asJson({ ok: true, pattern: rec });
+      }
+
+      if (action === 'save') {
+        const name = typeof a['name'] === 'string' ? a['name'].trim() : '';
+        const description = typeof a['description'] === 'string' ? a['description'] : '';
+        const code = typeof a['code'] === 'string' ? a['code'] : '';
+        const defaultParams =
+          a['defaultParams'] !== null &&
+          typeof a['defaultParams'] === 'object' &&
+          !Array.isArray(a['defaultParams'])
+            ? (a['defaultParams'] as Record<string, unknown>)
+            : {};
+        const saved = await store.save({ name, description, code, defaultParams });
+        return asJson(saved);
+      }
+
+      if (action === 'delete') {
+        const name = typeof a['name'] === 'string' ? a['name'].trim() : '';
+        if (name === '') return { ok: false, error: '缺少模式名称 name' };
+        const del = await store.delete(name);
+        return asJson(del);
+      }
+
+      if (action === 'test') {
+        const code = typeof a['code'] === 'string' ? a['code'] : '';
+        const params =
+          a['params'] !== null && typeof a['params'] === 'object' && !Array.isArray(a['params'])
+            ? (a['params'] as Record<string, unknown>)
+            : undefined;
+        const returnAnnotatedImage = a['returnAnnotatedImage'] === true;
+        const res = await vision.testInlinePattern(
+          ctx.bot,
+          ctx.entityId,
+          code,
+          params,
+          returnAnnotatedImage,
+          exec.signal,
+        );
+        let annotatedImageAttached = false;
+        if (returnAnnotatedImage && res.annotatedPngBase64 !== undefined) {
+          exec.attachImages?.([
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              base64: res.annotatedPngBase64,
+              ...(res.altText !== undefined ? { altText: res.altText } : {}),
+            },
+          ]);
+          annotatedImageAttached = true;
+        }
+        return asJson({
+          ok: res.ok,
+          cvDurationMs: res.cvDurationMs,
+          renderMs: res.renderMs,
+          drawCommandCount: res.drawCommandCount,
+          annotatedImageAttached,
+          ...(res.result !== undefined ? { result: res.result } : {}),
+          ...(res.error !== undefined ? { error: res.error } : {}),
+        });
+      }
+
+      return { ok: false, error: `未知操作 action="${action}"` };
+    },
+  });
+
+  return [mcVisionLook, mcVisionCv, mcVisionPattern];
+}
+
 /**
  * 将全部 12 个标准 `mc_*` 工具（及按目录配置挂载的 YSM 外观/动作工具）与
  * `mc-world-view` 动态上下文挂载到指定实体的 `scope.ctx`，返回幂等卸载函数（按逆序注销）。
@@ -1362,6 +2129,12 @@ export function registerMcEntityTools(
     disposers.push(() => runtime.setEmoteToolMounted(false));
   } else {
     runtime.setEmoteToolMounted(false);
+  }
+
+  if (runtime.hasVisionEnabled()) {
+    for (const tool of createMcVisionTools(runtime)) {
+      disposers.push(scope.ctx.tools.register(tool));
+    }
   }
 
   disposers.push(
@@ -1479,7 +2252,7 @@ export function createMcReflectionTools(
   const mcTacticPropose = defineTool<Json, Json>({
     name: 'mc_tactic_propose',
     description:
-      '提交新的或迭代的 Minecraft 战斗战术进入战术库（强制先过 3 场景冒烟测试并生成面向伙伴的自然语言 `summary`；只存入战术库与提醒伙伴，绝不自动挂载路由，由伙伴自己决定是否启用与更换）。',
+      '提交新的或迭代的 Minecraft 战斗战术进入战术库（强制先过 3 场景冒烟测试并生成面向伙伴的自然语言 `summary`；若伙伴未手动固定同条件规则，会自动以 `auto_trial` 试跑挂载上线，并在崩溃或连败时自动回退默认；伙伴仍可随时用 `mc_tactic` 固定、更换或退回默认）。',
     mode: 'write',
     loops: ['reflection'],
     parameters: {
@@ -1570,10 +2343,11 @@ export function registerMcReflectionTools(
           '  1. `combat_engage`：导出 `export async function engage(api, params)`，负责 `fight_hostile` 主动迎战或接敌拉扯。',
           '  2. `combat_assist`：导出 `export async function assist(api, params)`，负责闲暇、护卫与协同期间的自卫反击与护主协同（`params` 含 `maxDurationMs`、`ownerName`、`triggeredByOwner`、`initialTargetHandle`、`snapshot`；外层仍有冷却、玩家喊停与 ≤10s 硬护栏）。',
           '  3. `encounter_reaction`：导出 `export async function react(api, snapshot)`，在预热常驻沙箱热执行（**硬限时 <= 1500ms**），负责突发遇怪/受击/苦力怕引信的第一拍瞬间反应。',
-          '- **产脚本与挂载彻底分离**：',
+          '- **自动试跑挂载与伙伴主权闭环**：',
           '  - 先用 `reflection_query_trials` 获取层 2 长期战绩及层 1 最近完整未截断实时过程轨迹 `recentLiveTrials`，定位实际失利/高损原因；',
           '  - 先用 `mc_tactic_test` 跑通 3 场景冒烟，再调用 `mc_tactic_propose` 存入战术库并写清纯自然语言 `summary`（绝不写代码或工程词）；',
-          '  - **严禁替伙伴自动挂载路由**！新脚本只入库并提醒伙伴，由伙伴自己在主循环按需选用、随时替换或切回默认打法（无 10 场锁定门槛）。',
+          '  - 冒烟通过后会自动以试跑路由（`auto_trial`）上线收集实战数据；若运行崩溃或连续失利会自动卸载回默认并发送 `setback` 信号；伙伴通过 `mc_tactic` 手动固定（`partner`）或 `remove_route`/`reset` 停用的规则优先保留。',
+          '  - matcher 的 `entityTypes` 按族群语义解析：同类变体（如 `["skeleton","stray","pillager"]`、`["zombie","husk","drowned","zombie_villager"]`、`["spider","cave_spider"]`）表示任一命中；跨族群（如 `["creeper","zombie","husk"]`）表示组合同时在场才命中。',
           '- **敌我动作与位置感知 `api.sense.combatSnapshot({ maxDistance? })`**：',
           '  - `self`：position、velocity、yaw、health、food、onGround、inWater、hasShield、shieldRaised、attackCooldownRemainingMs、hasBow、arrowCount、weaponTier。',
           '  - `enemies[]`：handle、name、role (`melee|ranged|explosive|aerial|boss`)、position、distance、horizontalDistance、dy、velocity、closingSpeed (>0 表示正高速冲近)、facingSelfDot / facingSelf、hasLineOfSight、heldItem、**isDrawingBow / handActiveMs**（拉弓蓄力时长）、**isIgnited / fuseRemainingEstMs**（苦力怕引信倒计时）、lastSwingMsAgo、lastHurtMsAgo。',

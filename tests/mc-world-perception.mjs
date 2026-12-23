@@ -52,6 +52,7 @@ import {
   formatDamageCauseCn,
   formatMcInventoryFullText,
   formatMcOutcomeReason,
+  formatMcVitalsSlotText,
 } from '../dist/perception/narrative.js';
 import {
   getCapturedDamageTypes,
@@ -66,6 +67,7 @@ import {
   summarizeFarEntities,
 } from '../dist/perception/entity-awareness.js';
 import {
+  formatMacroPanoramaCompactLine,
   formatMacroTopographyViewLines,
   sampleMacroTopography,
 } from '../dist/perception/macro-topography.js';
@@ -81,6 +83,7 @@ import {
   createCachedBlockReader,
   formatLocalGeometryViewLine,
   formatLocalSurroundingsViewLine,
+  hasBlockExposedFaceLos,
   hasEntityLineOfSight,
   resolveDirectionVector,
   sampleLocalGeometry,
@@ -5035,6 +5038,791 @@ async function main() {
     cornerBot.canSeeBlock = () => false;
     const cornerInsp = inspectVisibleBlocks(cornerBot, { x: 0.7, y: 64, z: 0.7 }, { blockName: 'iron_ore', radius: 6 });
     assert.equal(cornerInsp.totalMatches, 0, '拐角实墙后暴露在其他方向的近距铁矿绝不可穿透墙角可见');
+  });
+
+  await test('26. diagnoseIndoorStatus 物理五态分级：大房间(12格)/超长坑道不误报假缺口，屋檐悬崖不给误导堵墙坐标，小墙洞精准报坐标', async () => {
+    // 26a. 12×6 大封闭木屋（超过旧半径 8 但 <= 新半径 14）：必须判 enclosed_indoors
+    const bigRoom = new Map();
+    for (let x = -11; x <= 1; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        bigRoom.set(keyOf(x, 63, z), makeBlock('oak_planks', x, 63, z));
+        bigRoom.set(keyOf(x, 67, z), makeBlock('oak_planks', x, 67, z));
+        const edge = x === -11 || x === 1 || Math.abs(z) === 3;
+        for (let y = 64; y <= 66; y += 1) {
+          bigRoom.set(keyOf(x, y, z), makeBlock(edge ? 'oak_planks' : 'air', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    const bigRoomBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: bigRoom });
+    const bigDiag = diagnoseIndoorStatus(bigRoomBot, { x: 0.5, y: 64, z: 0.5 });
+    assert.equal(
+      bigDiag.status,
+      'enclosed_indoors',
+      `12 格长封闭大房间必须判 enclosed_indoors: ${JSON.stringify(bigDiag)}`,
+    );
+    assert.equal(bigDiag.inEnclosedRoom, true);
+    assert.equal(bigDiag.openGaps.length, 0);
+
+    // 26b. 24 格超长全顶封闭矿道（超出 14 格扫描边界但零漏天）：openGaps 与 breachDirections 必须为空，且 summaryCn 明确提示不要在室内堆墙
+    const longTunnel = new Map();
+    for (let x = -2; x <= 22; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        longTunnel.set(keyOf(x, 63, z), makeBlock('stone', x, 63, z));
+        longTunnel.set(keyOf(x, 66, z), makeBlock('stone', x, 66, z));
+        const isWall = x === -2 || x === 22 || Math.abs(z) === 1;
+        for (let y = 64; y <= 65; y += 1) {
+          longTunnel.set(keyOf(x, y, z), makeBlock(isWall ? 'stone' : 'air', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    const tunnelBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: longTunnel });
+    const tunnelDiag = diagnoseIndoorStatus(tunnelBot, { x: 0.5, y: 64, z: 0.5 });
+    assert.equal(tunnelDiag.status, 'not_enclosed');
+    assert.equal(
+      tunnelDiag.openGaps.length,
+      0,
+      `超出探测半径的全顶长坑道绝不可把探测边界报成假 openGaps: ${JSON.stringify(tunnelDiag)}`,
+    );
+    assert.equal(tunnelDiag.breachDirections.length, 0);
+    assert.ok(
+      tunnelDiag.summaryCn.includes('未发现露天缺口') && tunnelDiag.summaryCn.includes('无需在室内砌墙封堵'),
+      `长坑道摘要应诚实说明无漏天缺口且不诱发乱放方块: ${tunnelDiag.summaryCn}`,
+    );
+
+    // 26c. 室外悬崖/屋檐下（头顶 3×3 石板，但四周三面完全敞开向露天）：not_enclosed 且 openGaps 为空，不报户外坐标诱导乱堆石头
+    const eaveBlocks = new Map();
+    for (let x = -5; x <= 5; x += 1) {
+      for (let z = -5; z <= 5; z += 1) {
+        eaveBlocks.set(keyOf(x, 63, z), makeBlock('grass_block', x, 63, z));
+        for (let y = 64; y <= 67; y += 1) {
+          eaveBlocks.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 15 }));
+        }
+      }
+    }
+    for (let x = -1; x <= 1; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        eaveBlocks.set(keyOf(x, 66, z), makeBlock('stone', x, 66, z));
+      }
+    }
+    // 仅背后一面墙
+    for (let x = -1; x <= 1; x += 1) {
+      eaveBlocks.set(keyOf(x, 64, -2), makeBlock('stone', x, 64, -2));
+      eaveBlocks.set(keyOf(x, 65, -2), makeBlock('stone', x, 65, -2));
+    }
+    const eaveBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: eaveBlocks });
+    const eaveDiag = diagnoseIndoorStatus(eaveBot, { x: 0.5, y: 64, z: 0.5 });
+    assert.equal(eaveDiag.status, 'not_enclosed');
+    assert.equal(
+      eaveDiag.openGaps.length,
+      0,
+      `室外屋檐/悬崖下四面大敞时绝不可把户外边界报成缺口坐标: ${JSON.stringify(eaveDiag)}`,
+    );
+    assert.ok(
+      eaveDiag.summaryCn.includes('半遮蔽屋檐/露天敞口') && eaveDiag.summaryCn.includes('非封闭房间'),
+      `悬檐摘要应简洁准确提示非封闭房间: ${eaveDiag.summaryCn}`,
+    );
+  });
+
+  await test('35. 实服感知 6 项回归：山顶陷坑误报、纯圆石刷怪屋隐身采石、高处虚空误报、挖矿掉落误谢礼、悬空与干地冲突及矿道/竖井室内语义', async () => {
+    // 35a. 山顶边缘紧邻圆石墙 / 树叶包围 / 室内存在敞口均不得报【陷坑受困】
+    const ledgeBlocks = new Map();
+    for (let x = -8; x <= 8; x += 1) {
+      for (let z = -8; z <= 8; z += 1) {
+        ledgeBlocks.set(keyOf(x, 108, z), makeBlock('grass_block', x, 108, z, { skyLight: 15 }));
+        for (let y = 109; y <= 116; y += 1) {
+          ledgeBlocks.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 15 }));
+        }
+      }
+    }
+    // 站在 y=112 高台（y=111 为石地板，南/西落差 -3 到 y=108 草地；东侧紧贴 +3 圆石墙）
+    for (let x = 0; x <= 2; x += 1) {
+      for (let z = 0; z <= 1; z += 1) {
+        ledgeBlocks.set(keyOf(x, 111, z), makeBlock('cobblestone', x, 111, z));
+      }
+    }
+    for (let y = 112; y <= 114; y += 1) {
+      for (let z = -1; z <= 2; z += 1) {
+        ledgeBlocks.set(keyOf(3, y, z), makeBlock('cobblestone', 3, y, z));
+      }
+    }
+    const ledgeBot = makePerceptionMockBot({ x: 0.5, y: 112, z: 0.5, health: 20, blocks: ledgeBlocks });
+    const ledgeGeo = sampleLocalGeometry(ledgeBot, { x: 0.5, y: 112, z: 0.5 }, { radius: 8 });
+    assert.equal(
+      ledgeGeo.pitTopology?.trapped,
+      false,
+      `山顶高台紧邻圆石墙绝不得误报陷坑受困: ${JSON.stringify(ledgeGeo.pitTopology)}`,
+    );
+    const ledgeLine = formatLocalSurroundingsViewLine(ledgeGeo, { health: 20 }) ?? '';
+    assert.equal(ledgeLine.includes('【陷坑受困】'), false, `高台摘要不得出现陷坑受困: ${ledgeLine}`);
+
+    // 树叶包围不得算坑壁
+    const forestBlocks = new Map();
+    for (let x = -8; x <= 8; x += 1) {
+      for (let z = -8; z <= 8; z += 1) {
+        forestBlocks.set(keyOf(x, 75, z), makeBlock('grass_block', x, 75, z, { skyLight: 15 }));
+        for (let y = 76; y <= 82; y += 1) {
+          forestBlocks.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 15 }));
+        }
+      }
+    }
+    for (let y = 76; y <= 80; y += 1) {
+      forestBlocks.set(keyOf(1, y, 0), makeBlock('oak_leaves', 1, y, 0));
+      forestBlocks.set(keyOf(-1, y, 0), makeBlock('oak_leaves', -1, y, 0));
+      forestBlocks.set(keyOf(0, y, 1), makeBlock('oak_leaves', 0, y, 1));
+      forestBlocks.set(keyOf(0, y, -1), makeBlock('oak_leaves', 0, y, -1));
+    }
+    const forestBot = makePerceptionMockBot({ x: 0.5, y: 76, z: 0.5, health: 20, blocks: forestBlocks });
+    const forestGeo = sampleLocalGeometry(forestBot, { x: 0.5, y: 76, z: 0.5 }, { radius: 8 });
+    assert.equal(
+      forestGeo.pitTopology?.trapped,
+      false,
+      `树叶四周遮挡绝不得报陷坑受困: ${JSON.stringify(forestGeo.pitTopology)}`,
+    );
+
+    // 室内有未关门/敞口缺口时，formatLocalSurroundingsViewLine 不得报【陷坑受困】
+    const pitTrapGeo = {
+      ...ledgeGeo,
+      pitTopology: {
+        trapped: true,
+        perchTrapped: false,
+        topologyKind: 'pit',
+        basinTiles: 12,
+        minWallHeight: 3,
+        maxWallHeight: 3,
+        lowestExitDirCn: '南(+Z)',
+        lowestExitDelta: 3,
+        lowestExitBlock: '圆石',
+        hasOpenSkyColumn: true,
+        nearestOpenSkyOffset: { dx: 0, dz: 0 },
+      },
+    };
+    const openExitLine = formatLocalSurroundingsViewLine(pitTrapGeo, {
+      enclosedSheltered: false,
+      hasIndoorOpenExit: true,
+      health: 20,
+    }) ?? '';
+    assert.equal(openExitLine.includes('【陷坑受困】'), false, `存在敞口时不得报陷坑受困: ${openExitLine}`);
+    assert.ok(openExitLine.includes('存在通向外部的敞口/门洞'), openExitLine);
+
+    // 35b. 纯圆石刷怪屋 + 高处俯瞰地面：不标为可采圆石、识别为圆石建筑、不报虚空/深谷且标明海拔差
+    const grinderBlocks = new Map();
+    for (let x = -72; x <= 72; x += 1) {
+      for (let z = -72; z <= 72; z += 1) {
+        grinderBlocks.set(keyOf(x, 70, z), makeBlock('grass_block', x, 70, z, { skyLight: 15, biome: 'plains' }));
+      }
+    }
+    // 在西侧 20 格、y=71 建一栋木屋（高差 45 格，西向无平台遮挡，验证从 y=116 高台能扫到）
+    for (let dx = -22; dx <= -18; dx += 1) {
+      for (let dz = -2; dz <= 2; dz += 1) {
+        const isWall = dx === -22 || dx === -18 || dz === -2 || dz === 2;
+        if (isWall) {
+          grinderBlocks.set(keyOf(dx, 71, dz), makeBlock('oak_planks', dx, 71, dz, { skyLight: 15 }));
+          grinderBlocks.set(keyOf(dx, 72, dz), makeBlock('oak_planks', dx, 72, dz, { skyLight: 15 }));
+        }
+        grinderBlocks.set(keyOf(dx, 73, dz), makeBlock('oak_stairs', dx, 73, dz, { skyLight: 15 }));
+      }
+    }
+    // 站在 y=116 高台西沿，旁边有一栋纯 5x5x4 圆石刷怪屋 (x=3..7, y=115..118, z=-2..2)，脚旁还有 1 块天然 stone
+    for (let x = 0; x <= 8; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        grinderBlocks.set(keyOf(x, 115, z), makeBlock('dirt', x, 115, z, { skyLight: 15 }));
+      }
+    }
+    grinderBlocks.set(keyOf(0, 116, 2), makeBlock('stone', 0, 116, 2, { skyLight: 15 }));
+    for (let dx = 3; dx <= 7; dx += 1) {
+      for (let dz = -2; dz <= 2; dz += 1) {
+        const edge = dx === 3 || dx === 7 || dz === -2 || dz === 2;
+        for (let y = 115; y <= 118; y += 1) {
+          if (edge || y === 118) {
+            grinderBlocks.set(keyOf(dx, y, dz), makeBlock('cobblestone', dx, y, dz, { skyLight: 15 }));
+          } else {
+            grinderBlocks.set(keyOf(dx, y, dz), makeBlock('air', dx, y, dz, { skyLight: 0 }));
+          }
+        }
+      }
+    }
+
+    const hillBot = makePerceptionMockBot({ x: 0.5, y: 116, z: 0.5, blocks: grinderBlocks, dimension: 'overworld' });
+    const hillGeo = sampleLocalGeometry(hillBot, { x: 0.5, y: 116, z: 0.5 }, { radius: 8 });
+    assert.equal(
+      hillGeo.nearbyResources.some((r) => r.kind === 'stone' && r.position && r.position.x >= 3),
+      false,
+      `纯圆石建筑方块绝不得列入附近可采石头: ${JSON.stringify(hillGeo.nearbyResources)}`,
+    );
+    assert.equal(
+      hillGeo.nearbyResources.some((r) => r.kind === 'stone' && r.position?.x === 0 && r.position?.z === 2),
+      true,
+      `天然 stone 仍应正常列入附近可采资源: ${JSON.stringify(hillGeo.nearbyResources)}`,
+    );
+
+    const vbGrinder = detectVisibleBuildings(hillBot, { x: 0.5, y: 116, z: 0.5 }, { radius: 48, dimension: 'overworld' });
+    assert.ok(
+      vbGrinder.buildings.some((b) => b.styleLabelCn === '圆石建筑'),
+      `应识别纯圆石刷怪屋为圆石建筑: ${JSON.stringify(vbGrinder.buildings)}`,
+    );
+    assert.ok(
+      vbGrinder.buildings.some((b) => b.styleLabelCn === '木屋' && b.anchorPos.y <= 75),
+      `从 y=116 高台仍应看见 y=71..73 山下木屋: ${JSON.stringify(vbGrinder.buildings)}`,
+    );
+
+    const hillMacro = sampleMacroTopography(hillBot, { x: 0.5, y: 116, z: 0.5 }, { radius: 64, dimension: 'overworld' });
+    const hillPanorama = formatMacroPanoramaCompactLine(hillMacro) ?? '';
+    assert.equal(hillPanorama.includes('虚空/深谷'), false, `主世界高台俯瞰平原绝不得报虚空/深谷: ${hillPanorama}`);
+    assert.ok(hillPanorama.includes('当前高于周边地面约 +46 格'), `高台轮廓应带真实海拔高差: ${hillPanorama}`);
+
+    // 35c. 挖矿破坏方块产出的原地掉落物不得误判为玩家丢来的礼物；真实抛投仍正常归因
+    const mineDir = await mkdtemp(join(tmpdir(), 'wisp-mine-gift-'));
+    try {
+      const mBlocks = new Map();
+      for (let x = -4; x <= 4; x += 1) {
+        for (let z = -4; z <= 4; z += 1) {
+          mBlocks.set(keyOf(x, 63, z), makeBlock('grass_block', x, 63, z));
+        }
+      }
+      const mBot = makePerceptionMockBot({
+        x: 0.5,
+        y: 64,
+        z: 0.5,
+        blocks: mBlocks,
+        entities: {
+          '50': {
+            id: 50,
+            type: 'player',
+            username: 'IriskaDev',
+            name: 'IriskaDev',
+            position: { x: 2.0, y: 64, z: 0.5 },
+            health: 20,
+          },
+        },
+      });
+      mBot._client = new EventEmitter();
+      mBot.inventory = { items: () => [], emptySlotCount: () => 36 };
+      mBot.clearControlStates = () => {};
+      mBot.setControlState = () => {};
+      mBot.look = async () => {};
+      mBot.pathfinder = { setGoal() {}, stop() {} };
+      let simT = 1_797_000_000_000;
+      const obsList = [];
+      const mConn = new McConnection(
+        { host: '127.0.0.1', port: 25565, username: 'MinerBot', offlineMode: true, viewDistance: 16 },
+        async () => mBot,
+      );
+      await mConn.connect();
+      const mRunner = new WorkerScriptRunner();
+      const mStore = new BehaviorScriptStore({
+        dataDir: mineDir,
+        builtins: loadBuiltinBehaviors(),
+        validator: mRunner,
+        apiReference: BEHAVIOR_API_REFERENCE,
+      });
+      const mRt = new CharacterRuntime({
+        entityId: 'ent_mine_gift',
+        username: 'MinerBot',
+        connection: mConn,
+        haltBarrier: new PerEntityHaltBarrier('ent_mine_gift'),
+        reflexChannels: new McReflexChannels(),
+        narrative: new McNarrativeTracker(),
+        scriptRunner: mRunner,
+        scriptStore: mStore,
+        defaultViewDistance: 16,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 5000,
+        defaultMode: null,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        onObservation: (o) => obsList.push(o),
+        now: () => simT,
+      });
+      try {
+        await mRt.pollPerceptionNow();
+        // 先触发方块破坏 (2,64,1) stone -> air，再原地掉落 cobblestone
+        mBot.emit('blockUpdate', makeBlock('stone', 2, 64, 1), makeBlock('air', 2, 64, 1));
+        mBot.emit('entitySpawn', {
+          id: 201,
+          type: 'object',
+          name: 'item',
+          position: { x: 2.5, y: 64.5, z: 1.5 },
+          metadata: [0, 0, 0, 0, 0, 0, 0, 0, { name: 'cobblestone', count: 1 }],
+        });
+        mBot.emit(
+          'playerCollect',
+          { id: 1, username: 'MinerBot' },
+          { id: 201, position: { x: 2.5, y: 64.5, z: 1.5 }, metadata: [0, 0, 0, 0, 0, 0, 0, 0, { name: 'cobblestone', count: 1 }] },
+        );
+        const evAfterMine = mRt.getRecentDynamicEvents(simT).map((e) => e.summary);
+        assert.equal(
+          evAfterMine.some((s) => s.includes('丢来的')),
+          false,
+          `刚破坏方块处的掉落物不得误归因丢来礼物: ${evAfterMine}`,
+        );
+        assert.ok(evAfterMine.some((s) => s.includes('刚捡起地上的圆石')), evAfterMine);
+        assert.equal(obsList.some((o) => o.meta?.kind === 'gift_received'), false);
+
+        // 对照：未破坏方块处由玩家近身丢出的熟牛肉应正常归因
+        simT += 3_000;
+        mBot.emit('entitySpawn', {
+          id: 202,
+          type: 'object',
+          name: 'item',
+          position: { x: 1.6, y: 65.2, z: 0.5 },
+          metadata: [0, 0, 0, 0, 0, 0, 0, 0, { name: 'cooked_beef', count: 2 }],
+        });
+        mBot.emit(
+          'playerCollect',
+          { id: 1, username: 'MinerBot' },
+          { id: 202, position: { x: 1.6, y: 65.2, z: 0.5 }, metadata: [0, 0, 0, 0, 0, 0, 0, 0, { name: 'cooked_beef', count: 2 }] },
+        );
+        const evAfterGift = mRt.getRecentDynamicEvents(simT).map((e) => e.summary);
+        assert.ok(evAfterGift.some((s) => s.includes('IriskaDev') && s.includes('熟牛肉')), evAfterGift);
+        assert.ok(obsList.some((o) => o.meta?.kind === 'gift_received'));
+      } finally {
+        await mRt.dispose();
+        await mConn.disconnect();
+      }
+    } finally {
+      await rm(mineDir, { recursive: true, force: true });
+    }
+
+    // 35d. 干地迈步短暂 onGround=false 不得输出「悬空/水中」；矿道/竖井 vs 正常房间室内外状态
+    const stepMap = new Map();
+    for (let x = -2; x <= 2; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        stepMap.set(keyOf(x, 111, z), makeBlock('dirt', x, 111, z));
+      }
+    }
+    const stepBot = makePerceptionMockBot({
+      x: 0.5,
+      y: 112.05,
+      z: 0.5,
+      onGround: false,
+      isInWater: false,
+      blocks: stepMap,
+    });
+    stepBot.entity.velocity = { x: 0.1, y: 0.0, z: 0.0 };
+    const stepConn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'StepBot', offlineMode: true, viewDistance: 16 },
+      makeMineflayerFactory(() => stepBot),
+    );
+    await stepConn.connect();
+    const stepVitals = stepConn.vitals();
+    assert.equal(stepVitals.airborne, false, '脚踩泥土微抬 y=112.05 时不应判定 airborne');
+    const dryVitalsSlot = formatMcVitalsSlotText(
+      { ...stepVitals, airborne: true },
+      stepConn.readEnvironmentExtras(),
+      { medium: 'dry_land' },
+    ) ?? '';
+    assert.equal(dryVitalsSlot.includes('悬空/水中'), false, `dry_land 时 vitals 不得输出悬空/水中: ${dryVitalsSlot}`);
+
+    // 1x2 天然石矿道 vs 1x1 封闭圆石竖井
+    const caveTunnel = new Map();
+    for (let x = -2; x <= 2; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 63; y <= 67; y += 1) {
+          const hollow = z === 0 && x >= -1 && x <= 1 && (y === 64 || y === 65);
+          caveTunnel.set(keyOf(x, y, z), makeBlock(hollow ? 'air' : 'stone', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    const tunnelBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: caveTunnel });
+    const tunnelDiag = diagnoseIndoorStatus(tunnelBot, { x: 0.5, y: 64, z: 0.5 });
+    assert.ok(tunnelDiag.summaryCn.includes('封闭岩洞/矿道'), `天然石矿道应报封闭岩洞/矿道: ${tunnelDiag.summaryCn}`);
+
+    const shaftBlocks = new Map();
+    for (let x = -1; x <= 1; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 63; y <= 66; y += 1) {
+          const hollow = x === 0 && z === 0 && (y === 64 || y === 65);
+          shaftBlocks.set(keyOf(x, y, z), makeBlock(hollow ? 'air' : 'cobblestone', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    const shaftBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: shaftBlocks });
+    const shaftDiag = diagnoseIndoorStatus(shaftBot, { x: 0.5, y: 64, z: 0.5 });
+    assert.ok(shaftDiag.summaryCn.includes('封闭狭小空间/竖井'), `无门小竖井应报封闭狭小空间/竖井: ${shaftDiag.summaryCn}`);
+  });
+
+  await test('36. 矿洞视力增强(mc_inspect_blocks 扩搜/斜角暴露面 LOS/13-22 格多矿脉) + WorldLedger 矿道记忆与跨伙伴共享', async () => {
+    // 36a. inspectVisibleBlocks 按方块名找矿解除 7格/dy-2 暗限并保持无过滤体积保护
+    const caveBlocks = new Map();
+    for (let x = -2; x <= 21; x += 1) {
+      for (let z = -5; z <= 5; z += 1) {
+        caveBlocks.set(keyOf(x, 56, z), makeBlock('stone', x, 56, z));
+        for (let y = 57; y <= 69; y += 1) {
+          caveBlocks.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    // 距观测者水平 15 格、脚下 dy=-6 的可见铁矿石
+    caveBlocks.set(keyOf(15, 58, 0), makeBlock('iron_ore', 15, 58, 0));
+    // 用实心石完全封死的对比铁矿石
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const bx = 15 + dx;
+          const by = 58 + dy;
+          const bz = 3 + dz;
+          caveBlocks.set(
+            keyOf(bx, by, bz),
+            makeBlock(dx === 0 && dy === 0 && dz === 0 ? 'iron_ore' : 'stone', bx, by, bz),
+          );
+        }
+      }
+    }
+    const caveSearchBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: caveBlocks });
+    const deepOreRes = inspectVisibleBlocks(caveSearchBot, { x: 0.5, y: 64, z: 0.5 }, {
+      blockName: 'iron_ore',
+      radius: 18,
+    });
+    assert.equal(deepOreRes.ok, true);
+    assert.equal(deepOreRes.totalMatches, 1, `18 格半径按 blockName 应命中脚下 dy=-6 铁矿: ${JSON.stringify(deepOreRes)}`);
+    assert.deepEqual(deepOreRes.matches[0]?.position, { x: 15, y: 58, z: 0 });
+
+    const largeFilteredBox = inspectVisibleBlocks(caveSearchBot, { x: 0.5, y: 64, z: 0.5 }, {
+      blockName: 'iron_ore',
+      from: { x: -1, y: 56, z: -4 },
+      to: { x: 18, y: 69, z: 4 }, // 20*14*9 = 2520 > 2048
+      radius: 20,
+    });
+    assert.equal(largeFilteredBox.ok, true, '指定 blockName 时 from/to > 2048 格应放行');
+    assert.equal(largeFilteredBox.totalMatches, 1, '放行后仍严守 Anti-Xray 不泄露封死矿石');
+
+    const largeUnfilteredBox = inspectVisibleBlocks(caveSearchBot, { x: 0.5, y: 64, z: 0.5 }, {
+      from: { x: -1, y: 56, z: -4 },
+      to: { x: 18, y: 69, z: 4 },
+    });
+    assert.equal(largeUnfilteredBox.ok, false);
+    assert.equal(largeUnfilteredBox.reason, 'volume_too_large', '无 blockName 时仍保持 2048 格体积上限');
+
+    // 36b. hasBlockExposedFaceLos 斜角暴露面边缘可见性 + 封闭拐角 Anti-Xray 负向
+    const peekMap = new Map();
+    for (let x = 0; x <= 3; x += 1) {
+      for (let z = 0; z <= 3; z += 1) {
+        peekMap.set(keyOf(x, 63, z), makeBlock('stone', x, 63, z));
+        for (let y = 64; y <= 66; y += 1) {
+          peekMap.set(keyOf(x, y, z), makeBlock('air', x, y, z));
+        }
+      }
+    }
+    peekMap.set(keyOf(1, 65, 1), makeBlock('stone', 1, 65, 1));
+    peekMap.set(keyOf(2, 65, 2), makeBlock('iron_ore', 2, 65, 2));
+    const peekReader = createCachedBlockReader(makePerceptionMockBot({ x: 0.2, y: 64, z: 1.5, blocks: peekMap }));
+    assert.equal(
+      hasBlockExposedFaceLos(peekReader, 0.2, 65.62, 1.5, 0, 64, 1, 2, 65, 2, { allowExposedFace: true }),
+      true,
+      '暴露面切向边缘清晰可见时应允许从拐角发现矿石',
+    );
+    // 堵死另外两侧相邻暴露格形成封闭拐角，绝不可透视
+    peekMap.set(keyOf(1, 65, 2), makeBlock('stone', 1, 65, 2));
+    peekMap.set(keyOf(2, 65, 1), makeBlock('stone', 2, 65, 1));
+    peekMap.set(keyOf(2, 66, 2), makeBlock('stone', 2, 66, 2));
+    peekMap.set(keyOf(2, 64, 2), makeBlock('stone', 2, 64, 2));
+    const sealedCornerReader = createCachedBlockReader(makePerceptionMockBot({ x: 0.2, y: 64, z: 1.5, blocks: peekMap }));
+    assert.equal(
+      hasBlockExposedFaceLos(sealedCornerReader, 0.2, 65.62, 1.5, 0, 64, 1, 2, 65, 2, { allowExposedFace: true }),
+      false,
+      '拐角四周封死后绝不可穿透可见',
+    );
+
+    // 36c. 13-22 格可见矿脉 (distantOres) + 12 格内多矿脉簇 (otherVeins) + Anti-Xray
+    const multiVeinMap = new Map();
+    for (let x = -2; x <= 22; x += 1) {
+      for (let z = -5; z <= 5; z += 1) {
+        multiVeinMap.set(keyOf(x, 56, z), makeBlock('stone', x, 56, z));
+        for (let y = 57; y <= 68; y += 1) {
+          multiVeinMap.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 0 }));
+        }
+      }
+    }
+    // 簇1（7 格内，2 格连通）
+    multiVeinMap.set(keyOf(7, 64, 0), makeBlock('iron_ore', 7, 64, 0));
+    multiVeinMap.set(keyOf(7, 65, 0), makeBlock('iron_ore', 7, 65, 0));
+    // 簇2（10 格内，独立 1 格）
+    multiVeinMap.set(keyOf(10, 64, 2), makeBlock('iron_ore', 10, 64, 2));
+    // 簇3（17 格外远距可见矿脉，3 格连通且均直面可见）
+    multiVeinMap.set(keyOf(17, 58, 0), makeBlock('iron_ore', 17, 58, 0));
+    multiVeinMap.set(keyOf(17, 59, 0), makeBlock('iron_ore', 17, 59, 0));
+    multiVeinMap.set(keyOf(17, 58, 1), makeBlock('iron_ore', 17, 58, 1));
+    // 墙后封死钻石矿（不可见）
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const bx = 16 + dx;
+          const by = 64 + dy;
+          const bz = 3 + dz;
+          multiVeinMap.set(
+            keyOf(bx, by, bz),
+            makeBlock(dx === 0 && dy === 0 && dz === 0 ? 'diamond_ore' : 'stone', bx, by, bz),
+          );
+        }
+      }
+    }
+    const mvBot = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: multiVeinMap });
+    const mvGeo = sampleLocalGeometry(mvBot, { x: 0.5, y: 64, z: 0.5 }, { radius: 12 });
+    const nearIron = mvGeo.nearbyResources.find((r) => r.kind === 'iron_ore');
+    assert.ok(nearIron, `12 格内应有主铁矿脉: ${JSON.stringify(mvGeo.nearbyResources)}`);
+    assert.equal(nearIron.visibleCount, 2);
+    assert.ok(
+      nearIron.otherVeins?.some((v) => v.position.x === 10 && v.position.y === 64 && v.position.z === 2),
+      `12 格内应同时报出第二处独立铁矿簇: ${JSON.stringify(nearIron)}`,
+    );
+    assert.ok(
+      mvGeo.distantOres?.some((r) => r.kind === 'iron_ore' && r.visibleCount === 3 && r.position?.x === 17),
+      `13–22 格 distantOres 应命中远端 3 格铁矿脉: ${JSON.stringify(mvGeo.distantOres)}`,
+    );
+    assert.equal(
+      mvGeo.nearbyResources.some((r) => r.kind === 'diamond_ore') ||
+        Boolean(mvGeo.distantOres?.some((r) => r.kind === 'diamond_ore')),
+      false,
+      '严禁透视墙后封死钻石矿',
+    );
+
+    // 36d. WorldLedger MinePassageRecord：240 码点限制、续挖合并、上下行路线规划与跨伙伴共享文件
+    const passageDir = join(tempRoot, 'passages_test');
+    const sharedFile = join(passageDir, 'mc-world-passages.json');
+    const wnStore = new (await resolveWorldNotesStoreCtor())({
+      dataDir: passageDir,
+      onNoteChanged: () => {},
+    });
+    const fpPassage = {
+      fp10: 'aa11bb22cc',
+      source: 'hashedSeed+spawn',
+      hashedSeed: '123',
+      spawnKey: '0,64,0',
+      landmarkHash: null,
+    };
+    let pNow = 10_000;
+    const bridgeJiminai = makeWorldNotesBridgeForStore(wnStore, 'jiminai', 'p-0123456789abcdef', 'mc_127_0_0_1_25565');
+    const ledgerJ = new WorldLedger({
+      bridge: bridgeJiminai,
+      fingerprint: fpPassage,
+      dimension: 'overworld',
+      sharedPassagesFilePath: sharedFile,
+      now: () => pNow,
+    });
+    await ledgerJ.preload();
+
+    // 短于 4 格高度差不记录
+    assert.equal(
+      await ledgerJ.recordMinePassage({
+        label: '太浅',
+        entryPos: { x: 0, y: 64, z: 0 },
+        exitPos: { x: 3, y: 61, z: 0 },
+      }),
+      null,
+    );
+
+    // 第一段阶梯矿道：故意倒序传入，校验自动规范化为上端 entryPos / 下端 exitPos
+    const seg1 = await ledgerJ.recordMinePassage({
+      label: '火把阶梯矿道',
+      entryPos: { x: 12, y: 52, z: 0 },
+      exitPos: { x: 0, y: 64, z: 0 },
+      isStairs: true,
+      hasTorches: true,
+    });
+    assert.ok(seg1);
+    assert.deepEqual(seg1.entryPos, { x: 0, y: 64, z: 0 });
+    assert.deepEqual(seg1.exitPos, { x: 12, y: 52, z: 0 });
+    const rawNote = await bridgeJiminai.get(seg1.key);
+    assert.ok(rawNote && [...rawNote.value].length <= 240, `矿道笔记必须 <= 240 码点: ${rawNote?.value}`);
+
+    // 向下续挖第二段 (12,52,0) -> (26,38,0)：自动接续合并为一条 (0,64,0) <-> (26,38,0)
+    pNow = 20_000;
+    const segMerged = await ledgerJ.recordMinePassage({
+      label: '阶梯矿道',
+      entryPos: { x: 13, y: 52, z: 0 },
+      exitPos: { x: 26, y: 38, z: 0 },
+      isStairs: true,
+      hasTorches: false,
+    });
+    assert.ok(segMerged);
+    assert.deepEqual(segMerged.entryPos, { x: 0, y: 64, z: 0 });
+    assert.deepEqual(segMerged.exitPos, { x: 26, y: 38, z: 0 });
+    assert.equal(segMerged.hasTorches, true);
+    assert.ok(segMerged.waypoints.length >= 1, '合并续挖后应保留中继路点');
+    const allJ = await ledgerJ.listMinePassages();
+    assert.equal(allJ.length, 1, '合并后只保留一条连续矿道');
+
+    // 下行与上行路线规划（含中段切入）
+    const downPlan = ledgerJ.findPassageRoute({ x: 1, y: 64, z: 1 }, { x: 28, y: 38, z: 2 });
+    assert.equal(downPlan.found, true);
+    assert.equal(downPlan.direction, 'down');
+    assert.deepEqual(downPlan.waypoints[downPlan.waypoints.length - 1], { x: 26, y: 38, z: 0 });
+
+    const upPlan = ledgerJ.findPassageRoute({ x: 25, y: 38, z: 0 }, { x: 2, y: 64, z: 0 });
+    assert.equal(upPlan.found, true);
+    assert.equal(upPlan.direction, 'up');
+    assert.deepEqual(upPlan.waypoints[upPlan.waypoints.length - 1], { x: 0, y: 64, z: 0 });
+
+    // 第二位伙伴 DeepSeek 独立实例通过 sharedPassagesFilePath 共享发现 Jiminai 挖好的矿道
+    const ledgerD = new WorldLedger({
+      bridge: makeWorldNotesBridgeForStore(wnStore, 'deepseek', 'p-0123456789abcdef', 'mc_127_0_0_1_25565'),
+      fingerprint: fpPassage,
+      dimension: 'overworld',
+      sharedPassagesFilePath: sharedFile,
+      now: () => pNow,
+    });
+    await ledgerD.preload();
+    const sharedDown = ledgerD.findPassageRoute({ x: 2, y: 64, z: 0 }, { x: 26, y: 38, z: 0 });
+    assert.equal(sharedDown.found, true, 'DeepSeek 应能读取 mc-world-passages.json 中的共享矿道');
+    assert.equal(sharedDown.passage.isStairs, true);
+  });
+
+  await test('37. 竹子/甘蔗近远距可见资源感知 + Anti-Xray 隔离 + 宏观地貌竹林雷达', async () => {
+    const bambooMap = new Map();
+    for (let x = -32; x <= 32; x += 1) {
+      for (let z = -32; z <= 32; z += 1) {
+        bambooMap.set(keyOf(x, 63, z), makeBlock('grass_block', x, 63, z));
+        for (let y = 64; y <= 78; y += 1) {
+          bambooMap.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 15 }));
+        }
+      }
+    }
+    // 近处竹子 (5 格内) + 甘蔗 (7 格内)
+    bambooMap.set(keyOf(5, 64, 0), makeBlock('bamboo', 5, 64, 0, { boundingBox: 'empty', skyLight: 15 }));
+    bambooMap.set(keyOf(5, 65, 0), makeBlock('bamboo', 5, 65, 0, { boundingBox: 'empty', skyLight: 15 }));
+    bambooMap.set(keyOf(0, 64, 7), makeBlock('sugar_cane', 0, 64, 7, { boundingBox: 'empty', skyLight: 15 }));
+    // 18 格露天竹林（直视可见）
+    for (let bx = 17; bx <= 19; bx += 1) {
+      for (let by = 64; by <= 70; by += 1) {
+        bambooMap.set(keyOf(bx, by, 0), makeBlock('bamboo', bx, by, 0, { boundingBox: 'empty', skyLight: 15 }));
+      }
+    }
+    // (0, 65, -15) 不透明石室密封竹子（z < 0 仅有此竹子，必须拦截 Anti-Xray，绝不透视）
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = 0; dy <= 2; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const sx = dx;
+          const sy = 64 + dy;
+          const sz = -15 + dz;
+          bambooMap.set(
+            keyOf(sx, sy, sz),
+            dx === 0 && dz === 0 && dy === 1
+              ? makeBlock('bamboo', sx, sy, sz, { boundingBox: 'empty' })
+              : makeBlock('stone', sx, sy, sz),
+          );
+        }
+      }
+    }
+    // 宏观采样环点 (-28, 0) 上放成片露天竹林
+    for (const [gx, gz] of [[-28, 0], [-24, 0], [-20, 0]]) {
+      for (let by = 64; by <= 70; by += 1) {
+        bambooMap.set(keyOf(gx, by, gz), makeBlock('bamboo', gx, by, gz, { boundingBox: 'empty', skyLight: 15 }));
+      }
+    }
+
+    const botB = makePerceptionMockBot({ x: 0.5, y: 64, z: 0.5, blocks: bambooMap });
+    const geoB = sampleLocalGeometry(botB, { x: 0.5, y: 64, z: 0.5 }, { radius: 12 });
+    const nearBamboo = geoB.nearbyResources.find((r) => r.kind === 'bamboo');
+    const nearCane = geoB.nearbyResources.find((r) => r.kind === 'sugar_cane');
+    assert.ok(nearBamboo && nearBamboo.position?.x === 5, `12 格内应报出竹子: ${JSON.stringify(geoB.nearbyResources)}`);
+    assert.ok(nearCane && nearCane.position?.z === 7, `12 格内应报出甘蔗: ${JSON.stringify(geoB.nearbyResources)}`);
+    const distantBamboo = geoB.distantOres?.find((r) => r.kind === 'bamboo');
+    assert.ok(distantBamboo && distantBamboo.position?.x >= 17, `13–22 格 distantOres 应报出露天竹林: ${JSON.stringify(geoB.distantOres)}`);
+    assert.equal(
+      geoB.nearbyResources.some((r) => r.kind === 'bamboo' && (r.position?.z ?? 0) < 0) ||
+        Boolean(geoB.distantOres?.some((r) => r.kind === 'bamboo' && (r.position?.z ?? 0) < 0)),
+      false,
+      '石墙密封背后的竹子绝不可透视报出',
+    );
+
+    const macroB = sampleMacroTopography(botB, { x: 0.5, y: 64, z: 0.5 }, { radius: 32, targetKind: 'bamboo' });
+    assert.equal(macroB.known, true);
+    const bambooLm = macroB.landmarks.find((l) => l.kind === 'bamboo');
+    assert.ok(bambooLm, `宏观地貌应识别到竹林地标: ${JSON.stringify(macroB.landmarks)}`);
+    const radarLines = formatMacroTopographyViewLines(macroB);
+    const compactLine = formatMacroPanoramaCompactLine(macroB);
+    assert.ok(radarLines.some((ln) => ln.includes('竹林')), `雷达输出应含竹林提示: ${JSON.stringify(radarLines)}`);
+    assert.ok(compactLine.includes('竹林'), `全景压缩行应含竹林提示: ${compactLine}`);
+  });
+
+  await test('38. 露天高架坠落/下山步迹不误记为「已探索矿道」，真封闭矿洞仍正常记录', async () => {
+    const wnStore38 = new (await resolveWorldNotesStoreCtor())({
+      dataDir: join(tempRoot, 'passages_sky_filter'),
+      onNoteChanged: () => {},
+    });
+    const fp38 = {
+      fp10: 'cc33dd44ee',
+      source: 'hashedSeed+spawn',
+      hashedSeed: '456',
+      spawnKey: '0,64,0',
+      landmarkHash: null,
+    };
+    const makeEnvExtras = () => ({
+      dimension: 'overworld',
+      weather: 'clear',
+      timeOfDay: 6000,
+      isDay: true,
+      biome: 'plains',
+    });
+    const makeVitals = (x, y, z) => ({
+      health: 20,
+      food: 20,
+      saturation: 5,
+      oxygenLevel: 20,
+      onGround: true,
+      inWater: false,
+      inLava: false,
+      position: { x, y, z },
+      yaw: 0,
+      pitch: 0,
+    });
+
+    // 38a. 露天从 y=76 垫柱落回地面 y=63（头顶全为 air，无实心顶盖）-> 绝不能误记成已探索矿道
+    const skyMap = new Map();
+    for (let x = -2; x <= 2; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        skyMap.set(keyOf(x, 62, z), makeBlock('grass_block', x, 62, z));
+        for (let y = 63; y <= 90; y += 1) {
+          skyMap.set(keyOf(x, y, z), makeBlock('air', x, y, z, { skyLight: 15 }));
+        }
+      }
+    }
+    const skyBot = makePerceptionMockBot({ x: 0.5, y: 76, z: 0.5, blocks: skyMap });
+    const skyLedger = new WorldLedger({
+      bridge: makeWorldNotesBridgeForStore(wnStore38, 'jiminai', 'p-0123456789abcdef', 'mc_127_0_0_1_25566'),
+      fingerprint: fp38,
+      dimension: 'overworld',
+      now: () => 20_000,
+    });
+    await skyLedger.preload();
+    const skyPerception = new WorldPerception();
+    for (const [stepIdx, yPos] of [76, 72, 68, 63].entries()) {
+      skyPerception.recordTickPerception({
+        bot: skyBot,
+        vitals: makeVitals(0.5, yPos, 0.5),
+        extras: makeEnvExtras(),
+        nowMs: 20_000 + stepIdx * 1000,
+        worldLedger: skyLedger,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    const skyPassages = await skyLedger.listMinePassages();
+    assert.equal(skyPassages.length, 0, '露天高台下降 y=76->y=63 不得误记成「已探索矿道」');
+
+    // 38b. 头顶有实心岩石顶盖的地下矿道 y=76 -> y=63（例如 y=79 岩石顶盖）-> 应正常自动记录
+    const mineMap = new Map(skyMap);
+    mineMap.set(keyOf(0, 66, 0), makeBlock('stone', 0, 66, 0));
+    const mineBot = makePerceptionMockBot({ x: 0.5, y: 76, z: 0.5, blocks: mineMap });
+    const mineLedger = new WorldLedger({
+      bridge: makeWorldNotesBridgeForStore(wnStore38, 'deepseek', 'p-fedcba9876543210', 'mc_127_0_0_1_25567'),
+      fingerprint: fp38,
+      dimension: 'overworld',
+      now: () => 20_000,
+    });
+    await mineLedger.preload();
+    const minePerception = new WorldPerception();
+    for (const [stepIdx, yPos] of [76, 72, 68, 63].entries()) {
+      minePerception.recordTickPerception({
+        bot: mineBot,
+        vitals: makeVitals(0.5, yPos, 0.5),
+        extras: makeEnvExtras(),
+        nowMs: 20_000 + stepIdx * 1000,
+        worldLedger: mineLedger,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    const minePassages = await mineLedger.listMinePassages();
+    assert.equal(minePassages.length, 1, '带岩石顶盖的跨层矿道下降应正常记录为「已探索矿道」');
   });
   } finally {
     await rm(tempRoot, { recursive: true, force: true });

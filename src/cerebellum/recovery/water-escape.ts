@@ -84,8 +84,6 @@ const SOFT_NATURAL_WATER_CEILING_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const WALL_MOUNTED_ANCHOR_EXACT: ReadonlySet<string> = new Set([
-  'wall_torch',
-  'soul_wall_torch',
   'redstone_wall_torch',
   'ladder',
   'lever',

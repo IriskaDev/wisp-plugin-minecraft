@@ -95,6 +95,8 @@ export interface ObservedEntityView {
   readonly displayName?: string;
   readonly category?: string | null;
   readonly distance?: number | null;
+  readonly gamemode?: string | null;
+  readonly isSpectator?: boolean;
 }
 
 export interface McPerceptionTickInput {
@@ -108,6 +110,8 @@ export interface McPerceptionTickInput {
   readonly wornToolNamesInInventory?: ReadonlySet<string>;
   /** 可选最近 5 秒内是否有打开/操作容器，用于过滤存箱误报工具损坏。 */
   readonly recentContainerInteraction?: boolean;
+  /** 可选跳过内部状态槽计算（由外层自行渲染状态槽时避免冗余构建）。 */
+  readonly skipSlots?: boolean;
   readonly nowMs: number;
   readonly occurredAt: string;
   readonly nextId?: (prefix: string) => string;
@@ -789,6 +793,131 @@ export function formatMcReadableName(
   return sanitizeMcSingleLineText(noNs.includes('_') ? noNs.replace(/_/g, ' ') : noNs);
 }
 
+const MC_CN_ITEM_ALIASES: Readonly<Record<string, string>> = {
+  土豆: 'potato',
+  烤土豆: 'baked_potato',
+  熟土豆: 'baked_potato',
+  生猪排: 'porkchop',
+  烤猪排: 'cooked_porkchop',
+  熟猪排: 'cooked_porkchop',
+  生牛肉: 'beef',
+  牛排: 'cooked_beef',
+  熟牛肉: 'cooked_beef',
+  生羊肉: 'mutton',
+  熟羊肉: 'cooked_mutton',
+  生鸡肉: 'chicken',
+  熟鸡肉: 'cooked_chicken',
+  生鳕鱼: 'cod',
+  烤鳕鱼: 'cooked_cod',
+  熟鳕鱼: 'cooked_cod',
+  生三文鱼: 'salmon',
+  熟三文鱼: 'cooked_salmon',
+  烤三文鱼: 'cooked_salmon',
+  熏三文鱼: 'cooked_salmon',
+  粗铁矿: 'raw_iron',
+  原铁: 'raw_iron',
+  粗铜矿: 'raw_copper',
+  粗金矿: 'raw_gold',
+  煤: 'coal',
+  原石: 'cobblestone',
+  红砖: 'brick',
+  红砖块: 'bricks',
+  砖块: 'bricks',
+  火把: 'torch',
+  木棍: 'stick',
+  盾: 'shield',
+  蜘蛛线: 'string',
+  线: 'string',
+  木头: 'oak_log',
+  原木: 'oak_log',
+  木板: 'oak_planks',
+  橡木板: 'oak_planks',
+  白桦木: 'birch_planks',
+  白桦木板: 'birch_planks',
+  白桦板: 'birch_planks',
+  云杉木板: 'spruce_planks',
+  云杉板: 'spruce_planks',
+  丛林木板: 'jungle_planks',
+  金合欢木板: 'acacia_planks',
+  深色橡木木板: 'dark_oak_planks',
+  深色橡木板: 'dark_oak_planks',
+  樱花木板: 'cherry_planks',
+  竹板: 'bamboo_planks',
+};
+
+let cachedReverseItemLabelMap: Map<string, string> | null = null;
+
+function getReverseItemLabelMap(): Map<string, string> {
+  if (cachedReverseItemLabelMap !== null) return cachedReverseItemLabelMap;
+  const map = new Map<string, string>();
+  for (const [cn, id] of Object.entries(MC_CN_ITEM_ALIASES)) {
+    map.set(cn, id);
+  }
+  for (const [id, cn] of Object.entries(TOOL_LABEL_CN)) {
+    if (!map.has(cn)) map.set(cn, id);
+  }
+  for (const [id, cn] of Object.entries(MC_COMMON_LABEL_CN)) {
+    if (!map.has(cn)) map.set(cn, id);
+  }
+  cachedReverseItemLabelMap = map;
+  return map;
+}
+
+/**
+ * 将中文物品/方块常用名（如「白桦木板」「烤马铃薯」「去皮白桦原木」）反查为标准 MC 英文注册名。
+ * 已是标准英文 ID 时原样规范化返回；无法匹配时返回 `null`。
+ */
+export function resolveMcReadableItemId(rawName: string | null | undefined): string | null {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = sanitizeMcSingleLineText(rawName).trim();
+  if (trimmed === '') return null;
+  const noNs = trimmed.includes(':') ? trimmed.slice(trimmed.indexOf(':') + 1).trim() : trimmed;
+  if (noNs === '') return null;
+  if (/^[a-z0-9_ -]+$/i.test(noNs)) {
+    return noNs.toLowerCase().replace(/[\s-]+/g, '_');
+  }
+
+  const direct = getReverseItemLabelMap().get(noNs);
+  if (direct !== undefined) return direct;
+
+  // 反向匹配木材复合名（支持「去皮」前缀，如「去皮白桦原木」「白桦木板」「云杉木楼梯」）
+  const stripped = noNs.startsWith('去皮');
+  const woodBody = stripped ? noNs.slice(2) : noNs;
+  for (const [suffixId, suffixCn] of WOOD_SUFFIX_CN) {
+    if (!woodBody.endsWith(suffixCn)) continue;
+    const prefixCn = woodBody.slice(0, -suffixCn.length);
+    for (const [woodId, woodCn] of Object.entries(WOOD_LABEL_CN)) {
+      if (prefixCn === woodCn || (woodCn.endsWith('木') && prefixCn === woodCn.slice(0, -1))) {
+        return `${stripped ? 'stripped_' : ''}${woodId}${suffixId}`;
+      }
+    }
+  }
+
+  // 反向匹配染色方块复合名（如「白色床」「淡灰色羊毛」）
+  for (const [suffixId, suffixCn] of COLOR_SUFFIX_CN) {
+    if (!noNs.endsWith(suffixCn)) continue;
+    const prefixCn = noNs.slice(0, -suffixCn.length);
+    for (const [colorId, colorCn] of Object.entries(COLOR_LABEL_CN)) {
+      if (prefixCn === colorCn || (colorCn.endsWith('色') && prefixCn === colorCn.slice(0, -1))) {
+        return `${colorId}${suffixId}`;
+      }
+    }
+  }
+
+  // 反向匹配装备工具复合名（如「铁头盔」「钻石镐」）
+  for (const [suffixId, suffixCn] of EQUIP_SUFFIX_CN) {
+    if (!noNs.endsWith(suffixCn)) continue;
+    const prefixCn = noNs.slice(0, -suffixCn.length);
+    for (const [matId, matCn] of Object.entries(EQUIP_MATERIAL_CN)) {
+      if (prefixCn === matCn) {
+        return `${matId}${suffixId}`;
+      }
+    }
+  }
+
+  return null;
+}
+
 const BEHAVIOR_LABEL_CN: Readonly<Record<string, string>> = {
   accompany: '伴随跟随',
   gather: '采集资源',
@@ -817,11 +946,15 @@ const BEHAVIOR_LABEL_CN: Readonly<Record<string, string>> = {
   dig_blocks: '精准挖掘方块',
   interact_block: '交互方块或题写告示牌',
   use_item_on_block: '持物作用于方块',
+  interact_entity: '与生物互动',
   hunt_animal: '追猎野生动物',
   fight_hostile: '主动迎击敌对生物',
   harvest_crops: '收割作物或浆果',
   move_direction: '定向行进',
   run_sequence: '执行原子动作序列',
+  ride_vehicle: '乘船/骑乘载具',
+  fish: '河边钓鱼',
+  snuggle_player: '低头贴贴',
   idle: '原地停驻',
 };
 
@@ -1053,6 +1186,14 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   furnace_poll_failed: '读取熔炉烧炼进度时失败',
   container_full: '容器已经装满，放不下更多物品',
   item_not_in_chest: '容器里目前没有所需的物品',
+  unknown_item: '未识别该物品名称（请用英文物品 ID 或标准中文名）',
+  no_repairable_pair: '背包里没有两件同种且无附魔的受损工具可二合一',
+  enchanted_tool_repair_blocked: '2×2 二合一会清除附魔，已拒绝合并附魔工具（请用铁砧修复）',
+  repair_output_not_ready: '2×2 二合一未收到成品同步，已安全归位原工具',
+  repair_unavailable: '当前暂不支持 2×2 二合一修复',
+  container_deposit_unavailable: '当前容器窗口暂不支持存入操作',
+  container_withdraw_unavailable: '当前容器窗口暂不支持取出操作',
+  chest_obstructed: '箱子上方被方块压住打不开',
   no_chest_found: '附近没有找到可用的箱子或木桶',
   not_a_chest: '目标方块不是可用的箱子或木桶',
   cannot_reach_chest: '暂时走不到目标箱子旁边',
@@ -1074,14 +1215,28 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   missing_blueprint_id: '没有收到需要施工的蓝图编号',
   blueprint_bridge_unavailable: '当前环境暂不支持蓝图建造桥接',
   blueprint_incomplete: '蓝图仍有部分结构未完成建造',
+  scaffolds_remaining: '蓝图周边仍有未拆净的自搭脚手架方块',
   missing_ground_support: '目标位置下方缺少稳固支撑，暂时放不上去',
   missing_water_basin_support: '蓄水池周围缺少完整的围挡或垫底方块',
   missing_hoe: '背包里没有可用的锄头，暂时没法开垦耕地',
   place_failed: '放置蓝图方块时遇阻没能放上',
+  other_player_in_way: '有玩家正好站在待放方块格上，已跳过该格继续施工',
+  no_fishing_rod: '背包里没有钓鱼竿（需要木棍和线合成）',
+  no_water_nearby: '附近没找到开阔水面可以抛竿',
+  fishing_bite_timeout: '等了一会儿没等到鱼咬钩，已先收竿',
+  bobber_missed_water: '浮漂落在了岸边方块上没进水里，需要挪到更贴近水面的无遮挡河沿再抛竿',
+  cannot_reach_water_shore: '没能走到水边安全干地',
+  click_window_unavailable: '当前容器窗口暂不支持逐格整理',
   support_place_failed: '放置临时垫底支撑方块时遇阻',
   water_place_failed: '倒水放置水源时遇阻',
   till_failed: '开垦耕地时没能成功',
   use_item_on_block_unavailable: '当前环境暂不支持对方块使用物品',
+  interact_entity_unavailable: '当前环境暂不支持对生物实体右键交互',
+  nametag_not_renamed: '这块命名牌还没有在铁砧上刻字，必须先在铁砧消耗 1 级经验改名后再对着生物使用',
+  cannot_interact_player: '禁止对真人玩家使用生物交互（递物用 drop_to_player，贴贴用 snuggle_player）',
+  entity_too_far: '目标生物距离太远，手够不到',
+  entity_not_found: '附近没有找到目标生物',
+  hostile_target_blocked: '目标属于敌对生物，默认已拦截交互',
   fixed_base_utility_protected: '固定基地工作站受保护，没法直接拆毁',
   furnace_output_not_empty: '熔炉成品槽里还有成品未取出，暂不直接拆毁（先取出物品即可拆）',
   furnace_input_not_empty: '熔炉原料槽里还有原料未取出，暂不直接拆毁（先取出物品即可拆）',
@@ -1165,7 +1320,12 @@ export function formatMcOutcomeReason(
     cleanReason = cleanReason.split(/\s+at\s+/i)[0]?.replace(/^error:\s*/i, '').trim() ?? '';
   }
 
-  if (cleanDetail !== '' && cleanDetail.includes('ignoreDanger')) {
+  if (
+    cleanDetail !== '' &&
+    (cleanDetail.includes('ignoreDanger') ||
+      cleanReason === 'item_not_in_chest' ||
+      cleanReason === 'unknown_item')
+  ) {
     return sanitizeMcHumanText(cleanDetail);
   }
 
@@ -2186,6 +2346,7 @@ export function formatMcSurvivalReadinessSummary(input: {
 export function formatMcVitalsSlotText(
   vitals: BodyVitals,
   extras?: McEnvironmentExtras | null,
+  options?: { readonly medium?: string | null },
 ): string | null {
   const parts: string[] = [];
 
@@ -2200,7 +2361,18 @@ export function formatMcVitalsSlotText(
       `位置 (${Math.floor(vitals.position.x)}, ${Math.floor(vitals.position.y)}, ${Math.floor(vitals.position.z)})`,
     );
   }
-  if (vitals.airborne) {
+  const med = options?.medium ?? null;
+  if (med === 'dry_land') {
+    // 站立在干地上时绝不附带冲突的「悬空/水中」标签
+  } else if (med === 'shallow_water' || med === 'deep_water' || med === 'underwater') {
+    parts.push('水中');
+  } else if (med === 'lava') {
+    parts.push('岩浆中');
+  } else if (med === 'climbing') {
+    parts.push('攀爬中');
+  } else if (med === 'airborne') {
+    parts.push('空中');
+  } else if (vitals.airborne) {
     parts.push('悬空/水中');
   }
 
@@ -2209,9 +2381,11 @@ export function formatMcVitalsSlotText(
     parts.push(`手持 ${held}`);
   }
 
-  const period = describeMcTimeOfDay(extras?.timeOfDay);
-  if (period !== null) {
-    parts.push(`天色 ${period}`);
+  if (!isDimensionWithoutSkyCycle(extras?.dimension)) {
+    const period = describeMcTimeOfDay(extras?.timeOfDay);
+    if (period !== null) {
+      parts.push(`天色 ${period}`);
+    }
   }
 
   return parts.length === 0 ? null : clampUtf8Bytes(parts.join('｜'), MAX_SLOT_TEXT_BYTES);
@@ -2220,6 +2394,12 @@ export function formatMcVitalsSlotText(
 function asRecord(v: Json): Record<string, Json> {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return {};
   return v as Record<string, Json>;
+}
+
+function isDimensionWithoutSkyCycle(dimension: string | null | undefined): boolean {
+  if (typeof dimension !== 'string') return false;
+  const low = dimension.trim().toLowerCase().replace(/^minecraft:/, '');
+  return low === 'the_nether' || low === 'nether' || low === 'the_end' || low === 'end';
 }
 
 /**
@@ -2249,38 +2429,40 @@ export class McNarrativeTracker {
 
     // ---- 1. 状态槽：scene.nearby ----
     let sceneSlot: McStateSlotUpdate | null = null;
-    if (input.observed.length > 0) {
-      const sceneText = clampUtf8Bytes(describeObservation(input.observed), MAX_SLOT_TEXT_BYTES);
-      const decision = this.#slotEmitter.propose(scopeKey, {
-        key: 'scene.nearby',
-        title: '周围环境',
-        text: sceneText,
-        mode: 'replace',
-        ttlMs: SLOT_TTL_MS,
-        minIntervalMs: SLOT_MIN_INTERVAL_MS,
-        nowMs: input.nowMs,
-      });
-      if (decision.emit) {
-        sceneSlot = buildStateSlotUpdate({
-          decision,
-          occurredAt: input.occurredAt,
+    if (input.skipSlots !== true) {
+      if (input.observed.length > 0) {
+        const sceneText = clampUtf8Bytes(describeObservation(input.observed), MAX_SLOT_TEXT_BYTES);
+        const decision = this.#slotEmitter.propose(scopeKey, {
+          key: 'scene.nearby',
+          title: '周围环境',
+          text: sceneText,
+          mode: 'replace',
+          ttlMs: SLOT_TTL_MS,
+          minIntervalMs: SLOT_MIN_INTERVAL_MS,
+          nowMs: input.nowMs,
         });
-      }
-    } else {
-      const clearDecision = this.#slotEmitter.propose(scopeKey, {
-        key: 'scene.nearby',
-        title: '周围环境',
-        text: '',
-        mode: 'clear',
-        ttlMs: SLOT_TTL_MS,
-        minIntervalMs: SLOT_MIN_INTERVAL_MS,
-        nowMs: input.nowMs,
-      });
-      if (clearDecision.emit) {
-        sceneSlot = buildStateSlotUpdate({
-          decision: clearDecision,
-          occurredAt: input.occurredAt,
+        if (decision.emit) {
+          sceneSlot = buildStateSlotUpdate({
+            decision,
+            occurredAt: input.occurredAt,
+          });
+        }
+      } else {
+        const clearDecision = this.#slotEmitter.propose(scopeKey, {
+          key: 'scene.nearby',
+          title: '周围环境',
+          text: '',
+          mode: 'clear',
+          ttlMs: SLOT_TTL_MS,
+          minIntervalMs: SLOT_MIN_INTERVAL_MS,
+          nowMs: input.nowMs,
         });
+        if (clearDecision.emit) {
+          sceneSlot = buildStateSlotUpdate({
+            decision: clearDecision,
+            occurredAt: input.occurredAt,
+          });
+        }
       }
     }
 
@@ -2290,30 +2472,33 @@ export class McNarrativeTracker {
       (typeof input.vitals.health === 'number' && Number.isFinite(input.vitals.health)) ||
       (typeof input.vitals.food === 'number' && Number.isFinite(input.vitals.food)) ||
       input.vitals.position !== null;
-    const vitalsText = coreVitalsReadable ? formatMcVitalsSlotText(input.vitals, input.extras) : null;
-    const vitalsReadable = coreVitalsReadable && vitalsText !== null;
-    const vitalsDecision = this.#slotEmitter.propose(scopeKey, {
-      key: 'self.vitals',
-      title: '自身状态',
-      text: vitalsText ?? '',
-      mode: vitalsReadable ? 'replace' : 'clear',
-      ttlMs: SLOT_TTL_MS,
-      minIntervalMs: SLOT_MIN_INTERVAL_MS,
-      nowMs: input.nowMs,
-    });
-    if (vitalsDecision.emit) {
-      vitalsSlot = buildStateSlotUpdate({
-        decision: vitalsDecision,
-        occurredAt: input.occurredAt,
-        data: {
-          health: input.vitals.health,
-          food: input.vitals.food,
-          airborne: input.vitals.airborne,
-          position: input.vitals.position,
-          heldItem: input.extras?.heldItem?.name ?? null,
-          timeOfDay: input.extras?.timeOfDay ?? null,
-        } as unknown as Json,
+    let vitalsReadable = coreVitalsReadable;
+    if (input.skipSlots !== true) {
+      const vitalsText = coreVitalsReadable ? formatMcVitalsSlotText(input.vitals, input.extras) : null;
+      vitalsReadable = coreVitalsReadable && vitalsText !== null;
+      const vitalsDecision = this.#slotEmitter.propose(scopeKey, {
+        key: 'self.vitals',
+        title: '自身状态',
+        text: vitalsText ?? '',
+        mode: vitalsReadable ? 'replace' : 'clear',
+        ttlMs: SLOT_TTL_MS,
+        minIntervalMs: SLOT_MIN_INTERVAL_MS,
+        nowMs: input.nowMs,
       });
+      if (vitalsDecision.emit) {
+        vitalsSlot = buildStateSlotUpdate({
+          decision: vitalsDecision,
+          occurredAt: input.occurredAt,
+          data: {
+            health: input.vitals.health,
+            food: input.vitals.food,
+            airborne: input.vitals.airborne,
+            position: input.vitals.position,
+            heldItem: input.extras?.heldItem?.name ?? null,
+            timeOfDay: input.extras?.timeOfDay ?? null,
+          } as unknown as Json,
+        });
+      }
     }
 
     // 断线或未出生帧：核心体征不可读时绝不误报掉血或工具损坏
@@ -2440,6 +2625,7 @@ export class McNarrativeTracker {
       if (raw === null || typeof raw !== 'object') continue;
       const ent = raw as ObservedEntityView;
       if (ent.category !== 'player') continue;
+      if (ent.isSpectator === true || ent.gamemode === 'spectator') continue;
       const key = String(ent.handle ?? ent.displayName ?? '');
       if (key === '') continue;
       const displayName =
@@ -2509,12 +2695,14 @@ export class McNarrativeTracker {
 
     this.#pruneTrackedPlayers(state, seenPlayerKeys, input.nowMs);
 
-    // ---- 6. 叙事埋点 6：world.dusk / world.dawn / world.insomnia ----
+    // ---- 6. 叙事埋点 6：world.dusk / world.dawn / world.insomnia（下界/末地无昼夜循环）----
     if (input.extras?.isSleeping === true) {
       state.daysSinceLastSleep = 0;
       state.sleptInCycle = true;
     }
-    const duskNow = isDuskOrNight(input.extras?.timeOfDay);
+    const duskNow = isDimensionWithoutSkyCycle(input.extras?.dimension)
+      ? null
+      : isDuskOrNight(input.extras?.timeOfDay);
     if (duskNow !== null) {
       if (state.wasNightOrDusk === false && duskNow === true) {
         if (this.#tryConsumeCooldown(state, 'world.dusk', input.nowMs)) {
@@ -2811,6 +2999,8 @@ export class McNarrativeTracker {
           text = `先捡了 ${collected} 处掉落物，剩下的好像过不去或者捡不起来了。`;
         } else if (dropStatus === 'no-drops') {
           text = '附近地上看了一圈，没有发现掉落物。';
+        } else if (reason === 'inventory_full') {
+          text = '背包装满了，附近掉落物暂时捡不进来，可以先存箱或整理背包。';
         } else if (dropStatus === 'pickup-blocked') {
           text = '走到掉落物旁边了但没捡起来，可能是背包满了或者还没法拾取。';
         } else if (dropStatus === 'unreachable') {
@@ -2973,14 +3163,28 @@ export class McNarrativeTracker {
 
       case 'craft-item': {
         const rawItem = typeof out['itemName'] === 'string' && out['itemName'] !== '' ? out['itemName'] : '';
-        const item = rawItem !== '' ? formatMcReadableName(rawItem, 'item') : '物品';
+        const item = rawItem !== '' ? formatMcReadableName(rawItem, 'item') : '工具';
         const cnt = typeof out['craftedCount'] === 'number' ? out['craftedCount'] : 0;
         const reason = typeof out['reason'] === 'string' ? out['reason'] : '';
         const detail = typeof out['detail'] === 'string' && out['detail'] !== '' ? out['detail'] : '';
+        const isRepair = out['mode'] === 'repair';
+        if (isRepair) {
+          if (input.state === 'succeeded') {
+            const rem = typeof out['resultRemainingDurability'] === 'number' ? out['resultRemainingDurability'] : null;
+            const max = typeof out['maxDurability'] === 'number' ? out['maxDurability'] : null;
+            const durNote = rem !== null ? (max !== null ? `（耐久恢复到 ${rem}/${max}）` : `（剩余耐久 ${rem}）`) : '';
+            text = `已经把两件受损的${item}在背包 2×2 合成格二合一修复${durNote}啦。`;
+          } else if (input.state === 'failed') {
+            const reasonText = formatMcOutcomeReason(reason, detail);
+            text = reasonText !== null ? `2×2 二合一修复${item !== '工具' ? item : ''}没成功：${reasonText}。` : '2×2 二合一修复暂时没成功。';
+          }
+          break;
+        }
+        const craftItemLabel = rawItem !== '' ? item : '物品';
         if (input.state === 'succeeded') {
-          text = `已经自力合成好${item}${cnt > 0 ? `（×${cnt}）` : ''}啦。`;
+          text = `已经自力合成好${craftItemLabel}${cnt > 0 ? `（×${cnt}）` : ''}啦。`;
         } else if (input.state === 'outcome-unknown') {
-          text = `刚才试着合成${item}但结果还不确定，我先核对一下背包里的实际数量。`;
+          text = `刚才试着合成${craftItemLabel}但结果还不确定，我先核对一下背包里的实际数量。`;
         } else if (input.state === 'failed') {
           if (reason === 'missing_ingredients') {
             const missArr = Array.isArray(out['missing']) ? out['missing'] : [];
@@ -2989,14 +3193,14 @@ export class McNarrativeTracker {
               firstMiss !== null && typeof firstMiss['item'] === 'string'
                 ? `（缺${formatMcReadableName(firstMiss['item'], 'item')}，还差 ${typeof firstMiss['missing'] === 'number' ? firstMiss['missing'] : '?'} 个）`
                 : '';
-            text = `手头材料还不够合成${item}${missHint}。`;
+            text = `手头材料还不够合成${craftItemLabel}${missHint}。`;
           } else if (reason === 'needs_crafting_table') {
-            text = `合成${item}需要工作台，但附近还没找到也还没放下来。`;
+            text = `合成${craftItemLabel}需要工作台，但附近还没找到也还没放下来。`;
           } else if (reason === 'craft_timeout' || reason === 'craft_result_not_in_inventory') {
-            text = `合成${item}时背包同步超时或产物没及时进包（并非没有合成能力），可以再试一次。`;
+            text = `合成${craftItemLabel}时背包同步超时或产物没及时进包（并非没有合成能力），可以再试一次。`;
           } else {
             const reasonText = formatMcOutcomeReason(reason, detail);
-            text = reasonText !== null ? `合成${item}暂时没成功：${reasonText}。` : `合成${item}暂时没成功。`;
+            text = reasonText !== null ? `合成${craftItemLabel}暂时没成功：${reasonText}。` : `合成${craftItemLabel}暂时没成功。`;
           }
         }
         break;
@@ -3284,10 +3488,10 @@ export class McNarrativeTracker {
         let leftoverHint = '';
         if (furnaceIn !== null) {
           const leftInText = `${formatMcReadableItemName(furnaceIn.itemName)}×${furnaceIn.count}`;
-          if (!furnaceBurning && furnaceFuel === null) {
+          if (!furnaceBurning && furnaceFuel === null && !(loadedCount > 0 && fuelLoaded > 0 && smeltedCount === 0)) {
             leftoverHint += `；注意炉内还留有原料 ${leftInText}（燃料已耗尽停火）`;
           } else if (smeltedCount > 0) {
-            leftoverHint += `；炉内仍有 ${leftInText} 正在继续烧炼`;
+            leftoverHint += `；炉内仍有 ${leftInText} 正在后台继续烧炼（不用干等，可以先去忙别的，烧完再顺路用 take_output 一次取回）`;
           }
         }
         if (furnaceOut !== null) {
@@ -3314,6 +3518,12 @@ export class McNarrativeTracker {
             } else {
               text = `查看了${coordPart}的${furnaceZh}，炉内本来就是空的，没有可取回的物品。`;
             }
+          } else if (status === 'taken_fuel') {
+            const tf = parseMcSlotItem(out['takenFuel']);
+            const tfText = tf !== null ? `${formatMcReadableItemName(tf.itemName)}×${tf.count}` : `${fuelZh}`;
+            text = `已经从${coordPart}的${furnaceZh}燃料槽取回 ${tfText}${furnaceSummary !== null ? `（当前：${furnaceSummary}）` : ''}。`;
+          } else if (status === 'empty_fuel') {
+            text = `${coordStart}${furnaceZh}的燃料槽目前是空的，没有可取回的燃料${furnaceSummary !== null ? `（${furnaceSummary}）` : ''}。`;
           } else if (status === 'empty_output') {
             text =
               furnaceSummary !== null
@@ -3322,7 +3532,11 @@ export class McNarrativeTracker {
           } else if (smeltedCount > 0) {
             text = `已经在${coordPart}的${furnaceZh}烧炼并取出 ${outZh}×${smeltedCount}${fuelHint}${prevHint}${leftoverHint}。`;
           } else if (loadedCount > 0) {
-            text = `已经把 ${inZh}×${loadedCount} 装进${coordPart}的${furnaceZh}${fuelHint}${prevHint}，正在烧炼中${leftoverHint}。`;
+            const bgHint =
+              !furnaceIn || furnaceBurning || furnaceFuel !== null || (loadedCount > 0 && fuelLoaded > 0)
+                ? '熔炉已在后台自动烧炼，可以先去忙别的，过会儿顺路用 take_output 一次取回'
+                : '正在烧炼中';
+            text = `已经把 ${inZh}×${loadedCount} 装进${coordPart}的${furnaceZh}${fuelHint}${prevHint}，${bgHint}${leftoverHint}。`;
           } else if (prevOutName !== '' && prevOutCount > 0) {
             text = `已经从${coordPart}的${furnaceZh}取出原有成品 ${formatMcReadableItemName(prevOutName)}×${prevOutCount}${fuelHint}${leftoverHint}。`;
           } else {
@@ -3349,7 +3563,10 @@ export class McNarrativeTracker {
           } else if (reason === 'incompatible_furnace_type') {
             text = `${furnaceZh}不支持烧炼 ${inZh}，需要换对应炉型。`;
           } else if (reason === 'inventory_full' || reason === 'inventory_full_output_blocked') {
-            text = `背包已满，暂时取不出${furnaceZh}里的成品 ${outZh}。`;
+            text =
+              out['mode'] === 'take_fuel'
+                ? `背包已满，暂时取不出${furnaceZh}燃料槽里的燃料。`
+                : `背包已满，暂时取不出${furnaceZh}里的成品 ${outZh}。`;
           } else if (reason === 'furnace_busy_different_input') {
             if (furnaceIn !== null) {
               const burnNote = !furnaceBurning && furnaceFuel === null ? '（燃料已耗尽）' : '';
@@ -3362,7 +3579,7 @@ export class McNarrativeTracker {
               furnaceFuel !== null
                 ? `（占槽物品：${formatMcReadableItemName(furnaceFuel.itemName)}×${furnaceFuel.count}）`
                 : '';
-            text = `${coordStart}${furnaceZh}的燃料槽当前被其它物品占用了${fuelOccNote}，没法直接装入燃料；可用清空模式（take_all）取回后再试。`;
+            text = `${coordStart}${furnaceZh}的燃料槽当前被其它物品占用了${fuelOccNote}，没法直接装入燃料；可用取燃料模式（take_fuel）或清空模式（take_all）取回后再试。`;
           } else if (reason === 'out_of_autonomy_radius') {
             text = '目标熔炉超出当前安全活动范围，无法过去操作。';
           } else {

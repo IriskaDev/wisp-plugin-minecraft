@@ -31,18 +31,22 @@ const {
   AStarPlanner,
   BinaryMinHeap,
   BREAK_ADDITIONAL_PENALTY,
+  BRIDGE_EXTRA_PENALTY,
   COST_HEURISTIC,
   DEEP_WATER_HORIZ_PENALTY,
+  DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS,
   FALL_N_BLOCKS_COST,
   FARMLAND_STEP_PENALTY,
   FARMLAND_TRAMPLE_RISK_PENALTY,
   JUMP_ONE_BLOCK_COST,
   JUMP_PENALTY,
   LADDER_OR_WATER_UP_COST,
+  PILLAR_EXTRA_PENALTY,
   PIT_TRAP_DROP_PENALTY,
   PLACE_BLOCK_PENALTY,
   SNEAK_ONE_BLOCK_COST,
   SPRINT_ONE_BLOCK_COST,
+  UPHILL_ASCEND_EXTRA_PENALTY,
   VirtualWorldReader,
   WALK_ONE_BLOCK_COST,
   WALK_ONE_IN_WATER_COST,
@@ -1953,6 +1957,422 @@ await test('16. 批 2A：熄灭营火非火害、脚手架可站、allowDig 清�
   setF2(0, 66, 1, 'stone');
   const diagPlan = planner.plan(floor2Bot, { x: 0.5, y: 66, z: 0.5 }, { kind: 'exact', x: 1, y: 66, z: 1 }, { allowDig: false, timeoutMs: 800 });
   assert.equal(diagPlan.status, 'success', `一楼 dy=-1 有门不应阻挡二楼斜切: ${diagPlan.failureReason ?? ''}`);
+});
+
+await test('19. 贴墙底微沿悬空（IEEE-754 ±0.3 挂壁底砖，脚下 1 格空气）脱困与安全护栏', () => {
+  const planner = new AStarPlanner();
+
+  // 19a. 实服复现：位置 (-2.2999999999999998, 63.0, 2.7000000000000002)，东侧 (-2,62,2)+(-2,63,2) 为实墙，
+  // 脚正下方 (-3,62,2) 为空气、(-3,61,2) 为实心地面，向北 (-3,62,-1) 为 2 格高敞开矿道，向西 (-4,63,2) 为 1 格高石台。
+  const wallMicroLedgePos = new Vec3(-2.2999999999999998, 63.0, 2.7000000000000002);
+  const { bot: ledgeBot, setBlock: setL } = createRealBlockWorldBot(wallMicroLedgePos, {
+    defaultFloorY: 61,
+    defaultFloorName: 'stone',
+  });
+  for (let x = -6; x <= 0; x += 1) {
+    for (let z = -3; z <= 4; z += 1) {
+      for (let y = 62; y <= 66; y += 1) {
+        setL(x, y, z, 'stone');
+      }
+    }
+  }
+  // X=-3 通道：Y=62,63 敞开，Z=2 上方 Y=64,65 敞开
+  for (let z = -2; z <= 3; z += 1) {
+    setL(-3, 62, z, 'air');
+    setL(-3, 63, z, 'air');
+  }
+  setL(-3, 64, 2, 'air');
+  setL(-3, 65, 2, 'air');
+  // 西侧 (-4,63,2) 为 1 格台阶，上方 Y=64,65 敞开
+  setL(-4, 64, 2, 'air');
+  setL(-4, 65, 2, 'air');
+
+  const escapeNorth = planner.plan(
+    ledgeBot,
+    wallMicroLedgePos,
+    { kind: 'exact', x: -3, y: 62, z: -1 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 800 },
+  );
+  assert.equal(
+    escapeNorth.status,
+    'success',
+    `贴墙底微沿悬空应能同列落回 (-3,62,2) 并沿北向矿道离开，不得死锁 no_path: ${escapeNorth.failureReason ?? ''}`,
+  );
+  assert.equal(escapeNorth.moves[0]?.kind, 'descend');
+  assert.deepEqual(escapeNorth.moves[0]?.from, { x: -3, y: 63, z: 2 });
+  assert.deepEqual(escapeNorth.moves[0]?.to, { x: -3, y: 62, z: 2 });
+  assert.deepEqual(escapeNorth.moves[0]?.waypoint, { x: -2.5, y: 62, z: 2.5 });
+
+  const stepWestUp = planner.plan(
+    ledgeBot,
+    wallMicroLedgePos,
+    { kind: 'exact', x: -4, y: 64, z: 2 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 800 },
+  );
+  assert.equal(
+    stepWestUp.status,
+    'success',
+    `贴墙底微沿悬空应能直接 +1 踏上西侧石台 (-4,64,2): ${stepWestUp.failureReason ?? ''}`,
+  );
+
+  // 19b. 反证安全护栏：微沿正下方为岩浆且四周封闭无安全踏脚时，绝不得落入岩浆
+  setL(-3, 61, 2, 'lava');
+  setL(-4, 64, 2, 'stone');
+  setL(-3, 62, 1, 'stone');
+  setL(-3, 62, 3, 'stone');
+  setL(-3, 63, 1, 'stone');
+  setL(-3, 63, 3, 'stone');
+  const lavaNoEscape = planner.plan(
+    ledgeBot,
+    wallMicroLedgePos,
+    { kind: 'exact', x: -3, y: 62, z: -1 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 800 },
+  );
+  assert.equal(lavaNoEscape.status, 'no_path', '贴墙微沿正下方为岩浆且无侧向安全踏脚时严禁落入岩浆');
+
+  // 19c. 正下方为岩浆但西侧 (-4,64,2) 存在安全 +1 干地台阶时，应直接横跳上台而不坠入岩浆
+  setL(-4, 64, 2, 'air');
+  const lavaSideEscape = planner.plan(
+    ledgeBot,
+    wallMicroLedgePos,
+    { kind: 'exact', x: -4, y: 64, z: 2 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 800 },
+  );
+  assert.equal(lavaSideEscape.status, 'success', `贴墙微沿下方为岩浆但西侧有安全台阶时应直接侧升上台: ${lavaSideEscape.failureReason ?? ''}`);
+  assert.equal(
+    lavaSideEscape.moves.some((m) => m.to.x === -3 && m.to.y <= 62 && m.to.z === 2),
+    false,
+    '绝不得经过岩浆正上方格',
+  );
+
+  // 19d. 1x1 封闭深坑底贴墙底微沿悬空：isTrappedInPit 必须识别为被困，不得漏报 not_trapped
+  setL(-3, 61, 2, 'stone');
+  setL(-4, 64, 2, 'stone');
+  assert.equal(
+    isTrappedInPit(ledgeBot, wallMicroLedgePos),
+    true,
+    '封闭 1x1 坑底贴墙微沿悬空必须被 isTrappedInPit 正确识别',
+  );
+});
+
+await test('20. 齐平/延伸梯子上下二楼 + allowPlace=true 时优先绕走十余格现有楼梯/梯子而非就近垫柱', () => {
+  const planner = new AStarPlanner();
+
+  // 20a. 4格齐平梯 (x=0, y=71..74, z=0) 上至二楼地板顶面 (1,75,0) (y=74为二楼地板，y=78为封顶)
+  const { bot: flushBot, setBlock: setFl } = createRealBlockWorldBot(new Vec3(-1.5, 71, 0.5), {
+    defaultFloorY: 70,
+    defaultFloorName: 'birch_planks',
+  });
+  for (let x = 1; x <= 4; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      setFl(x, 74, z, 'birch_planks');
+    }
+  }
+  // 一楼支撑柱/墙 (-1, 71..74, 0) 作为贴壁梯背板；注意此处从 (-1,71,-2) 绕进 (0,71,0) 上梯
+  setFl(-1, 71, 0, 'stone_bricks');
+  setFl(-1, 72, 0, 'stone_bricks');
+  setFl(-1, 73, 0, 'stone_bricks');
+  setFl(-1, 74, 0, 'stone_bricks');
+  for (let y = 71; y <= 74; y += 1) {
+    setFl(0, y, 0, 'ladder', { facing: 'east', waterlogged: false });
+  }
+  flushBot.entity.position = new Vec3(0.5, 71, -1.5);
+  const flushUpPlan = planner.plan(
+    flushBot,
+    { x: 0.5, y: 71, z: -1.5 },
+    { kind: 'exact', x: 2.5, y: 75, z: 0.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1200 },
+  );
+  assert.equal(flushUpPlan.status, 'success', `allowPlace=false 应能顺4格齐平梯爬上二楼(75): ${flushUpPlan.failureReason ?? ''}`);
+  assert.equal(flushUpPlan.moves.some((m) => m.kind === 'pillar'), false);
+
+  // 从二楼 (2,75,0) 顺齐平梯下回一楼 (0,71,-1)，maxDropDown=3
+  flushBot.entity.position = new Vec3(2.5, 75, 0.5);
+  const flushDownPlan = planner.plan(
+    flushBot,
+    { x: 2.5, y: 75, z: 0.5 },
+    { kind: 'exact', x: 0.5, y: 71, z: -1.5 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 1200 },
+  );
+  assert.equal(flushDownPlan.status, 'success', `allowPlace=false 应能从二楼顺齐平梯下回一楼: ${flushDownPlan.failureReason ?? ''}`);
+
+  // 20b. 5格延伸梯 (y=71..75 探出二楼1格) 上二楼与下回一楼
+  setFl(-1, 75, 0, 'stone_bricks');
+  setFl(0, 75, 0, 'ladder', { facing: 'east', waterlogged: false });
+  flushBot.entity.position = new Vec3(0.5, 71, -1.5);
+  const extUpPlan = planner.plan(
+    flushBot,
+    { x: 0.5, y: 71, z: -1.5 },
+    { kind: 'exact', x: 2.5, y: 75, z: 0.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1200 },
+  );
+  assert.equal(extUpPlan.status, 'success', `allowPlace=false 应能顺5格延伸梯走上二楼: ${extUpPlan.failureReason ?? ''}`);
+
+  flushBot.entity.position = new Vec3(2.5, 75, 0.5);
+  const extDownPlan = planner.plan(
+    flushBot,
+    { x: 2.5, y: 75, z: 0.5 },
+    { kind: 'exact', x: 0.5, y: 71, z: -1.5 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 1200 },
+  );
+  assert.equal(extDownPlan.status, 'success', `allowPlace=false 应能从二楼顺延伸梯下回一楼: ${extDownPlan.failureReason ?? ''}`);
+
+  // 20c. allowPlace=true 且背包带圆石：目标二楼屋边近在上方 (0,75,0)，但 ~12 格远处 (x=10) 有现成楼梯上二楼，必须绕走楼梯而不是原地垫脚
+  const { bot: prefBot, setBlock: setPr } = createRealBlockWorldBot(new Vec3(0.5, 71, 2.5), {
+    defaultFloorY: 70,
+    defaultFloorName: 'stone',
+    items: [{ name: 'cobblestone', count: 32 }],
+  });
+  for (let x = 0; x <= 10; x += 1) {
+    for (let z = -1; z <= 1; z += 1) {
+      setPr(x, 74, z, 'birch_planks');
+    }
+  }
+  // 东侧 x=11..14, z=0 修一段现成4级台阶从 y=71 升到 (10,75,0) 二楼顶面
+  setPr(14, 71, 0, 'stone');
+  setPr(13, 71, 0, 'stone');
+  setPr(13, 72, 0, 'stone');
+  setPr(12, 71, 0, 'stone');
+  setPr(12, 72, 0, 'stone');
+  setPr(12, 73, 0, 'stone');
+  setPr(11, 71, 0, 'stone');
+  setPr(11, 72, 0, 'stone');
+  setPr(11, 73, 0, 'stone');
+  setPr(11, 74, 0, 'stone');
+  const preferStairsPlan = planner.plan(
+    prefBot,
+    { x: 0.5, y: 71, z: 2.5 },
+    { kind: 'exact', x: 0.5, y: 75, z: 0.5 },
+    { allowDig: false, allowPlace: true, timeoutMs: 2000 },
+  );
+  assert.equal(preferStairsPlan.status, 'success', `allowPlace=true 应找到二楼路径: ${preferStairsPlan.failureReason ?? ''}`);
+  assert.equal(
+    preferStairsPlan.moves.some((m) => m.kind === 'pillar' || m.blockOps.some((op) => op.kind === 'place')),
+    false,
+    `存在 12 格绕行现成楼梯时禁止就近搭柱垫脚上二楼，实际步序: ${JSON.stringify(preferStairsPlan.moves.map((m) => `${m.kind}@${m.to.x},${m.to.y},${m.to.z}`))}`,
+  );
+});
+
+await test('21. 牧场栅栏门 near 终点不停在门框格上；exact 目标允许停在栅栏门格上', async () => {
+  const planner = new AStarPlanner();
+  const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+    defaultFloorY: 64,
+    defaultFloorName: 'grass_block',
+  });
+  setBlock(2, 65, -1, 'oak_fence');
+  setBlock(2, 65, 0, 'oak_fence_gate', { facing: 'east', open: true });
+  setBlock(2, 65, 1, 'oak_fence');
+
+  const nearGatePlan = planner.plan(
+    bot,
+    { x: 0.5, y: 65, z: 0.5 },
+    { kind: 'near', x: 2.5, y: 65, z: 0.5, tolerance: 2, verticalTolerance: 1 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1000 },
+  );
+  assert.equal(nearGatePlan.status, 'success');
+  const nearEnd = nearGatePlan.moves.length > 0 ? nearGatePlan.moves[nearGatePlan.moves.length - 1].to : { x: 0, y: 65, z: 0 };
+  assert.notEqual(
+    `${nearEnd.x},${nearEnd.y},${nearEnd.z}`,
+    '2,65,0',
+    `near 目标靠近栅栏门时不应停在门框格 (2,65,0) 上，实际终点=${JSON.stringify(nearEnd)}`,
+  );
+
+  const exactGatePlan = planner.plan(
+    bot,
+    { x: 0.5, y: 65, z: 0.5 },
+    { kind: 'exact', x: 2.5, y: 65, z: 0.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1000 },
+  );
+  assert.equal(exactGatePlan.status, 'success');
+  const exactEnd = exactGatePlan.moves[exactGatePlan.moves.length - 1].to;
+  assert.equal(`${exactEnd.x},${exactEnd.y},${exactEnd.z}`, '2,65,0', 'exact 指定栅栏门格时仍应允许停在 (2,65,0)');
+});
+
+await test('22. 竹脚手架(scaffolding)垂直柱攀爬登顶与从顶端潜行垂直下降回地面', async () => {
+  const planner = new AStarPlanner();
+  const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+    defaultFloorY: 64,
+    defaultFloorName: 'grass_block',
+  });
+  setBlock(1, 65, 0, 'scaffolding', { waterlogged: false });
+  setBlock(1, 66, 0, 'scaffolding', { waterlogged: false });
+  setBlock(1, 67, 0, 'scaffolding', { waterlogged: false });
+
+  // 从地面 (0,65,0) 走入并攀爬 3 格竹脚手架，登顶站到 (1,68,0)
+  const climbUpPlan = planner.plan(
+    bot,
+    { x: 0.5, y: 65, z: 0.5 },
+    { kind: 'exact', x: 1.5, y: 68, z: 0.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1200 },
+  );
+  assert.equal(climbUpPlan.status, 'success', `竹脚手架应规划出攀爬登顶路径: ${climbUpPlan.failureReason ?? ''}`);
+  const endUp = climbUpPlan.moves[climbUpPlan.moves.length - 1].to;
+  assert.deepEqual(endUp, { x: 1, y: 68, z: 0 });
+  assert.equal(
+    climbUpPlan.moves.some((m) => m.kind === 'ascend' && m.from.x === 1 && m.from.y === 67 && m.to.y === 68),
+    true,
+    '应包含从顶格脚手架 (1,67,0) 爬上顶面 (1,68,0) 的垂直 ascend 步',
+  );
+
+  // 从脚手架顶端 (1,68,0) 垂直潜行下回地面 (0,65,0)
+  bot.entity.position = new Vec3(1.5, 68, 0.5);
+  const climbDownPlan = planner.plan(
+    bot,
+    { x: 1.5, y: 68, z: 0.5 },
+    { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+    { allowDig: false, allowPlace: false, maxDropDown: 3, timeoutMs: 1200 },
+  );
+  assert.equal(climbDownPlan.status, 'success', `竹脚手架顶应规划出垂直向下路径: ${climbDownPlan.failureReason ?? ''}`);
+  assert.equal(
+    climbDownPlan.moves.some((m) => m.kind === 'downward' && m.from.x === 1 && m.from.y === 68 && m.to.y === 67),
+    true,
+    '应包含从顶面 (1,68,0) 潜行下落至 (1,67,0) 的 downward 步',
+  );
+});
+
+await test('23. 防高空长架桥/垫柱上限 (DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS) 与跨河桥梁优先于翻山', async () => {
+  const planner = new AStarPlanner();
+
+  // 23a. 默认寻路放置预算上限为 DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS(4)：持 64 圆石也不能架 6 格高空长桥或连垫 6 格高柱
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 70, 0.5), {
+      defaultFloorY: 69,
+      defaultFloorName: 'stone',
+      items: [{ name: 'cobblestone', count: 64 }],
+    });
+    // 用基岩封闭出 1 格宽测试走廊 x=-1..8, z=0，并在 x=1..6 掏空 6 格宽深壑
+    for (let x = -2; x <= 9; x += 1) {
+      for (let y = 70; y <= 73; y += 1) {
+        setBlock(x, y, -1, 'bedrock');
+        setBlock(x, y, 1, 'bedrock');
+      }
+      setBlock(x, 73, 0, 'bedrock');
+    }
+    for (const xEnd of [-2, 9]) {
+      for (let y = 70; y <= 72; y += 1) setBlock(xEnd, y, 0, 'bedrock');
+    }
+    for (let x = 1; x <= 6; x += 1) {
+      for (let y = 55; y <= 69; y += 1) setBlock(x, y, 0, 'air');
+      setBlock(x, 54, 0, 'stone');
+    }
+    assert.equal(DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS, 4);
+    assert.equal(BRIDGE_EXTRA_PENALTY, 65);
+    assert.equal(PILLAR_EXTRA_PENALTY, 65);
+    assert.equal(UPHILL_ASCEND_EXTRA_PENALTY, 4);
+
+    const cappedPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 70, z: 0.5 },
+      { kind: 'exact', x: 7.5, y: 70, z: 0.5 },
+      { allowDig: false, allowPlace: true, allowParkour: false, timeoutMs: 1500 },
+    );
+    assert.equal(cappedPlan.status, 'no_path', '默认寻路搭桥预算 <=4，禁止凭 64 圆石架出 6 格高架桥');
+
+    const explicitPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 70, z: 0.5 },
+      { kind: 'exact', x: 7.5, y: 70, z: 0.5 },
+      { allowDig: false, allowPlace: true, allowParkour: false, maxScaffoldBlocks: 6, timeoutMs: 1500 },
+    );
+    assert.equal(explicitPlan.status, 'success', '显式传入 maxScaffoldBlocks=6 时允许按需搭桥');
+    assert.equal(explicitPlan.moves.filter((m) => m.kind === 'bridge').length, 6);
+
+    // 6 格孤立高台：默认 allowPlace=true 不得原地连垫 6 格直冲云霄
+    const { bot: wallBot, setBlock: setWall } = createRealBlockWorldBot(new Vec3(0.5, 64, 0.5), {
+      defaultFloorY: 63,
+      defaultFloorName: 'stone',
+      items: [{ name: 'cobblestone', count: 64 }],
+    });
+    for (let x = -1; x <= 2; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        if (x >= 0 && x <= 1 && z === 0) continue;
+        for (let y = 64; y <= 72; y += 1) setWall(x, y, z, 'bedrock');
+      }
+    }
+    for (let y = 64; y <= 69; y += 1) setWall(1, y, 0, 'bedrock');
+    const skyPillarPlan = planner.plan(
+      wallBot,
+      { x: 0.5, y: 64, z: 0.5 },
+      { kind: 'exact', x: 1.5, y: 70, z: 0.5 },
+      { allowDig: false, allowPlace: true, timeoutMs: 1500 },
+    );
+    assert.equal(skyPillarPlan.status, 'no_path', '默认预算不得连续垫脚 6 格以上');
+  }
+
+  // 23b. 跨河石桥（桥面 y=70 悬空河面 y=62 之上 8 格，无护栏）不得误收悬崖惩罚，即使绕路 10 格也严格走桥而不翻旁边自然草山
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 70, 0.5), {
+      defaultFloorY: 69,
+      defaultFloorName: 'grass_block',
+    });
+    // 西南侧是 8 格宽河流峡谷 (x=2..9)，水面在 y=62（桥面下方 8 格）
+    for (let x = 2; x <= 9; x += 1) {
+      for (let z = -12; z <= 12; z += 1) {
+        for (let y = 63; y <= 69; y += 1) setBlock(x, y, z, 'air');
+        setBlock(x, 62, z, 'water', { level: 0 });
+        setBlock(x, 61, z, 'water', { level: 0 });
+        setBlock(x, 60, z, 'stone');
+      }
+    }
+    // 直行正前方 z=0..2 在河岸与河中突起一座自然土山丘（登顶 y=75 再下回 y=70）
+    // x=2..9, z=0 铺实心石丘山脊从 y=70 逐步抬升至 y=75 再降回 y=70
+    const hillHeights = [71, 72, 73, 74, 74, 73, 72, 71];
+    for (let i = 0; i < hillHeights.length; i += 1) {
+      const hx = 2 + i;
+      const topY = hillHeights[i];
+      for (let y = 63; y < topY; y += 1) setBlock(hx, y, 0, 'dirt');
+      setBlock(hx, topY - 1, 0, 'grass_block');
+      // 仅留 1 格宽山脊，让上山下山需踏 grass_block/dirt
+    }
+    // 在 z=5 修一条平坦玩家石砖跨河大桥 (y=69 实心 stone_bricks，行走面 y=70，桥面下方 8 格就是水面 y=62，无护栏)
+    for (let x = 2; x <= 9; x += 1) {
+      setBlock(x, 69, 5, 'stone_bricks');
+    }
+
+    const crossRiverPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 70, z: 0.5 },
+      { kind: 'exact', x: 11.5, y: 70, z: 0.5 },
+      { allowDig: false, allowPlace: false, timeoutMs: 2500 },
+    );
+    assert.equal(crossRiverPlan.status, 'success', `应能找到跨河路径: ${crossRiverPlan.failureReason ?? ''}`);
+    const maxY = Math.max(...crossRiverPlan.moves.map((m) => m.to.y));
+    const crossedBridge = crossRiverPlan.moves.some((m) => m.to.x >= 4 && m.to.x <= 7 && m.to.z === 5 && m.to.y === 70);
+    assert.equal(
+      crossedBridge,
+      true,
+      `跨河应绕走 z=5 平坦河桥而不直接翻越 z=0 山丘，实际路径 maxY=${maxY}: ${JSON.stringify(crossRiverPlan.moves.map((m) => `${m.to.x},${m.to.y},${m.to.z}`))}`,
+    );
+    assert.ok(maxY <= 70, `走桥不得爬山，最高 Y 应 <=70，实测 ${maxY}`);
+  }
+
+  // 23c. 人工建筑楼梯/石台阶上行单步代价严格低于自然土丘泥土草地上爬
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'stone',
+    });
+    setBlock(1, 65, 0, 'oak_stairs', { waterlogged: false });
+    setBlock(-1, 65, 0, 'dirt');
+    const planStairs = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 1.5, y: 66, z: 0.5 },
+      { allowDig: false, allowPlace: false },
+    );
+    const planDirt = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: -0.5, y: 66, z: 0.5 },
+      { allowDig: false, allowPlace: false },
+    );
+    assert.equal(planStairs.status, 'success');
+    assert.equal(planDirt.status, 'success');
+    assert.ok(
+      planDirt.totalCost - planStairs.totalCost >= UPHILL_ASCEND_EXTRA_PENALTY - 1e-6,
+      `自然泥土上爬代价 (${planDirt.totalCost}) 应高于人工阶梯 (${planStairs.totalCost}) 至少 UPHILL_ASCEND_EXTRA_PENALTY=${UPHILL_ASCEND_EXTRA_PENALTY}`,
+    );
+  }
 });
 
 console.log('');

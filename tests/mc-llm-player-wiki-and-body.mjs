@@ -2,7 +2,7 @@
  * MC19 离线专项测试：LLM 玩家身体与只读 Wiki 查询升级。
  *
  * 覆盖：
- *   1. MC 只读 Wiki（MC_PLAYBOOK_PROVIDER.search + createMcPlaybookProvider({ getRegistry }) + <= 1150 索引预算）；
+ *   1. MC 只读 Wiki（MC_PLAYBOOK_PROVIDER.search + createMcPlaybookProvider({ getRegistry }) + <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 索引预算）；
  *   2. 严格封闭庇护所判定 isPositionEnclosedShelter（过滤 2 面浅坑与单格悬檐，接受 3 向围合多格顶棚）与诚实 L1 元数据/日志/叙事；
  *   3. 新增内置任务 #25 eat_food 与 McSupervisor 取消后台自动进食（交由角色自主进食）；
  *   4. mine_visible_block(count) 连续挖掘、summarizeNearbyTerrainResources 与 world-view 附近可采资源/当前持续行动；
@@ -16,7 +16,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLAY_PLAYBOOK_INDEX_MAX_CHARS } from '@wisp/play-api';
+import { PLAY_PLAYBOOK_INDEX_MAX_CHARS, PLAY_PLAYBOOK_SECTION_MAX_CHARS } from '@wisp/play-api';
 
 const DIST_DIR = new URL('../dist/', import.meta.url);
 
@@ -267,11 +267,13 @@ function createFakeCordisPluginHost() {
 const tempDir = mkdtempSync(join(tmpdir(), 'wisp-mc19-'));
 
 try {
-  await test('1. MC Read-Only Wiki: 静态百科、动态 Registry 配方/掉落查询、章节兜底与索引预算 <= 1150', () => {
+  await test('1. MC Read-Only Wiki: 静态百科、动态 Registry 配方/掉落查询、章节兜底与索引预算 <= PLAY_PLAYBOOK_INDEX_MAX_CHARS', () => {
     const idx = MC_PLAYBOOK_PROVIDER.getIndex('ent_wiki');
     const serialized = JSON.stringify(idx);
-    assert.ok([...serialized].length <= 1150, `MC PlaybookIndex 必须 <= 1150 码点，实际 ${[...serialized].length}`);
-    assert.ok([...serialized].length <= PLAY_PLAYBOOK_INDEX_MAX_CHARS);
+    assert.ok(
+      [...serialized].length <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
+      `MC PlaybookIndex 必须 <= ${PLAY_PLAYBOOK_INDEX_MAX_CHARS} 码点，实际 ${[...serialized].length}`,
+    );
     assert.ok(idx.guardrails[0].includes('非强制陪伴') === false && idx.guardrails[0].includes('idle'), idx.guardrails[0]);
     assert.ok(idx.guardrails[0].includes('play_consult_playbook'), idx.guardrails[0]);
 
@@ -283,6 +285,34 @@ try {
 
     const hitEat = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '饥饿 回血 eat_food');
     assert.ok(hitEat.entries.some((e) => e.id === 'wiki:eating_and_healing' && e.content.includes('eat_food')));
+
+    const hitScaf = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '脚手架');
+    assert.ok(hitScaf.entries.some((e) => e.id === 'wiki:scaffolding' && e.content.includes('bamboo') && e.content.includes('string')));
+
+    // 中后期远期企划百科检索：末影龙、下界要塞/酿造、珍稀方块/遗迹
+    const hitDragon = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '末影龙怎么打');
+    assert.ok(hitDragon.entries.some((e) => e.id === 'wiki:end_and_ender_dragon' && e.content.includes('末地水晶')));
+
+    const hitFortress = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '下界要塞 酿造 抗火药水');
+    assert.ok(hitFortress.entries.some((e) => e.id === 'wiki:nether_fortress_and_brewing' && e.content.includes('brewing_stand')));
+
+    const hitRare = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '珍稀方块 紫晶洞 海底神殿');
+    assert.ok(hitRare.entries.some((e) => e.id === 'wiki:rare_materials_and_biomes' && e.content.includes('海晶灯')));
+
+    const hitNameTag = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '命名牌 name tag 怎么用 铁砧');
+    assert.ok(hitNameTag.entries.some((e) => e.id === 'wiki:name_tag_and_anvil' && e.content.includes('铁砧')));
+
+    const hitTame = MC_PLAYBOOK_PROVIDER.search('ent_wiki', '怎么驯狼喂骨头');
+    assert.ok(hitTame.entries.some((e) => e.id === 'wiki:pet_taming_and_entity_interact' && e.content.includes('interact_entity')));
+
+    for (const topic of idx.topics) {
+      const sec = MC_PLAYBOOK_PROVIDER.getSection('ent_wiki', topic.sectionId);
+      assert.ok(sec !== null, `playbook section 缺失: ${topic.sectionId}`);
+      assert.ok(
+        [...sec.content].length <= PLAY_PLAYBOOK_SECTION_MAX_CHARS,
+        `playbook section ${topic.sectionId} 超出字符上限 ${PLAY_PLAYBOOK_SECTION_MAX_CHARS}: ${[...sec.content].length}`,
+      );
+    }
 
     // 动态 bot.registry 查非常规物品配方（铁桶 bucket、玻璃板 glass_pane、钻石镐 diamond_pickaxe）、方块掉落（raw_iron）、食物数值与畸形字段/原型键容错
     const mockRegistry = {

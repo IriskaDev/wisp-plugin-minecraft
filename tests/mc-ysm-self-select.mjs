@@ -36,6 +36,7 @@ import mcPlugin, {
   YSM_MAX_MODELS,
   YSM_MAX_TIPS_CHARS,
   YsmCatalogCache,
+  buildMcEntityConfigSchema,
   buildYsmDatapackFiles,
   isSafeYsmModelId,
   loadYsmCatalog,
@@ -43,6 +44,7 @@ import mcPlugin, {
   parseYsmCatalogJson,
   parseYsmHeaderText,
   readYsmFileHeader,
+  resolveAppearancePolicyFromEntityConfig,
   resolveEntityAppearancePolicy,
   sanitizeYsmText,
   scanYsmCustomDirAndBuildCatalog,
@@ -711,31 +713,63 @@ try {
       [],
     );
     assert.ok(validateValue(compiled.compiled, { ysmCatalogPath: 'a'.repeat(513) }).length > 0);
+    assert.equal(
+      Object.hasOwn(schemaJson.properties ?? {}, 'ysmEntityModels'),
+      false,
+      '全局插件 config-schema.json 不得再暴露 ysmEntityModels（外观绑定应下沉到伙伴级游玩插件配置）',
+    );
+    assert.equal(
+      JSON.stringify(schemaJson).includes('DeepSeekChan'),
+      false,
+      '全局插件 config-schema.json 不得残留写死的角色名示例',
+    );
+
+    const entitySchema = buildMcEntityConfigSchema([
+      { modelId: 'small_blue_fish.ysm', name: '蓝色大肥鱼' },
+      { modelId: 'winter_blue_fish.ysm', name: '蓝色大肥鱼(冬装)' },
+    ]);
+    assert.ok(entitySchema !== null);
+    const compiledEntitySchema = compileSchema(entitySchema);
+    assert.equal(compiledEntitySchema.ok, true, '伙伴级 entityConfigSchema 必须通过 compileSchema');
+    assert.deepEqual(validateValue(compiledEntitySchema.compiled, {}), []);
     assert.deepEqual(
-      validateValue(compiled.compiled, {
-        ysmEntityModels: {
-          'DeepSeekChan_1号机': '大肥鱼_大号V1.1.ysm',
-          'DeepSeekChan_*': {
-            defaultModel: 'D蓝色大肥鱼.ysm',
-            wardrobe: ['D蓝色大肥鱼.ysm', '蓝色大肥鱼(冬装)_1.2.ysm'],
-          },
-        },
+      validateValue(compiledEntitySchema.compiled, { ysmDefaultModel: 'small_blue_fish.ysm' }),
+      [],
+    );
+    assert.deepEqual(
+      validateValue(compiledEntitySchema.compiled, {
+        ysmDefaultModel: 'small_blue_fish.ysm',
+        ysmWardrobe: ['small_blue_fish.ysm', 'winter_blue_fish.ysm'],
       }),
       [],
     );
     assert.ok(
-      validateValue(compiled.compiled, {
-        ysmEntityModels: {
-          DeepSeekChan_1: { defaultModel: 'a.ysm', extraBadKey: true },
-        },
-      }).length > 0,
+      validateValue(compiledEntitySchema.compiled, { ysmDefaultModel: 'unknown.ysm' }).length > 0,
     );
     assert.ok(
-      validateValue(compiled.compiled, {
-        ysmEntityModels: {
-          DeepSeekChan_1: { wardrobe: [] },
-        },
-      }).length > 0,
+      validateValue(compiledEntitySchema.compiled, { extraBadKey: true }).length > 0,
+    );
+    assert.equal(resolveAppearancePolicyFromEntityConfig({}), null);
+    assert.deepEqual(
+      resolveAppearancePolicyFromEntityConfig({ ysmDefaultModel: 'small_blue_fish.ysm' }),
+      {
+        matchedKey: 'entityConfig',
+        defaultModel: 'small_blue_fish.ysm',
+        wardrobe: ['small_blue_fish.ysm'],
+        fixedSingleModel: true,
+      },
+    );
+    assert.deepEqual(
+      resolveAppearancePolicyFromEntityConfig({
+        ysmDefaultModel: 'small_blue_fish.ysm',
+        ysmWardrobe: ['winter_blue_fish.ysm'],
+      }),
+      {
+        matchedKey: 'entityConfig',
+        defaultModel: 'small_blue_fish.ysm',
+        wardrobe: ['small_blue_fish.ysm', 'winter_blue_fish.ysm'],
+        fixedSingleModel: false,
+      },
     );
 
     const normalizedRules = normalizeYsmEntityModels({
@@ -1128,6 +1162,26 @@ try {
       assert.equal(bot._chatHistory[bot._chatHistory.length - 1], '/trigger wisp_ysm_pick set 999');
       assert.equal(adapter.getRuntime('ent-alpha').getSelectedAppearanceModel()?.triggerId, 999);
 
+      // 9k2. 服务端未 /reload 加载数据包返回 Unknown scoreboard objective 时，应立即回滚已选状态并发出告警
+      nowMs += 100;
+      const trigCountBeforeReject = scope._triggers.length;
+      bot.emit('messagestr', "Unknown scoreboard objective 'wisp_ysm_pick'", 'system');
+      assert.equal(
+        adapter.getRuntime('ent-alpha').getSelectedAppearanceModel(),
+        null,
+        '服务端拒绝 /trigger 后应立即清空本地已选模型状态，避免假阳性',
+      );
+      assert.ok(
+        host.actionLogs.some(
+          (l) => l.activityName === 'appearance' && l.collapseKey === 'mc:appearance:select-rejected' && l.outcome === 'failed',
+        ),
+        '服务端拒绝 /trigger 时应记录失败 ActionLog',
+      );
+      assert.ok(
+        scope._triggers.slice(trigCountBeforeReject).some((o) => o.meta?.kind === 'appearance_rejected'),
+        '服务端拒绝 /trigger 时应发出 appearance_rejected 观察提示',
+      );
+
       // 9l. halt/resume 阻塞与恢复 + 跨 await halt->resume revision 拦截
       nowMs += 2000;
       await host.rootCtx.serial('kernel/halt', 'emergency');
@@ -1411,6 +1465,153 @@ try {
       );
     } finally {
       for (const s of [scope1, scope2, scopeUuid, scopeArona, scopeBroken]) {
+        await adapter.leave(s, 'cleanup');
+        await s.dispose();
+      }
+      await fiber.dispose();
+    }
+  });
+
+  // 11. 伙伴级游玩插件配置：getEntityConfigSchema 动态读取目录 + join({ entityConfig }) 按伙伴生效
+  await test('11. McGameAdapter.getEntityConfigSchema 动态生成 YSM 表单并通过 join({ entityConfig }) 按伙伴独立生效', async () => {
+    const dataDir = join(tempRoot, 'cordis-entity-config-schema');
+    const catalogDir = join(tempRoot, 'entity-config-custom');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(catalogDir, { recursive: true });
+
+    // 11a. 未配置 ysmCatalogPath 时 getEntityConfigSchema 返回 null
+    const hostEmpty = createCordisTestHost(join(tempRoot, 'cordis-entity-config-empty'));
+    await mkdir(join(tempRoot, 'cordis-entity-config-empty'), { recursive: true });
+    const fiberEmpty = hostEmpty.rootCtx.plugin(mcPlugin, {
+      botFactory: async (cfg) => makeFakeBot(cfg.username),
+      dataDir: join(tempRoot, 'cordis-entity-config-empty'),
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+    });
+    await fiberEmpty;
+    try {
+      const emptyAdapter = hostEmpty.registeredAdapters.get('minecraft');
+      assert.equal(await emptyAdapter.getEntityConfigSchema('ent-any'), null);
+    } finally {
+      await fiberEmpty.dispose();
+    }
+
+    // 11b. 已配置目录清单时，动态返回 oneOf 下拉与多选衣柜 Schema，并按 entityConfig 控制外观
+    await writeFile(
+      join(catalogDir, 'purple_fish.ysm'),
+      makeSampleYsmContent({ name: '紫色大肥鱼', free: true, tips: 'Purple' }),
+    );
+    await writeFile(
+      join(catalogDir, 'blue_fish.ysm'),
+      makeSampleYsmContent({ name: '蓝色大肥鱼', free: true, tips: 'Blue' }),
+    );
+    await writeFile(
+      join(catalogDir, 'winter_fish.ysm'),
+      makeSampleYsmContent({ name: '蓝色大肥鱼(冬装)', free: true, tips: 'Winter' }),
+    );
+
+    const { catalog } = await scanYsmCustomDirAndBuildCatalog(catalogDir);
+    const catalogPath = join(catalogDir, YSM_CATALOG_FILE_NAME);
+    await writeFile(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
+    const triggerByModelId = new Map(catalog.models.map((m) => [m.modelId, m.triggerId]));
+
+    const bots = new Map();
+    const host = createCordisTestHost(dataDir);
+    const fiber = host.rootCtx.plugin(mcPlugin, {
+      botFactory: async (cfg) => {
+        const bot = makeFakeBot(cfg.username);
+        bots.set(cfg.username, bot);
+        return bot;
+      },
+      dataDir,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      ysmCatalogPath: catalogPath,
+      // 故意配一条旧程序化回退规则，验证伙伴级 entityConfig 优先级更高
+      ysmEntityModels: {
+        'ent-fixed': 'blue_fish.ysm',
+      },
+    });
+    await fiber;
+
+    const adapter = host.registeredAdapters.get('minecraft');
+    const scopeFixed = host.createEntityScope('ent-fixed', '伙伴甲');
+    const scopeWardrobe = host.createEntityScope('ent-wardrobe', '伙伴乙');
+    const scopeFree = host.createEntityScope('ent-free', '伙伴丙');
+
+    try {
+      const dynamicSchema = await adapter.getEntityConfigSchema('ent-fixed');
+      assert.ok(dynamicSchema !== null);
+      const compiled = compileSchema(dynamicSchema);
+      assert.equal(compiled.ok, true);
+      assert.equal(dynamicSchema.properties.ysmDefaultModel.oneOf.length, 3);
+      assert.equal(dynamicSchema.properties.ysmWardrobe.items.oneOf.length, 3);
+      assert.ok(
+        dynamicSchema.properties.ysmDefaultModel.oneOf.some(
+          (b) => b.const === 'purple_fish.ysm' && b.title.includes('紫色大肥鱼'),
+        ),
+      );
+
+      // 伙伴甲：entityConfig 指定单模 purple_fish.ysm（覆盖旧 ysmEntityModels 的 blue_fish.ysm）
+      const j1 = await adapter.join(scopeFixed, {
+        address: { host: '127.0.0.1', port: 25565, offlineMode: true },
+        identity: { username: 'FixedBot' },
+        entityConfig: { ysmDefaultModel: 'purple_fish.ysm' },
+      });
+      assert.equal(j1.ok, true);
+      const botFixed = bots.get('FixedBot');
+      await waitFor(() =>
+        botFixed._chatHistory.includes(
+          `/trigger wisp_ysm_pick set ${triggerByModelId.get('purple_fish.ysm')}`,
+        ),
+      );
+      const toolsFixed = (await scopeFixed._tools.listVisible()).map((t) => t.name);
+      assert.equal(toolsFixed.includes('mc_select_model'), false, '固定单模应隐藏选模工具');
+
+      // 伙伴乙：entityConfig 指定默认模型 + 双模衣柜
+      const j2 = await adapter.join(scopeWardrobe, {
+        address: { host: '127.0.0.1', port: 25565, offlineMode: true },
+        identity: { username: 'WardrobeBot' },
+        entityConfig: {
+          ysmDefaultModel: 'blue_fish.ysm',
+          ysmWardrobe: ['blue_fish.ysm', 'winter_fish.ysm'],
+        },
+      });
+      assert.equal(j2.ok, true);
+      const botWardrobe = bots.get('WardrobeBot');
+      await waitFor(() =>
+        botWardrobe._chatHistory.includes(
+          `/trigger wisp_ysm_pick set ${triggerByModelId.get('blue_fish.ysm')}`,
+        ),
+      );
+      const toolsWardrobe = (await scopeWardrobe._tools.listVisible()).map((t) => t.name);
+      assert.equal(toolsWardrobe.includes('mc_list_models'), true);
+      const listWardrobe = await scopeWardrobe._tools.invoke(
+        'mc_list_models',
+        {},
+        host.makeExecContext('ent-wardrobe'),
+      );
+      assert.deepEqual(
+        listWardrobe.models.map((m) => m.modelId).sort(),
+        ['blue_fish.ysm', 'winter_fish.ysm'],
+      );
+
+      // 伙伴丙：entityConfig 为空对象 {} -> 完全自由选模（看到全部 3 个模型）
+      const j3 = await adapter.join(scopeFree, {
+        address: { host: '127.0.0.1', port: 25565, offlineMode: true },
+        identity: { username: 'FreeBot' },
+        entityConfig: {},
+      });
+      assert.equal(j3.ok, true);
+      await waitFor(() => scopeFree._triggers.some((t) => t.meta?.kind === 'appearance_available'));
+      const listFree = await scopeFree._tools.invoke(
+        'mc_list_models',
+        {},
+        host.makeExecContext('ent-free'),
+      );
+      assert.equal(listFree.models.length, 3);
+    } finally {
+      for (const s of [scopeFixed, scopeWardrobe, scopeFree]) {
         await adapter.leave(s, 'cleanup');
         await s.dispose();
       }

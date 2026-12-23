@@ -10,8 +10,15 @@
  *      完成与异常收尾时同步并清理 2×2 指针与残留格，杜绝并发串包或 `gained=0` 假成功。
  */
 
+import { resolveMcReadableItemId } from '../perception/narrative.js';
 import { normalizeMcBlockName } from '../runtime/supervisor.js';
-import { LOG_TO_PLANKS, plankYieldForLog } from './tool-strategy.js';
+import {
+  LOG_TO_PLANKS,
+  hasItemEnchantments,
+  parseToolDescriptor,
+  plankYieldForLog,
+  readItemDurability,
+} from './tool-strategy.js';
 import type { Json, PrimitiveContext, PrimitiveResult } from './types.js';
 import {
   failure,
@@ -27,6 +34,7 @@ import {
   type BlockPos,
   type McBlockView,
   type McBotLike,
+  type McInventoryItemView,
   type McRecipeLike,
   type McWindowLike,
 } from './world.js';
@@ -52,6 +60,72 @@ function resolveItemNameById(bot: McBotLike, itemId: number): string {
     }
   }
   return `item#${itemId}`;
+}
+
+const CRAFT_PLURAL_AND_COLLOQUIAL_ALIASES: Readonly<Record<string, string>> = {
+  torches: 'torch',
+  sticks: 'stick',
+  chests: 'chest',
+  furnaces: 'furnace',
+  beds: 'white_bed',
+  crafting_tables: 'crafting_table',
+  iron_pickaxes: 'iron_pickaxe',
+  stone_pickaxes: 'stone_pickaxe',
+  wooden_pickaxes: 'wooden_pickaxe',
+  diamond_pickaxes: 'diamond_pickaxe',
+  iron_swords: 'iron_sword',
+  shields: 'shield',
+  ladders: 'ladder',
+  boats: 'oak_boat',
+  doors: 'oak_door',
+  buckets: 'bucket',
+};
+
+/** 归一化合成目标名称（去除尾随 `×数量`、解析中文物品名及常见英文复数/泛称 `planks`）。 */
+export function normalizeCraftItemName(rawName: string, bot?: McBotLike): string {
+  const trimmed = rawName.trim();
+  if (trimmed === '') return '';
+  const strippedCount = trimmed
+    .replace(/\s*[×xX*]\s*\d+\s*$/u, '')
+    .replace(/\s+\d+\s*$/u, '')
+    .trim();
+  const base = strippedCount !== '' ? strippedCount : trimmed;
+  const resolvedCn = resolveMcReadableItemId(base);
+  const candidate = normalizeMcBlockName(resolvedCn ?? base);
+  if (candidate === '') return '';
+
+  const byName = bot?.registry?.itemsByName;
+  if (byName && Object.hasOwn(byName, candidate)) {
+    return candidate;
+  }
+
+  if (Object.hasOwn(CRAFT_PLURAL_AND_COLLOQUIAL_ALIASES, candidate)) {
+    return CRAFT_PLURAL_AND_COLLOQUIAL_ALIASES[candidate]!;
+  }
+
+  if (candidate === 'planks') {
+    const items = typeof bot?.inventory?.items === 'function' ? (bot.inventory.items() ?? []) : [];
+    for (const it of items) {
+      if (!it || typeof it.name !== 'string') continue;
+      const n = normalizeMcBlockName(it.name);
+      if (n.endsWith('_planks')) return n;
+      if (Object.hasOwn(LOG_TO_PLANKS, n)) return LOG_TO_PLANKS[n]!;
+    }
+    return 'oak_planks';
+  }
+
+  if (byName) {
+    if (candidate.endsWith('es') && candidate.length > 3) {
+      const noEs = candidate.slice(0, -2);
+      if (Object.hasOwn(byName, noEs)) return noEs;
+    }
+    if (candidate.endsWith('s') && candidate.length > 2) {
+      const noS = candidate.slice(0, -1);
+      if (Object.hasOwn(byName, noS)) return noS;
+    }
+  }
+
+  return candidate;
 }
 
 function resolveItemIdByName(bot: McBotLike, name: string): number | null {
@@ -2147,7 +2221,309 @@ async function tryAutoExpandWoodIntermediates(
 }
 
 /**
- * 合成指定物品原语。
+ * 背包 2×2 合成格免费合并两件同类无附魔受损工具（额外 +5% 耐久，严禁合并附魔装备）。
+ */
+export function repairTools2x2(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const rawTarget = typeof p['itemName'] === 'string' ? p['itemName'] : '';
+    const requestedName = rawTarget.trim() !== '' ? normalizeCraftItemName(rawTarget, bot) : '';
+    if (rawTarget.trim() !== '' && requestedName === '') {
+      return failure('unknown_item', { itemName: rawTarget.trim() });
+    }
+
+    const hostBot = unwrapWindowBot(bot);
+    if (
+      typeof hostBot.clickWindow !== 'function' ||
+      typeof hostBot.putSelectedItemRange !== 'function' ||
+      !Array.isArray(hostBot.inventory?.slots)
+    ) {
+      return failure('repair_unavailable');
+    }
+
+    interface RepairCandidate {
+      readonly slot: number;
+      readonly name: string;
+      readonly durabilityUsed: number;
+      readonly maxDurability: number;
+      readonly remainingDurability: number;
+      readonly enchanted: boolean;
+    }
+
+    const scanRepairCandidates = (targetBot: McBotLike): readonly RepairCandidate[] => {
+      const slots = targetBot.inventory?.slots;
+      if (!Array.isArray(slots)) return [];
+      const list: RepairCandidate[] = [];
+      for (let slot = 9; slot <= 44; slot += 1) {
+        const rawItem = slots[slot];
+        if (!rawItem || typeof rawItem.name !== 'string' || rawItem.name.trim() === '') continue;
+        if (typeof rawItem.count === 'number' && rawItem.count > 1) continue;
+        const normName = normalizeMcBlockName(rawItem.name);
+        if (requestedName !== '' && normName !== requestedName) continue;
+        const parsedTool = parseToolDescriptor(normName);
+        const dur = readItemDurability(targetBot, rawItem, parsedTool?.tier ?? null, normName);
+        if (
+          dur.maxDurability === null ||
+          dur.durabilityUsed === null ||
+          dur.remainingDurability === null ||
+          dur.durabilityUsed <= 0
+        ) {
+          continue;
+        }
+        list.push({
+          slot,
+          name: normName,
+          durabilityUsed: dur.durabilityUsed,
+          maxDurability: dur.maxDurability,
+          remainingDurability: dur.remainingDurability,
+          enchanted: hasItemEnchantments(rawItem),
+        });
+      }
+      return list;
+    };
+
+    const pickBestPair = (
+      candidates: readonly RepairCandidate[],
+    ):
+      | { readonly ok: true; readonly name: string; readonly first: RepairCandidate; readonly second: RepairCandidate }
+      | { readonly ok: false; readonly reason: string; readonly detail: string } => {
+      const unenchantedGroups = new Map<string, RepairCandidate[]>();
+      const enchantedGroups = new Map<string, RepairCandidate[]>();
+      for (const cand of candidates) {
+        const bucket = cand.enchanted ? enchantedGroups : unenchantedGroups;
+        const arr = bucket.get(cand.name);
+        if (arr) arr.push(cand);
+        else bucket.set(cand.name, [cand]);
+      }
+
+      const validGroups: RepairCandidate[][] = [];
+      for (const group of unenchantedGroups.values()) {
+        if (group.length >= 2) {
+          group.sort((a, b) => b.durabilityUsed - a.durabilityUsed || a.slot - b.slot);
+          validGroups.push(group);
+        }
+      }
+
+      if (validGroups.length === 0) {
+        for (const group of enchantedGroups.values()) {
+          if (group.length >= 2) {
+            return {
+              ok: false,
+              reason: 'enchanted_tool_repair_blocked',
+              detail: '2×2 二合一会清除附魔，已拒绝合并附魔工具（请使用铁砧修复）',
+            };
+          }
+        }
+        return {
+          ok: false,
+          reason: 'no_repairable_pair',
+          detail: requestedName !== ''
+            ? `背包中没有两件同种且无附魔的受损 ${requestedName} 可二合一`
+            : '背包中没有两件同种且无附魔的受损工具或装备可二合一',
+        };
+      }
+
+      validGroups.sort((ga, gb) => {
+        const aPick = ga[0]!.name.endsWith('_pickaxe') ? 0 : 1;
+        const bPick = gb[0]!.name.endsWith('_pickaxe') ? 0 : 1;
+        if (aPick !== bPick) return aPick - bPick;
+        return ga[0]!.remainingDurability - gb[0]!.remainingDurability;
+      });
+      const chosenGroup = validGroups[0]!;
+      return {
+        ok: true,
+        name: chosenGroup[0]!.name,
+        first: chosenGroup[0]!,
+        second: chosenGroup[1]!,
+      };
+    };
+
+    const preSelection = pickBestPair(scanRepairCandidates(hostBot));
+    if (!preSelection.ok) {
+      return failure(preSelection.reason, {
+        ...(requestedName !== '' ? { itemName: requestedName } : {}),
+        detail: preSelection.detail,
+      });
+    }
+
+    const lockBudgetMs = Math.max(500, Math.min(ctx.remainingMs, 6_000));
+    let failureData: Record<string, Json> | undefined;
+    const mutexRes = await withBotWindowMutex<Record<string, Json>>(
+      bot,
+      lockBudgetMs,
+      ctx,
+      {
+        expectsTableWindow: false,
+        busyReason: 'craft_busy',
+        abortReason: 'craft_aborted',
+        wakeSlotEvents: ['updateSlot:0', 'updateSlot:1', 'updateSlot:2'],
+      },
+      async ({ hostBot: lockedBot, guards, trackUnderlying, markOutcome, overallDeadline }) => {
+        const reSelection = pickBestPair(scanRepairCandidates(lockedBot));
+        if (!reSelection.ok) {
+          markOutcome('failure');
+          failureData = {
+            ...(requestedName !== '' ? { itemName: requestedName } : {}),
+            detail: reSelection.detail,
+          };
+          return { ok: false, outcome: 'failure', reason: reSelection.reason };
+        }
+
+        const clickSlot = async (slotIdx: number, mouseButton = 0, mode = 0): Promise<void> => {
+          const clickRes = await runWithWindowSlotSyncWatchdog(
+            lockedBot,
+            async () => {
+              await Promise.race([
+                trackUnderlying(lockedBot.clickWindow!(slotIdx, mouseButton, mode)),
+                guards.abortPromise,
+              ]);
+            },
+            Math.max(120, Math.min(900, overallDeadline - Date.now())),
+            () => {
+              const chk = ctx.checkAlive();
+              if (!chk.ok) return chk;
+              if (guards.isCancelled()) return { ok: false, reason: 'craft_aborted' };
+              return { ok: true };
+            },
+          );
+          void clickRes;
+        };
+
+        const placeFromBagToGrid = async (bagSlot: number, gridSlot: number): Promise<boolean> => {
+          await clickSlot(bagSlot, 0, 0);
+          const chk1 = ctx.checkAlive();
+          if (!chk1.ok || guards.isCancelled()) return false;
+          await clickSlot(gridSlot, 0, 0);
+          const chk2 = ctx.checkAlive();
+          if (!chk2.ok || guards.isCancelled()) return false;
+          return true;
+        };
+
+        try {
+          const placed1 = await placeFromBagToGrid(reSelection.first.slot, 1);
+          if (!placed1) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: 'craft_aborted' };
+          }
+          const placed2 = await placeFromBagToGrid(reSelection.second.slot, 2);
+          if (!placed2) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: 'craft_aborted' };
+          }
+        } catch (err) {
+          const chk = ctx.checkAlive();
+          if (!chk.ok || guards.isCancelled()) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: !chk.ok ? chk.reason : 'craft_aborted' };
+          }
+          markOutcome('failure');
+          failureData = { itemName: reSelection.name };
+          return {
+            ok: false,
+            outcome: 'failure',
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        // Wait bounded for slot 0 repair output
+        const inv = lockedBot.inventory;
+        let outItem = inv?.slots?.[0] ?? null;
+        if (outItem === null && inv) {
+          const waitUntil = Math.min(overallDeadline, Date.now() + 450);
+          const waiter =
+            typeof inv.once === 'function'
+              ? new Promise<void>((resolve) => {
+                  const onSlot0 = (): void => resolve();
+                  inv.once!('updateSlot:0', onSlot0);
+                  setTimeout(() => {
+                    const offFn = inv.removeListener ?? inv.off;
+                    offFn?.call(inv, 'updateSlot:0', onSlot0);
+                    resolve();
+                  }, Math.max(40, waitUntil - Date.now()));
+                })
+              : new Promise<void>((resolve) => setTimeout(resolve, 60));
+          await Promise.race([waiter, guards.abortPromise.catch(() => {})]);
+          const chkWait = ctx.checkAlive();
+          if (!chkWait.ok || guards.isCancelled()) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: !chkWait.ok ? chkWait.reason : 'craft_aborted' };
+          }
+          outItem = inv.slots?.[0] ?? null;
+        }
+
+        if (outItem === null) {
+          markOutcome('failure');
+          failureData = { itemName: reSelection.name };
+          return { ok: false, outcome: 'failure', reason: 'repair_output_not_ready' };
+        }
+
+        const parsedTool = parseToolDescriptor(reSelection.name);
+        const outDur = readItemDurability(lockedBot, outItem, parsedTool?.tier ?? null, reSelection.name);
+
+        try {
+          await clickSlot(0, 0, 1);
+          const postChk = ctx.checkAlive();
+          if (!postChk.ok || guards.isCancelled()) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: !postChk.ok ? postChk.reason : 'craft_aborted' };
+          }
+          if (lockedBot.inventory?.slots?.[0] !== null && lockedBot.inventory?.slots?.[0] !== undefined) {
+            await clickSlot(0, 0, 0);
+            if (lockedBot.inventory?.selectedItem && typeof lockedBot.putSelectedItemRange === 'function') {
+              await Promise.race([
+                trackUnderlying(lockedBot.putSelectedItemRange(9, 45, lockedBot.inventory, null)),
+                guards.abortPromise,
+              ]);
+            }
+          }
+        } catch (err) {
+          const chk = ctx.checkAlive();
+          if (!chk.ok || guards.isCancelled()) {
+            markOutcome('interrupted');
+            return { ok: false, outcome: 'interrupted', reason: !chk.ok ? chk.reason : 'craft_aborted' };
+          }
+          markOutcome('failure');
+          failureData = { itemName: reSelection.name };
+          return {
+            ok: false,
+            outcome: 'failure',
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        markOutcome('done');
+        return {
+          ok: true,
+          data: {
+            mode: 'repair',
+            itemName: reSelection.name,
+            mergedCount: 2,
+            ...(outDur.durabilityUsed !== null ? { resultDurabilityUsed: outDur.durabilityUsed } : {}),
+            ...(outDur.remainingDurability !== null ? { resultRemainingDurability: outDur.remainingDurability } : {}),
+            ...(outDur.maxDurability !== null ? { maxDurability: outDur.maxDurability } : {}),
+          },
+        };
+      },
+    );
+    if (mutexRes.ok) return success(mutexRes.data);
+    if (mutexRes.outcome === 'interrupted') return interrupted(mutexRes.reason);
+    if (mutexRes.outcome === 'timeout') {
+      return { outcome: 'timeout', reason: mutexRes.reason, output: null };
+    }
+    return failure(mutexRes.reason, failureData);
+  };
+}
+
+/**
+ * 合成指定物品原语（或 `mode: 'repair'` 执行 2×2 无附魔工具二合一）。
  */
 export function craftItem(
   bot: McBotLike,
@@ -2160,7 +2536,12 @@ export function craftItem(
       input !== null && typeof input === 'object' && !Array.isArray(input)
         ? (input as Record<string, Json>)
         : {};
-    const rawName = typeof p['itemName'] === 'string' ? normalizeMcBlockName(p['itemName']) : '';
+    const mode = typeof p['mode'] === 'string' ? p['mode'].trim().toLowerCase() : 'craft';
+    if (mode === 'repair') {
+      return await repairTools2x2(bot)(input, ctx);
+    }
+
+    const rawName = typeof p['itemName'] === 'string' ? normalizeCraftItemName(p['itemName'], bot) : '';
     if (rawName === '') return failure('缺 itemName');
 
     const rawCount = typeof p['count'] === 'number' && Number.isFinite(p['count']) ? Math.floor(p['count']) : 1;

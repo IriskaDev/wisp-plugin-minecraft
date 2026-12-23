@@ -427,6 +427,95 @@ function isUphillStep(step: PlannedMove): boolean {
   return step.kind === 'ascend' || (step.kind === 'diagonal' && step.to.y > step.from.y);
 }
 
+function isVerticalClimbUpStep(step: PlannedMove): boolean {
+  return (
+    step.kind === 'ascend' &&
+    step.from.x === step.to.x &&
+    step.from.z === step.to.z &&
+    step.to.y > step.from.y
+  );
+}
+
+function isVerticalClimbDownStep(step: PlannedMove): boolean {
+  return (
+    step.kind === 'downward' &&
+    step.from.x === step.to.x &&
+    step.from.z === step.to.z &&
+    step.to.y < step.from.y
+  );
+}
+
+function isBotOnClimbable(
+  bot: McBotLike,
+  pos: Vec3Like,
+  adapter: BlockSemanticsAdapterLike,
+): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  const atFeet = adapter.readAt(bot, { x: bx, y: by, z: bz });
+  if (atFeet.block !== null && atFeet.semantics.isClimbable) {
+    return true;
+  }
+  if (pos.y - by < 0.12) {
+    const below = adapter.readAt(bot, { x: bx, y: by - 1, z: bz });
+    if (below.block !== null && below.semantics.isClimbable) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isScaffoldingBlockAt(
+  bot: McBotLike,
+  pos: BlockPos,
+  adapter: BlockSemanticsAdapterLike,
+): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const cell = adapter.readAt(bot, pos);
+  return cell.block !== null && cell.semantics.name === 'scaffolding';
+}
+
+function isStandingOnOrInScaffolding(
+  bot: McBotLike,
+  pos: Vec3Like,
+  adapter: BlockSemanticsAdapterLike,
+): boolean {
+  const by = Math.floor(pos.y);
+  const eps = 1e-3;
+  const fx0 = Math.floor(pos.x - PLAYER_HALF_WIDTH + eps);
+  const fx1 = Math.floor(pos.x + PLAYER_HALF_WIDTH - eps);
+  const fz0 = Math.floor(pos.z - PLAYER_HALF_WIDTH + eps);
+  const fz1 = Math.floor(pos.z + PLAYER_HALF_WIDTH - eps);
+  for (let fx = fx0; fx <= fx1; fx += 1) {
+    for (let fz = fz0; fz <= fz1; fz += 1) {
+      if (
+        isScaffoldingBlockAt(bot, { x: fx, y: by, z: fz }, adapter) ||
+        isScaffoldingBlockAt(bot, { x: fx, y: by - 1, z: fz }, adapter)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isStandingOnTopOfScaffolding(
+  bot: McBotLike,
+  pos: Vec3Like,
+  adapter: BlockSemanticsAdapterLike,
+): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  if (pos.y - by >= 0.12) return false;
+  const atFeet = adapter.readAt(bot, { x: bx, y: by, z: bz });
+  if (atFeet.block !== null && atFeet.semantics.isClimbable) return false;
+  return isScaffoldingBlockAt(bot, { x: bx, y: by - 1, z: bz }, adapter);
+}
+
 function horizontalTolForStep(
   step: PlannedMove,
   goal: PathGoal,
@@ -439,6 +528,12 @@ function horizontalTolForStep(
   }
   if (step.kind === 'doorway' || step.doorCenter !== undefined) {
     return 0.22;
+  }
+  if (
+    nextStep !== undefined &&
+    (isVerticalClimbUpStep(nextStep) || isVerticalClimbDownStep(nextStep))
+  ) {
+    return 0.2;
   }
   if (isFinalStep) {
     if (goal.kind === 'near' && goal.tolerance < 0.72) {
@@ -458,6 +553,22 @@ function horizontalTolForStep(
     nextStep.kind !== 'bridge'
   ) {
     return 0.35;
+  }
+  if (
+    step.kind === 'descend' &&
+    step.to.y === step.from.y - 1 &&
+    (step.to.x !== step.from.x || step.to.z !== step.from.z) &&
+    !step.inWater &&
+    step.blockOps.length === 0 &&
+    nextStep !== undefined &&
+    nextStep.blockOps.length === 0 &&
+    nextStep.kind !== 'pillar' &&
+    nextStep.kind !== 'doorway' &&
+    nextStep.doorCenter === undefined &&
+    nextStep.kind !== 'bridge' &&
+    stepTurnCosine(step, nextStep) >= 0.45
+  ) {
+    return 0.48;
   }
   return step.allowOvershoot ? 0.35 : 0.25;
 }
@@ -501,6 +612,16 @@ function isStepSatisfied(input: {
     const tol = horizontalTolForStep(step, goal, isFinalStep, stopWindow, nextStep);
     const matchesTargetBox =
       Math.abs(pos.x - targetXZ.x) <= tol && Math.abs(pos.z - targetXZ.z) <= tol;
+    const matchesForwardDescendLanding =
+      !isFinalStep &&
+      step.kind === 'descend' &&
+      step.to.y === step.from.y - 1 &&
+      !step.inWater &&
+      nextStep !== undefined &&
+      nextStep.blockOps.length === 0 &&
+      stepTurnCosine(step, nextStep) >= 0.45 &&
+      Math.floor(pos.x) === nextStep.to.x &&
+      Math.floor(pos.z) === nextStep.to.z;
     const matchesNearRadiusInCell =
       isFinalStep &&
       goal.kind === 'near' &&
@@ -508,7 +629,7 @@ function isStepSatisfied(input: {
       Math.floor(goal.x) === step.to.x &&
       Math.floor(goal.z) === step.to.z &&
       Math.hypot(pos.x - goal.x, pos.z - goal.z) <= goal.tolerance;
-    if (!matchesTargetBox && !matchesNearRadiusInCell) {
+    if (!matchesTargetBox && !matchesForwardDescendLanding && !matchesNearRadiusInCell) {
       return false;
     }
   }
@@ -545,6 +666,26 @@ function isStepSatisfied(input: {
           return pos.y >= surfaceY - 0.12 && pos.y <= surfaceY + 0.22 && vel.y >= -0.05;
         }
         return feetY === step.to.y && vel.y >= -0.05;
+      }
+      if (isVerticalClimbUpStep(step)) {
+        const exitingScaffoldingTop =
+          isScaffoldingBlockAt(bot, step.from, adapter) && !isScaffoldingBlockAt(bot, step.to, adapter);
+        const minY = exitingScaffoldingTop ? step.to.y - 1e-5 : step.to.y - 0.08;
+        return pos.y >= minY && pos.y <= step.to.y + 0.85;
+      }
+      if (isVerticalClimbDownStep(step)) {
+        const floorBelow = adapter.readAt(bot, {
+          x: step.to.x,
+          y: step.to.y - 1,
+          z: step.to.z,
+        });
+        if (isFinalStep && floorBelow.semantics.isStandable) {
+          return onGround && feetY === step.to.y;
+        }
+        return (
+          (onGround && feetY === step.to.y) ||
+          (pos.y <= step.to.y + 0.16 && pos.y >= step.to.y - 0.35)
+        );
       }
       if (isNonFullSurface) {
         return (
@@ -615,7 +756,9 @@ function canLookaheadSkip(step: PlannedMove): boolean {
     step.kind !== 'bridge' &&
     step.kind !== 'doorway' &&
     step.doorCenter === undefined &&
-    step.kind !== 'parkour'
+    step.kind !== 'parkour' &&
+    !isVerticalClimbUpStep(step) &&
+    !isVerticalClimbDownStep(step)
   );
 }
 
@@ -922,6 +1065,120 @@ function isPlaceOpOverlappingSelf(pos: Vec3Like, target: BlockPos): boolean {
   return px1 > target.x && px0 < target.x + 1 && pz1 > target.z && pz0 < target.z + 1;
 }
 
+function isSelfClearOfFenceGateCoreXZ(pos: Vec3Like, gatePos: BlockPos): boolean {
+  const px0 = pos.x - PLAYER_HALF_WIDTH;
+  const px1 = pos.x + PLAYER_HALF_WIDTH;
+  const pz0 = pos.z - PLAYER_HALF_WIDTH;
+  const pz1 = pos.z + PLAYER_HALF_WIDTH;
+  const clearX = px1 <= gatePos.x + 0.1 || px0 >= gatePos.x + 0.9;
+  const clearZ = pz1 <= gatePos.z + 0.1 || pz0 >= gatePos.z + 0.9;
+  return clearX || clearZ;
+}
+
+function hasOtherPlayerNearGate(
+  bot: McBotLike,
+  gatePos: BlockPos,
+  maxHorizDist: number,
+): boolean {
+  const rawEntities = Reflect.get(bot as object, 'entities');
+  if (rawEntities === null || rawEntities === undefined || typeof rawEntities !== 'object') {
+    return false;
+  }
+  const selfEntityId =
+    bot.entity !== null && bot.entity !== undefined
+      ? Reflect.get(bot.entity as object, 'id')
+      : undefined;
+  const rawSelfUsername =
+    Reflect.get(bot as object, 'username') ??
+    (bot.entity !== null && bot.entity !== undefined
+      ? Reflect.get(bot.entity as object, 'username')
+      : undefined);
+  const selfUsername =
+    typeof rawSelfUsername === 'string' ? rawSelfUsername.trim() : '';
+
+  const gateCenterX = gatePos.x + 0.5;
+  const gateCenterZ = gatePos.z + 0.5;
+  for (const rawEnt of Object.values(rawEntities as Record<string, unknown>)) {
+    if (rawEnt === null || rawEnt === undefined || typeof rawEnt !== 'object') continue;
+    if (bot.entity !== null && rawEnt === bot.entity) continue;
+    if (selfEntityId !== undefined && Reflect.get(rawEnt, 'id') === selfEntityId) continue;
+    if (Reflect.get(rawEnt, 'type') !== 'player') continue;
+    const entUsername = Reflect.get(rawEnt, 'username');
+    if (
+      selfUsername !== '' &&
+      typeof entUsername === 'string' &&
+      entUsername.trim() === selfUsername
+    ) {
+      continue;
+    }
+    const entPos = Reflect.get(rawEnt, 'position');
+    if (entPos === null || entPos === undefined || typeof entPos !== 'object') continue;
+    const px = Reflect.get(entPos, 'x');
+    const py = Reflect.get(entPos, 'y');
+    const pz = Reflect.get(entPos, 'z');
+    if (
+      typeof px !== 'number' ||
+      !Number.isFinite(px) ||
+      typeof py !== 'number' ||
+      !Number.isFinite(py) ||
+      typeof pz !== 'number' ||
+      !Number.isFinite(pz)
+    ) {
+      continue;
+    }
+    if (
+      Math.abs(py - gatePos.y) <= 2.2 &&
+      Math.hypot(px - gateCenterX, pz - gateCenterZ) <= maxHorizDist
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stepTurnCosine(step: PlannedMove, nextStep: PlannedMove): number {
+  const sDx = step.to.x - step.from.x;
+  const sDz = step.to.z - step.from.z;
+  const sLen = Math.hypot(sDx, sDz);
+  const nDx = nextStep.to.x - nextStep.from.x;
+  const nDz = nextStep.to.z - nextStep.from.z;
+  const nLen = Math.hypot(nDx, nDz);
+  if (sLen < 1e-6 || nLen < 1e-6) return -1;
+  return (sDx * nDx + sDz * nDz) / (sLen * nLen);
+}
+
+function isGentleSprintableStep(
+  bot: McBotLike,
+  step: PlannedMove,
+  adapter: BlockSemanticsAdapterLike,
+  onClimbable: boolean,
+): boolean {
+  if (step.inWater || step.blockOps.length > 0 || step.doorCenter !== undefined || onClimbable) {
+    return false;
+  }
+  if ((step.kind === 'traverse' || step.kind === 'diagonal') && step.to.y === step.from.y) {
+    return step.allowOvershoot;
+  }
+  if (
+    step.kind === 'descend' &&
+    step.to.y === step.from.y - 1 &&
+    (step.to.x !== step.from.x || step.to.z !== step.from.z)
+  ) {
+    return (
+      !hasAdjacentDeepDropAtCell(bot, step.from, adapter) &&
+      !hasAdjacentDeepDropAtCell(bot, step.to, adapter)
+    );
+  }
+  if (step.kind === 'ascend' && step.to.y === step.from.y + 1 && !isVerticalClimbUpStep(step)) {
+    return (
+      !hasTightSideWallOnAscend(bot, step, adapter) &&
+      !hasAdjacentDeepDropAtCell(bot, step.from, adapter) &&
+      !hasAdjacentDeepDropAtCell(bot, step.to, adapter)
+    );
+  }
+  return false;
+}
+
 function computeStepControls(input: {
   readonly bot: McBotLike;
   readonly pos: Vec3Like;
@@ -975,6 +1232,61 @@ function computeStepControls(input: {
     };
   }
 
+  // 1.5 梯子/藤蔓/脚手架垂直上下攀爬
+  if (!inFluid && isVerticalClimbUpStep(step)) {
+    const centerX = step.to.x + 0.5;
+    const centerZ = step.to.z + 0.5;
+    const dx = centerX - pos.x;
+    const dz = centerZ - pos.z;
+    const needsCentering = Math.abs(dx) > 0.15 || Math.abs(dz) > 0.15;
+    const insideColumn = Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35;
+    const exitingScaffoldingTop =
+      isScaffoldingBlockAt(bot, step.from, adapter) &&
+      !isScaffoldingBlockAt(bot, step.to, adapter);
+    controls.forward = needsCentering;
+    controls.jump = insideColumn && pos.y < step.to.y + (exitingScaffoldingTop ? 0.02 : 0.05);
+    controls.sneak = false;
+    controls.sprint = false;
+    return {
+      controls,
+      lookTarget: needsCentering ? { x: centerX, y: pos.y + 1.62, z: centerZ } : null,
+    };
+  }
+
+  if (!inFluid && isVerticalClimbDownStep(step)) {
+    const centerX = step.to.x + 0.5;
+    const centerZ = step.to.z + 0.5;
+    const dx = centerX - pos.x;
+    const dz = centerZ - pos.z;
+    const needsCentering = Math.abs(dx) > 0.18 || Math.abs(dz) > 0.18;
+    const insideColumn = Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35;
+    const isScaffoldingDescent =
+      isScaffoldingBlockAt(bot, step.to, adapter) || isScaffoldingBlockAt(bot, step.from, adapter);
+    const nextIsVerticalClimbDown = nextStep !== undefined && isVerticalClimbDownStep(nextStep);
+    const floorBelowIsScaffolding = isScaffoldingBlockAt(
+      bot,
+      { x: step.to.x, y: step.to.y - 1, z: step.to.z },
+      adapter,
+    );
+    controls.forward = needsCentering;
+    controls.jump = false;
+    controls.sneak = insideColumn && isScaffoldingDescent
+      ? nextIsVerticalClimbDown
+        ? true
+        : pos.y > step.to.y + (floorBelowIsScaffolding ? 0.08 : 0.05)
+      : false;
+    controls.sprint = false;
+    return {
+      controls,
+      lookTarget: needsCentering ? { x: centerX, y: pos.y + 1.62, z: centerZ } : null,
+    };
+  }
+
+  const avoidScaffoldingSneak =
+    !inFluid &&
+    (isStandingOnOrInScaffolding(bot, pos, adapter) ||
+      isScaffoldingBlockAt(bot, { x: step.to.x, y: step.to.y - 1, z: step.to.z }, adapter));
+
   // 2. 末节点高滑移冰面刹车判定
   const iceState = isFinalStep
     ? computeIceBrakeState({
@@ -1016,10 +1328,21 @@ function computeStepControls(input: {
   const perpErr =
     stepDx !== 0 ? Math.abs(pos.z - targetXZ.z) : Math.abs(pos.x - targetXZ.x);
 
-  // 2.5 空中过线急停落稳：ascend/斜上坡 腾空且已越过目标高度/进入落点中心时立即松前进，仅终步或孤立深崖台启用 sneak
+  const onClimbable = !inFluid && isBotOnClimbable(bot, pos, adapter);
+
+  // 2.5 空中过线急停落稳：仅终步/深崖台/贴壁阶梯/急拐弯/不可连跑下一步才在空中刹车，开阔 1 格草坡顺势连贯过渡
+  const needsAirborneUphillBrake =
+    isFinalStep ||
+    hasAdjacentDeepDropAtCell(bot, step.to, adapter) ||
+    hasTightSideWallOnAscend(bot, step, adapter) ||
+    nextStep === undefined ||
+    !isGentleSprintableStep(bot, nextStep, adapter, false) ||
+    stepTurnCosine(step, nextStep) < 0.45;
   if (
+    needsAirborneUphillBrake &&
     isUphillStep(step) &&
     !inFluid &&
+    !onClimbable &&
     !onGround &&
     pos.y >= step.to.y - 0.05 &&
     Math.abs(dx) <= 0.28 &&
@@ -1028,7 +1351,8 @@ function computeStepControls(input: {
     controls.forward = false;
     controls.jump = false;
     controls.sprint = false;
-    controls.sneak = isFinalStep || hasAdjacentDeepDropAtCell(bot, step.to, adapter);
+    controls.sneak =
+      !avoidScaffoldingSneak && (isFinalStep || hasAdjacentDeepDropAtCell(bot, step.to, adapter));
     return { controls, lookTarget: null };
   }
 
@@ -1043,7 +1367,8 @@ function computeStepControls(input: {
   ) {
     const stepYaw = Math.atan2(-stepDx, -stepDz);
     const curYaw = readEntityNumber(bot.entity, 'yaw');
-    const needAlignSneak = perpErr < 0.35 || hasAdjacentDeepDropAtCell(bot, step.from, adapter);
+    const needAlignSneak =
+      !avoidScaffoldingSneak && (perpErr < 0.35 || hasAdjacentDeepDropAtCell(bot, step.from, adapter));
     if (curYaw !== undefined && Math.abs(normalizeAngleRad(stepYaw - curYaw)) <= 0.65) {
       const latX = (stepDx !== 0 ? stepDx * 0.08 : targetXZ.x - pos.x);
       const latZ = (stepDz !== 0 ? stepDz * 0.08 : targetXZ.z - pos.z);
@@ -1087,7 +1412,8 @@ function computeStepControls(input: {
       controls.forward = false;
       controls.jump = false;
       controls.sprint = false;
-      controls.sneak = isFinalStep || hasAdjacentDeepDropAtCell(bot, step.to, adapter);
+      controls.sneak =
+        !avoidScaffoldingSneak && (isFinalStep || hasAdjacentDeepDropAtCell(bot, step.to, adapter));
       return { controls, lookTarget: null };
     }
 
@@ -1135,6 +1461,13 @@ function computeStepControls(input: {
       step.kind !== 'downward' &&
       !ceilingBlocked &&
       pos.y < step.waypoint.y + 0.6;
+  } else if (onClimbable && (step.kind === 'ascend' || step.kind === 'traverse')) {
+    controls.jump =
+      step.kind === 'traverse' && onGround && isStandingOnTopOfScaffolding(bot, pos, adapter)
+        ? false
+        : step.kind === 'ascend'
+          ? pos.y < step.to.y + 0.1
+          : pos.y < step.to.y + 0.08;
   } else if (isUphillStep(step)) {
     controls.jump =
       !alreadyOverTargetCell &&
@@ -1150,7 +1483,7 @@ function computeStepControls(input: {
   // 4. 末节点高滑移冰面刹车分支
   if (isFinalStep && iceState.isHighSlip) {
     if (iceState.withinStopWindow) {
-      controls.sneak = true;
+      controls.sneak = !avoidScaffoldingSneak;
       return { controls, lookTarget: null };
     }
     if (iceState.shouldBrake) {
@@ -1165,7 +1498,7 @@ function computeStepControls(input: {
       controls.back = mapped.back;
       controls.left = mapped.left;
       controls.right = mapped.right;
-      controls.sneak = iceState.holdSneak;
+      controls.sneak = !avoidScaffoldingSneak && iceState.holdSneak;
       controls.sprint = false;
       return {
         controls,
@@ -1173,7 +1506,7 @@ function computeStepControls(input: {
       };
     }
     controls.forward = horizDist > 0.04;
-    controls.sneak = iceState.holdSneak;
+    controls.sneak = !avoidScaffoldingSneak && iceState.holdSneak;
     controls.sprint = false;
     return {
       controls,
@@ -1182,6 +1515,23 @@ function computeStepControls(input: {
   }
 
   // 5. 常规步行/斜走/搭桥/过门控制（仅在终步精细/门洞/搭柱时锁视角四向微调防甩头；连贯中间步绝不滥用 sneak）
+  const isSameColumnDrop =
+    (step.kind === 'descend' || step.kind === 'fall') &&
+    step.from.x === step.to.x &&
+    step.from.z === step.to.z &&
+    step.to.y < step.from.y;
+
+  if (isSameColumnDrop) {
+    // 贴墙微沿同列落脚：绝不按 sneak（潜行会锁在 2.22e-16 墙沿上），径直朝格心走离墙沿落回地面
+    controls.forward = horizDist > 0.02;
+    controls.sneak = false;
+    controls.sprint = false;
+    return {
+      controls,
+      lookTarget: horizDist > 0.02 ? { x: targetXZ.x, y: pos.y + 1.62, z: targetXZ.z } : null,
+    };
+  }
+
   const rimGuard = !inFluid && onGround
     ? checkAdjacentDeepDropRim(bot, pos, step, adapter)
     : { nearDrop: false, closeToDropEdge: false };
@@ -1200,9 +1550,10 @@ function computeStepControls(input: {
 
   if (needsFineCenter) {
     const needCenterSneak =
-      horizDist <= 0.3 ||
-      rimGuard.nearDrop ||
-      step.kind === 'doorway';
+      !avoidScaffoldingSneak &&
+      (horizDist <= 0.3 ||
+        rimGuard.nearDrop ||
+        step.kind === 'doorway');
     const curYaw = readEntityNumber(bot.entity, 'yaw');
     if (curYaw !== undefined) {
       const mapped = projectWorldVectorToControls(dx, dz, curYaw, false, 0.25);
@@ -1223,35 +1574,51 @@ function computeStepControls(input: {
     };
   }
 
-  controls.forward = horizDist > 0.05;
-  controls.sneak = (step.kind === 'bridge' && horizDist < 0.8) || rimGuard.closeToDropEdge;
+  const climbExitNoSneak = onClimbable && (step.kind === 'ascend' || step.kind === 'traverse');
+  controls.sneak =
+    climbExitNoSneak || avoidScaffoldingSneak
+      ? false
+      : (step.kind === 'bridge' && horizDist < 0.8) || rimGuard.closeToDropEdge;
 
-  const canSprintStraight =
+  const nextIsSprintable =
+    nextStep !== undefined &&
+    isGentleSprintableStep(bot, nextStep, adapter, false) &&
+    stepTurnCosine(step, nextStep) >= 0.45;
+
+  const continuousSprintReady =
     !inFluid &&
     !controls.sneak &&
     !rimGuard.nearDrop &&
     !isFinalStep &&
-    step.allowOvershoot &&
-    (step.kind === 'traverse' || (step.kind === 'diagonal' && step.to.y === step.from.y)) &&
-    horizDist > 0.55 &&
+    !avoidScaffoldingSneak &&
     !(iceState.isHighSlip && remainingMoves <= 3) &&
     remainingMoves >= 3 &&
-    nextStep !== undefined &&
-    nextStep.blockOps.length === 0 &&
-    (nextStep.kind === 'traverse' || (nextStep.kind === 'diagonal' && nextStep.to.y === nextStep.from.y));
+    isGentleSprintableStep(bot, step, adapter, onClimbable) &&
+    nextIsSprintable;
 
-  controls.sprint = canSprintStraight;
+  const stepLen = Math.hypot(stepDx, stepDz);
+  const pastStepCenter =
+    stepLen > 1e-6 &&
+    (pos.x - targetXZ.x) * stepDx + (pos.z - targetXZ.z) * stepDz > -0.15 * stepLen;
+  const aimXZ =
+    continuousSprintReady && pastStepCenter && nextStep !== undefined
+      ? { x: nextStep.to.x + 0.5, z: nextStep.to.z + 0.5 }
+      : targetXZ;
+  const aimHorizDist = Math.hypot(aimXZ.x - pos.x, aimXZ.z - pos.z);
+
+  controls.forward = aimHorizDist > 0.05;
+  controls.sprint = continuousSprintReady && controls.forward;
 
   const suppressMicroSpinLook =
-    horizDist <= 0.12 &&
+    aimHorizDist <= 0.12 &&
     onGround &&
     (isUphillStep(step) || !step.allowOvershoot);
 
   return {
     controls,
     lookTarget:
-      horizDist > 0.05 && !suppressMicroSpinLook
-        ? { x: targetXZ.x, y: pos.y + 1.62, z: targetXZ.z }
+      aimHorizDist > 0.05 && !suppressMicroSpinLook
+        ? { x: aimXZ.x, y: pos.y + 1.62, z: aimXZ.z }
         : null,
   };
 }
@@ -1289,6 +1656,9 @@ export class MovementExecutor implements MovementExecutorLike {
     options?: {
       readonly timeoutMs?: number;
       readonly replan?: (curPos: Vec3Like, context?: ReplanContext) => MovePlan | null;
+      readonly checkTargetShiftReplan?: (
+        curPos: Vec3Like,
+      ) => { readonly plan: MovePlan; readonly goal?: PathGoal } | null;
       readonly maxReplans?: number;
       readonly signal?: AbortSignal;
       readonly onStepProgress?: (pos: Vec3Like, moveIndex: number) => void;
@@ -1412,6 +1782,7 @@ export class MovementExecutor implements MovementExecutorLike {
       return null;
     };
 
+    let activeGoal: PathGoal = goal;
     let activeMoves: readonly PlannedMove[] = plan.moves;
     let stepIdx = 0;
     let blockOpsDone = false;
@@ -1421,6 +1792,136 @@ export class MovementExecutor implements MovementExecutorLike {
     let prevPos: Vec3Like | null = readPosition(bot);
     let lastSampleTicks = 1;
     const pendingPatchBacks: Array<{ pos: BlockPos; itemName: string }> = [];
+    const pendingGateCloses: Array<{
+      pos: BlockPos;
+      openedBySelf: boolean;
+      openedFromPos: Vec3Like;
+      passedThrough: boolean;
+    }> = [];
+
+    const trackFenceGateForClose = (
+      rawPos: BlockPos,
+      openedBySelf: boolean,
+      fromPos: Vec3Like,
+      passedThrough: boolean,
+    ): void => {
+      const pos: BlockPos = {
+        x: Math.floor(rawPos.x),
+        y: Math.floor(rawPos.y),
+        z: Math.floor(rawPos.z),
+      };
+      const existing = pendingGateCloses.find(
+        (entry) => entry.pos.x === pos.x && entry.pos.y === pos.y && entry.pos.z === pos.z,
+      );
+      if (existing !== undefined) {
+        if (openedBySelf) {
+          existing.openedBySelf = true;
+        }
+        if (passedThrough) {
+          existing.passedThrough = true;
+        }
+        return;
+      }
+      pendingGateCloses.push({
+        pos,
+        openedBySelf,
+        openedFromPos: { x: fromPos.x, y: fromPos.y, z: fromPos.z },
+        passedThrough,
+      });
+    };
+
+    const observeTraversedFenceGate = (step: PlannedMove): void => {
+      if (typeof bot.blockAt !== 'function') return;
+      const fromCenter: Vec3Like = {
+        x: step.from.x + 0.5,
+        y: step.from.y,
+        z: step.from.z + 0.5,
+      };
+      for (const cell of [step.from, step.to] as const) {
+        const read = this.#adapter.readAt(bot, cell);
+        if (
+          read.block !== null &&
+          isFenceGateBlockName(read.semantics.name) &&
+          read.semantics.doorOpen === true
+        ) {
+          const selfOpened = actions.isSelfOpenedGate?.(cell) === true;
+          trackFenceGateForClose(cell, selfOpened, fromCenter, true);
+        }
+      }
+    };
+
+    const flushPendingGateCloses = async (opts: {
+      readonly isFinalFlush: boolean;
+    }): Promise<void> => {
+      if (pendingGateCloses.length === 0) return;
+      if (actions.canPause?.() === true) return;
+      if (checkHalt() !== null) return;
+      const curPos = readPosition(bot);
+      if (curPos === null) return;
+
+      let clearedControls = false;
+      for (let i = 0; i < pendingGateCloses.length; ) {
+        if (checkHalt() !== null) return;
+        const entry = pendingGateCloses[i]!;
+        const cx = entry.pos.x + 0.5;
+        const cy = entry.pos.y + 0.5;
+        const cz = entry.pos.z + 0.5;
+        const dist3d = Math.hypot(curPos.x - cx, curPos.y - entry.pos.y, curPos.z - cz);
+
+        if (dist3d > 5.0) {
+          pendingGateCloses.splice(i, 1);
+          continue;
+        }
+
+        const selfClear = isSelfClearOfFenceGateCoreXZ(curPos, entry.pos);
+        if (
+          !selfClear ||
+          (curPos.x - cx) * (entry.openedFromPos.x - cx) +
+            (curPos.z - cz) * (entry.openedFromPos.z - cz) <
+            -0.05
+        ) {
+          entry.passedThrough = true;
+        }
+
+        const readyToClose =
+          dist3d <= 4.5 &&
+          Math.abs(curPos.y - entry.pos.y) <= 2.5 &&
+          selfClear &&
+          (entry.passedThrough || (opts.isFinalFlush && entry.openedBySelf));
+
+        if (!readyToClose) {
+          i += 1;
+          continue;
+        }
+
+        pendingGateCloses.splice(i, 1);
+        const liveRead = this.#adapter.readAt(bot, entry.pos);
+        if (
+          liveRead.block === null ||
+          !isFenceGateBlockName(liveRead.semantics.name) ||
+          liveRead.semantics.doorOpen !== true
+        ) {
+          continue;
+        }
+
+        const playerKeepOpenRadius = entry.openedBySelf ? 0.75 : 2.5;
+        if (hasOtherPlayerNearGate(bot, entry.pos, playerKeepOpenRadius)) {
+          continue;
+        }
+
+        if (!clearedControls) {
+          clearAllControls(bot);
+          clearedControls = true;
+        }
+        try {
+          await lookAtCoords(bot, curPos, { x: cx, y: cy, z: cz }, signal);
+          if (checkHalt() !== null) return;
+          await actions.openDoor(entry.pos, { desiredOpen: false });
+        } catch {
+          /* best-effort：自动关栅栏门失败静默忽略，绝不导致主导航失败 */
+        }
+      }
+    };
 
     const flushPendingPatchBacks = async (): Promise<void> => {
       if (pendingPatchBacks.length === 0) return;
@@ -1502,6 +2003,7 @@ export class MovementExecutor implements MovementExecutorLike {
           if (nextPlan.moves.length === 0) {
             totalMoves = completedMoves;
             await flushPendingPatchBacks();
+            await flushPendingGateCloses({ isFinalFlush: true });
             return buildReport('success');
           }
           activeMoves = nextPlan.moves;
@@ -1513,6 +2015,7 @@ export class MovementExecutor implements MovementExecutorLike {
           return 'replanned';
         }
       }
+      await flushPendingGateCloses({ isFinalFlush: true });
       return buildReport(failureOutcome, { reason, blockedAt: blockedPos });
     };
 
@@ -1561,6 +2064,9 @@ export class MovementExecutor implements MovementExecutorLike {
           return { ok: false, reason: res.reason ?? 'open_door_failed' };
         }
         doorsOpened += 1;
+        if (wantOpen && isFenceGateBlockName(read.semantics.name || op.expectedBlockName || '')) {
+          trackFenceGateForClose(op.pos, true, posNow, false);
+        }
         return { ok: true };
       }
 
@@ -1724,6 +2230,7 @@ export class MovementExecutor implements MovementExecutorLike {
 
           if (activeElapsedMs >= timeoutMs) {
             clearAllControls(bot);
+            await flushPendingGateCloses({ isFinalFlush: true });
             const curStep = activeMoves[stepIdx];
             return buildReport('timeout', {
               reason: 'execution_timeout',
@@ -1767,6 +2274,47 @@ export class MovementExecutor implements MovementExecutorLike {
             return buildReport('failure', { reason: 'position_unavailable', blockedAt: step.to });
           }
 
+          // 1.5 动态目标位移时无刹车平滑切换新路径（绝不 clearAllControls，亦不消耗 replansUsed）
+          if (
+            typeof options?.checkTargetShiftReplan === 'function' &&
+            step.blockOps.length === 0 &&
+            step.kind !== 'parkour' &&
+            step.kind !== 'pillar' &&
+            step.kind !== 'water_pillar_up'
+          ) {
+            const shifted = options.checkTargetShiftReplan(curPos);
+            const postShiftHalt = checkHalt();
+            if (postShiftHalt !== null) {
+              clearAllControls(bot);
+              return buildReport(postShiftHalt.outcome, { reason: postShiftHalt.reason });
+            }
+            if (
+              shifted !== null &&
+              (shifted.plan.status === 'success' ||
+                ((shifted.plan.status === 'partial' || shifted.plan.status === 'timeout') &&
+                  shifted.plan.moves.length > 0))
+            ) {
+              activePlanStatus = shifted.plan.status;
+              if (shifted.goal !== undefined) {
+                activeGoal = shifted.goal;
+              }
+              if (shifted.plan.moves.length === 0) {
+                totalMoves = completedMoves;
+                await flushPendingPatchBacks();
+                await flushPendingGateCloses({ isFinalFlush: true });
+                clearAllControls(bot);
+                return buildReport('success');
+              }
+              activeMoves = shifted.plan.moves;
+              stepIdx = 0;
+              totalMoves = completedMoves + activeMoves.length;
+              blockOpsDone = false;
+              stepActiveTicks = 0;
+              prevPos = curPos;
+              continue;
+            }
+          }
+
           const vel = resolveVelocity(bot, curPos, prevPos, lastSampleTicks);
           const inFluid = isBodyInFluid(bot, curPos, this.#adapter);
           const onGround = isEntityOnGround(bot, curPos, this.#adapter);
@@ -1795,7 +2343,7 @@ export class MovementExecutor implements MovementExecutorLike {
                   vel,
                   step: futureStep,
                   nextStep: activeMoves[j + 1],
-                  goal,
+                  goal: activeGoal,
                   isFinalStep: futureIsFinal,
                   inFluid,
                   onGround,
@@ -1804,6 +2352,12 @@ export class MovementExecutor implements MovementExecutorLike {
                   highSlipThreshold: this.#highSlipThreshold,
                 })
               ) {
+                for (let tIdx = stepIdx; tIdx <= j; tIdx += 1) {
+                  const traversedStep = activeMoves[tIdx];
+                  if (traversedStep !== undefined) {
+                    observeTraversedFenceGate(traversedStep);
+                  }
+                }
                 const skippedCount = j - stepIdx + 1;
                 completedMoves += skippedCount;
                 stepIdx = j + 1;
@@ -1815,12 +2369,18 @@ export class MovementExecutor implements MovementExecutorLike {
               }
               // 若命中了终步位置但尚需末节点刹车，切入终步本身但不跳过终步
               if (futureIsFinal) {
-                const targetXZ = stepTargetXZ(futureStep, goal, true, true);
+                const targetXZ = stepTargetXZ(futureStep, activeGoal, true, true);
                 if (
                   Math.abs(curPos.x - targetXZ.x) < 0.35 &&
                   Math.abs(curPos.z - targetXZ.z) < 0.35 &&
                   playerFeetYOf(curPos) === futureStep.to.y
                 ) {
+                  for (let tIdx = stepIdx; tIdx < j; tIdx += 1) {
+                    const traversedStep = activeMoves[tIdx];
+                    if (traversedStep !== undefined) {
+                      observeTraversedFenceGate(traversedStep);
+                    }
+                  }
                   completedMoves += j - stepIdx;
                   stepIdx = j;
                   blockOpsDone = false;
@@ -1834,6 +2394,7 @@ export class MovementExecutor implements MovementExecutorLike {
           }
           if (advancedByStepOrLookahead) {
             await flushPendingPatchBacks();
+            await flushPendingGateCloses({ isFinalFlush: false });
             continue;
           }
 
@@ -1846,7 +2407,7 @@ export class MovementExecutor implements MovementExecutorLike {
               vel,
               step,
               nextStep: activeMoves[stepIdx + 1],
-              goal,
+              goal: activeGoal,
               isFinalStep,
               inFluid,
               onGround,
@@ -1855,12 +2416,14 @@ export class MovementExecutor implements MovementExecutorLike {
               highSlipThreshold: this.#highSlipThreshold,
             })
           ) {
+            observeTraversedFenceGate(step);
             completedMoves += 1;
             options?.onStepProgress?.(curPos, stepIdx);
             stepIdx += 1;
             blockOpsDone = false;
             stepActiveTicks = 0;
             await flushPendingPatchBacks();
+            await flushPendingGateCloses({ isFinalFlush: false });
             continue;
           }
 
@@ -1902,7 +2465,7 @@ export class MovementExecutor implements MovementExecutorLike {
             nextStep,
             remainingMoves: activeMoves.length - stepIdx,
             stepActiveTicks,
-            goal,
+            goal: activeGoal,
             inFluid,
             onGround,
             adapter: this.#adapter,
@@ -1916,7 +2479,7 @@ export class MovementExecutor implements MovementExecutorLike {
             const ldz = lookTarget.z - curPos.z;
             if (curYaw !== undefined && Math.hypot(ldx, ldz) > 1e-6) {
               const targetYaw = Math.atan2(-ldx, -ldz);
-              if (Math.abs(normalizeAngleRad(targetYaw - curYaw)) > 0.78) {
+              if (Math.abs(normalizeAngleRad(targetYaw - curYaw)) > 1.05) {
                 bot.setControlState?.('forward', false);
                 bot.setControlState?.('sprint', false);
               }
@@ -1945,7 +2508,7 @@ export class MovementExecutor implements MovementExecutorLike {
         }
 
         // 8. 终态干地校验（near + requireDryLand，兼容 ±0.3 碰撞箱踏上干岸边缘）
-        if (goal.kind === 'near' && goal.requireDryLand === true && typeof bot.blockAt === 'function') {
+        if (activeGoal.kind === 'near' && activeGoal.requireDryLand === true && typeof bot.blockAt === 'function') {
           const endPos = readPosition(bot);
           if (endPos !== null) {
             const endInFluid = isBodyInFluid(bot, endPos, this.#adapter);
@@ -1985,6 +2548,7 @@ export class MovementExecutor implements MovementExecutorLike {
       }
 
       await flushPendingPatchBacks();
+      await flushPendingGateCloses({ isFinalFlush: true });
       clearAllControls(bot);
       return buildReport('success');
     } finally {

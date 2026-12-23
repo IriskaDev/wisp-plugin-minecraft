@@ -158,6 +158,7 @@ function resolveSnowLayers(block: McBlockView): number {
 }
 
 function computeTopSurfaceOffset(block: McBlockView, name: string): number {
+  if (name === 'scaffolding') return 1;
   if (Array.isArray(block.shapes)) {
     if (block.shapes.length === 0) return 0;
     let maxY = 0;

@@ -17,7 +17,7 @@ import type {
   TacticRecord,
   TacticRouterRule,
 } from './types.js';
-import { computeMatcherSpecificity } from './types.js';
+import { computeMatcherSpecificity, groupEntityTypesByFamily } from './types.js';
 
 function statusPriority(status: TacticRecord['status']): number {
   switch (status) {
@@ -61,10 +61,18 @@ export function matchesTacticContext(matcher: TacticMatcher, ctx: CombatTacticCo
   const feat = extractMatchFeaturesFromSnapshot(ctx.snapshot, ctx.triggerKind);
 
   if (Array.isArray(matcher.entityTypes) && matcher.entityTypes.length > 0) {
-    for (const reqType of matcher.entityTypes) {
-      const clean = reqType.trim().toLowerCase();
-      if (clean !== '' && !feat.enemyTypes.has(clean)) {
-        return false;
+    if (matcher.countTier === 'single' && matcher.entityTypes.length > 1) {
+      const anyMatch = matcher.entityTypes.some((reqType) => {
+        const clean = reqType.trim().toLowerCase();
+        return clean !== '' && feat.enemyTypes.has(clean);
+      });
+      if (!anyMatch) return false;
+    } else {
+      const familyGroups = groupEntityTypesByFamily(matcher.entityTypes);
+      for (const members of familyGroups.values()) {
+        if (!members.some((m) => feat.enemyTypes.has(m))) {
+          return false;
+        }
       }
     }
   }
@@ -205,9 +213,11 @@ export function resolvePartnerRoute(
   }
 
   if (candidates.length === 0) return null;
+  const partnerPrio = (r: TacticRouterRule): number => (r.source === 'auto_trial' ? 0 : 1);
   candidates.sort(
     (a, b) =>
       b.spec - a.spec ||
+      partnerPrio(b.rule) - partnerPrio(a.rule) ||
       b.rule.updatedAtMs - a.rule.updatedAtMs ||
       (a.rule.ruleId < b.rule.ruleId ? 1 : a.rule.ruleId > b.rule.ruleId ? -1 : 0),
   );

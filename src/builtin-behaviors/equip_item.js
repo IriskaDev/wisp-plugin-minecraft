@@ -9,8 +9,7 @@ export const meta = {
     },
     destination: {
       type: 'string',
-      default: 'hand',
-      description: '装备槽位：hand | off-hand | head | torso | legs | feet',
+      description: '装备槽位：hand | off-hand | head | torso | legs | feet（默认 hand；兼容 slot / offhand / 副手 等常用别名）',
     },
     autoArmor: {
       type: 'boolean',
@@ -55,6 +54,105 @@ function classifyArmor(itemName) {
     }
   }
   return null;
+}
+
+const DESTINATION_ALIASES = {
+  hand: 'hand',
+  mainhand: 'hand',
+  'main-hand': 'hand',
+  main_hand: 'hand',
+  right: 'hand',
+  '主手': 'hand',
+  '右手': 'hand',
+  'off-hand': 'off-hand',
+  offhand: 'off-hand',
+  off_hand: 'off-hand',
+  left: 'off-hand',
+  '副手': 'off-hand',
+  '左手': 'off-hand',
+  head: 'head',
+  helmet: 'head',
+  '头': 'head',
+  '头部': 'head',
+  '头盔': 'head',
+  torso: 'torso',
+  chest: 'torso',
+  chestplate: 'torso',
+  body: 'torso',
+  '胸': 'torso',
+  '胸甲': 'torso',
+  '上身': 'torso',
+  legs: 'legs',
+  leggings: 'legs',
+  '腿': 'legs',
+  '护腿': 'legs',
+  feet: 'feet',
+  boots: 'feet',
+  '脚': 'feet',
+  '靴子': 'feet',
+};
+
+const EQUIP_CN_ALIASES = {
+  '盾牌': 'shield',
+  '盾': 'shield',
+  '火把': 'torch',
+  '弓': 'bow',
+  '弩': 'crossbow',
+  '钓鱼竿': 'fishing_rod',
+  '水桶': 'water_bucket',
+  '打火石': 'flint_and_steel',
+  '不死图腾': 'totem_of_undying',
+  '鞘翅': 'elytra',
+  '木剑': 'wooden_sword',
+  '石剑': 'stone_sword',
+  '铁剑': 'iron_sword',
+  '金剑': 'golden_sword',
+  '钻石剑': 'diamond_sword',
+  '下界合金剑': 'netherite_sword',
+  '木镐': 'wooden_pickaxe',
+  '石镐': 'stone_pickaxe',
+  '铁镐': 'iron_pickaxe',
+  '金镐': 'golden_pickaxe',
+  '钻石镐': 'diamond_pickaxe',
+  '下界合金镐': 'netherite_pickaxe',
+  '木斧': 'wooden_axe',
+  '石斧': 'stone_axe',
+  '铁斧': 'iron_axe',
+  '金斧': 'golden_axe',
+  '钻石斧': 'diamond_axe',
+  '下界合金斧': 'netherite_axe',
+  '木铲': 'wooden_shovel',
+  '石铲': 'stone_shovel',
+  '铁铲': 'iron_shovel',
+  '钻石铲': 'diamond_shovel',
+  '木锄': 'wooden_hoe',
+  '石锄': 'stone_hoe',
+  '铁锄': 'iron_hoe',
+  '钻石锄': 'diamond_hoe',
+};
+
+function normalizeEquipItemName(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (Object.hasOwn(EQUIP_CN_ALIASES, trimmed)) return EQUIP_CN_ALIASES[trimmed];
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith('minecraft:') ? lower.slice('minecraft:'.length) : lower;
+}
+
+function normalizeDestination(params) {
+  const raw =
+    typeof params?.destination === 'string' && params.destination.trim()
+      ? params.destination.trim()
+      : typeof params?.slot === 'string' && params.slot.trim()
+        ? params.slot.trim()
+        : typeof params?.hand === 'string' && params.hand.trim()
+          ? params.hand.trim()
+          : 'hand';
+  const key = raw.toLowerCase();
+  if (Object.hasOwn(DESTINATION_ALIASES, raw)) return DESTINATION_ALIASES[raw];
+  if (Object.hasOwn(DESTINATION_ALIASES, key)) return DESTINATION_ALIASES[key];
+  return raw;
 }
 
 export async function run(api, params) {
@@ -142,7 +240,7 @@ export async function run(api, params) {
     };
   }
 
-  const itemName = typeof params?.itemName === 'string' ? params.itemName.trim() : '';
+  const itemName = normalizeEquipItemName(params?.itemName ?? params?.item ?? params?.name);
   if (!itemName) {
     return {
       ok: false,
@@ -152,9 +250,7 @@ export async function run(api, params) {
     };
   }
 
-  const destination = typeof params?.destination === 'string' && params.destination.trim()
-    ? params.destination.trim()
-    : 'hand';
+  const destination = normalizeDestination(params);
   const validDestinations = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'];
   if (!validDestinations.includes(destination)) {
     return {

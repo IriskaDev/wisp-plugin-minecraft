@@ -10,7 +10,12 @@
  *   5. 折叠同列连续无操作 `water_pillar_up`（每 6 格保留检查点），并支持有界迭代与超时保护。
  */
 
-import { hasClearWalkSight, type BlockPos, type McBotLike } from '../../primitives/world.js';
+import {
+  hasClearWalkSight,
+  isFenceGateBlockName,
+  type BlockPos,
+  type McBotLike,
+} from '../../primitives/world.js';
 import { BlockSemanticsAdapter, ToolMiningAdapter } from '../adapter/index.js';
 import { DigSafetyEvaluator } from '../safety/index.js';
 import type {
@@ -37,12 +42,13 @@ import {
   isDryStandableFloor,
   normalizeStartBlockPos,
 } from './moves.js';
-import { BaseWorldBlockCache, VirtualWorldReader } from './virtual-world.js';
+import { BaseWorldBlockCache, VirtualWorldReader, countCheapScaffoldInventory } from './virtual-world.js';
 
 const GRID_CENTER_HALF_DIAG = 0.72;
 const DEFAULT_MAX_ITERATIONS = 4000;
 const DEFAULT_TIMEOUT_MS = 300;
 const DEFAULT_WATER_PILLAR_FOLD_CHUNK = 6;
+export const DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS = 4;
 
 /** 二叉堆节点索引追踪接口。 */
 export interface HeapIndexedItem {
@@ -277,6 +283,16 @@ function isGoalSatisfied(
     return false;
   }
 
+  // near 终点不驻留在敞开的栅栏门口格上（至少多迈一格进出，便于随后自动关门并避免挡门/放跑牲畜）
+  if (
+    !(pos.x === Math.floor(goal.x) && pos.y === Math.floor(goal.y) && pos.z === Math.floor(goal.z))
+  ) {
+    const gateCheck = world.readAt(pos);
+    if (gateCheck.block !== null && isFenceGateBlockName(gateCheck.semantics.name)) {
+      return false;
+    }
+  }
+
   if (goal.requireDryLand === true) {
     const feet = world.readAt(pos);
     const head = world.readAt({ x: pos.x, y: pos.y + 1, z: pos.z });
@@ -404,9 +420,16 @@ export class AStarPlanner implements PathPlannerLike {
     }
 
     const baseCache = new BaseWorldBlockCache(bot, this.semanticsAdapter);
+    const scaffoldInv = countCheapScaffoldInventory(bot);
+    const scaffoldCap =
+      options?.maxScaffoldBlocks !== undefined && Number.isFinite(options.maxScaffoldBlocks)
+        ? Math.max(0, Math.floor(options.maxScaffoldBlocks))
+        : DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS;
     const startWorld = new VirtualWorldReader(bot, {
       adapter: this.semanticsAdapter,
       baseCache,
+      scaffoldCounts: scaffoldInv.counts,
+      scaffoldBudget: Math.min(scaffoldInv.total, scaffoldCap),
     });
     const floorBx = Math.floor(start.x);
     const floorBz = Math.floor(start.z);
@@ -583,6 +606,7 @@ export class AStarPlanner implements PathPlannerLike {
         cur.pos,
         goal,
         options,
+        cur === startNode,
       );
 
       for (const edge of edges) {

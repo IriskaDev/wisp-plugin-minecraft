@@ -12,7 +12,12 @@ export const meta = {
     },
     facing: {
       type: 'string',
-      description: '可选：显式指定朝向 north|south|east|west|up|down；省缺时方向性功能块默认朝向开放站位侧',
+      description: '可选：显式指定朝向 north|south|east|west|up|down；箱/炉/工作台朝向开放站位侧，床的 position 为床尾、facing 指向床头(枕头)且贴墙时会自动把枕头靠墙、床尾朝向室内',
+    },
+    keepExactFacing: {
+      type: 'boolean',
+      default: false,
+      description: '可选：放床时设为 true 可禁用贴墙自动校正床头朝向，严格按原 position 与 facing 放置',
     },
     maxWalkDistance: {
       type: 'number',
@@ -119,6 +124,207 @@ function parseUtilityFacing(raw) {
     return n;
   }
   return '';
+}
+
+const BED_CARDINAL_VECS = {
+  north: [0, -1],
+  south: [0, 1],
+  east: [1, 0],
+  west: [-1, 0],
+};
+const BED_OPPOSITE_FACING = {
+  north: 'south',
+  south: 'north',
+  east: 'west',
+  west: 'east',
+};
+const BED_PERP_VECS = {
+  north: [[1, 0], [-1, 0]],
+  south: [[1, 0], [-1, 0]],
+  east: [[0, 1], [0, -1]],
+  west: [[0, 1], [0, -1]],
+};
+const BED_AIR_COVER = new Set([
+  'air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'grass',
+  'fern', 'large_fern', 'dead_bush', 'snow', 'dandelion', 'poppy',
+  'short_dry_grass', 'tall_dry_grass', 'leaf_litter', 'wildflowers', 'pink_petals',
+]);
+const NON_WALL_FURNITURE = new Set([
+  'chest', 'trapped_chest', 'barrel', 'ender_chest', 'crafting_table',
+  'furnace', 'blast_furnace', 'smoker', 'lectern', 'loom', 'stonecutter',
+  'grindstone', 'cartography_table', 'smithing_table', 'anvil', 'chipped_anvil',
+  'damaged_anvil', 'composter', 'cauldron', 'enchanting_table', 'brewing_stand',
+]);
+
+function isBedItemName(raw) {
+  const n = normName(raw);
+  return n === 'bed' || n.endsWith('_bed');
+}
+
+function overlapsBedCell(sp, bp) {
+  return Boolean(sp && bp) &&
+    sp.x - 0.35 < bp.x + 1 && sp.x + 0.35 > bp.x &&
+    sp.y < bp.y + 1 && sp.y + 1.8 > bp.y &&
+    sp.z - 0.35 < bp.z + 1 && sp.z + 0.35 > bp.z;
+}
+
+async function resolveSmartBedPlacement(api, pos, explicitFacing, botPos, keepExactFacing) {
+  const fallbackFacing = inferAutoUtilityFacing(explicitFacing, 'bed', botPos, pos);
+  const expDir = BED_CARDINAL_VECS[explicitFacing] ? explicitFacing : '';
+  if (keepExactFacing || typeof api.sense.inspectBlock !== 'function') {
+    const vec = BED_CARDINAL_VECS[fallbackFacing];
+    return {
+      position: pos,
+      facing: fallbackFacing,
+      headPosition: vec ? { x: pos.x + vec[0], y: pos.y, z: pos.z + vec[1] } : null,
+      autoAligned: false,
+    };
+  }
+  const cache = new Map();
+  let anyFound = false;
+  const probe = async (x, y, z) => {
+    const k = `${x},${y},${z}`;
+    if (cache.has(k)) return cache.get(k);
+    if (api.aborted) return null;
+    try {
+      const r = await api.sense.inspectBlock({ position: { x, y, z } });
+      if (r?.found) anyFound = true;
+      cache.set(k, r ?? null);
+      return r ?? null;
+    } catch {
+      cache.set(k, null);
+      return null;
+    }
+  };
+  const isAirLike = (blk) => {
+    if (!blk || blk.found !== true) return false;
+    const bn = normName(blk.name);
+    return blk.boundingBox === 'empty' || BED_AIR_COVER.has(bn);
+  };
+  const isSolidFloor = (blk) => Boolean(blk && blk.found === true && blk.boundingBox === 'block');
+  const isSolidWallBlock = (blk) => {
+    if (!blk || blk.found !== true || blk.boundingBox !== 'block') return false;
+    const bn = normName(blk.name);
+    if (!bn || isBedItemName(bn) || NON_WALL_FURNITURE.has(bn)) return false;
+    if (
+      bn.endsWith('_door') ||
+      bn.endsWith('_trapdoor') ||
+      bn.endsWith('_fence_gate') ||
+      bn.endsWith('_carpet') ||
+      bn.endsWith('_slab') ||
+      bn.endsWith('_stairs') ||
+      bn.endsWith('_fence')
+    ) {
+      return false;
+    }
+    return true;
+  };
+  // 仅识别 >=2 格高的真实墙面，房间中央自由放床或床边 1 格矮家具不受限
+  const isTallWallAt = async (x, y, z) =>
+    isSolidWallBlock(await probe(x, y, z)) && isSolidWallBlock(await probe(x, y + 1, z));
+  const isFreeBedCell = async (x, y, z) =>
+    isAirLike(await probe(x, y, z)) && isSolidFloor(await probe(x, y - 1, z));
+
+  const posFree = await isFreeBedCell(pos.x, pos.y, pos.z);
+  if (!anyFound || !posFree) {
+    const vec = BED_CARDINAL_VECS[fallbackFacing];
+    return {
+      position: pos,
+      facing: fallbackFacing,
+      headPosition: vec ? { x: pos.x + vec[0], y: pos.y, z: pos.z + vec[1] } : null,
+      autoAligned: false,
+    };
+  }
+
+  if (expDir) {
+    const [dx, dz] = BED_CARDINAL_VECS[expDir];
+    const opp = BED_OPPOSITE_FACING[expDir];
+    // 1) 调用方把靠墙坐标当床头格且 facing 指向墙体（如贴东墙传 facing="east"）：后退 1 格作床尾，枕头正好落在原 pos 贴墙
+    if ((await isTallWallAt(pos.x + dx, pos.y, pos.z + dz)) && (await isFreeBedCell(pos.x - dx, pos.y, pos.z - dz))) {
+      return {
+        position: { x: pos.x - dx, y: pos.y, z: pos.z - dz },
+        facing: expDir,
+        headPosition: pos,
+        autoAligned: true,
+      };
+    }
+    // 2) 调用方把床尾贴墙且 facing 背墙朝向室内空地（如贴东墙传 facing="west"）：占用相同两格但反转为床尾在室内、枕头贴墙
+    if (
+      (await isTallWallAt(pos.x - dx, pos.y, pos.z - dz)) &&
+      (await isFreeBedCell(pos.x + dx, pos.y, pos.z + dz)) &&
+      !(await isTallWallAt(pos.x + 2 * dx, pos.y, pos.z + 2 * dz))
+    ) {
+      return {
+        position: { x: pos.x + dx, y: pos.y, z: pos.z + dz },
+        facing: opp,
+        headPosition: pos,
+        autoAligned: true,
+      };
+    }
+    return {
+      position: pos,
+      facing: expDir,
+      headPosition: { x: pos.x + dx, y: pos.y, z: pos.z + dz },
+      autoAligned: false,
+    };
+  }
+
+  // 无显式 facing：综合评估包含 pos 的所有合法两格摆法，靠墙时强优先「枕头紧贴墙面、床尾朝向室内」，房间中央则自由顺向放置
+  let best = null;
+  for (const dirName of ['north', 'south', 'east', 'west']) {
+    const [dx, dz] = BED_CARDINAL_VECS[dirName];
+    const pairs = [
+      { foot: pos, head: { x: pos.x + dx, y: pos.y, z: pos.z + dz }, isFootAtPos: true },
+      { foot: { x: pos.x - dx, y: pos.y, z: pos.z - dz }, head: pos, isFootAtPos: false },
+    ];
+    for (const pair of pairs) {
+      const other = pair.isFootAtPos ? pair.head : pair.foot;
+      if (!(await isFreeBedCell(other.x, other.y, other.z))) continue;
+      const headWall = await isTallWallAt(pair.head.x + dx, pair.head.y, pair.head.z + dz);
+      const footWall = await isTallWallAt(pair.foot.x - dx, pair.foot.y, pair.foot.z - dz);
+      let sideWall = false;
+      for (const [px, pz] of BED_PERP_VECS[dirName]) {
+        if (await isTallWallAt(pair.head.x + px, pair.head.y, pair.head.z + pz)) {
+          sideWall = true;
+          break;
+        }
+      }
+      let score = 0;
+      if (headWall) score += 100;
+      if (footWall && !headWall) score -= 80;
+      if (sideWall) score += 12;
+      if (botPos) {
+        const dot = (pair.head.x - pair.foot.x) * (pair.foot.x + 0.5 - botPos.x) +
+          (pair.head.z - pair.foot.z) * (pair.foot.z + 0.5 - botPos.z);
+        if (dot > 0) score += 5;
+      }
+      if (pair.isFootAtPos) score += 2;
+      if (!best || score > best.score) {
+        best = {
+          position: pair.foot,
+          facing: dirName,
+          headPosition: pair.head,
+          autoAligned: !pair.isFootAtPos || headWall,
+          score,
+        };
+      }
+    }
+  }
+  if (best) {
+    return {
+      position: best.position,
+      facing: best.facing,
+      headPosition: best.headPosition,
+      autoAligned: best.autoAligned,
+    };
+  }
+  const vec = BED_CARDINAL_VECS[fallbackFacing];
+  return {
+    position: pos,
+    facing: fallbackFacing,
+    headPosition: vec ? { x: pos.x + vec[0], y: pos.y, z: pos.z + vec[1] } : null,
+    autoAligned: false,
+  };
 }
 
 function inferAutoUtilityFacing(explicitFacing, itemName, botPos, placePos) {
@@ -602,23 +808,89 @@ export async function run(api, params) {
       return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
     }
 
-    const chosenFacing = inferAutoUtilityFacing(params?.facing, itemName, vitalsNow?.position, posToPlace);
+    let actualPos = posToPlace;
+    let chosenFacing = inferAutoUtilityFacing(params?.facing, itemName, vitalsNow?.position, posToPlace);
+    let bedHeadPos = null;
+    let pillowAutoAligned = false;
+    if (isBedItemName(itemName)) {
+      const smartBed = await resolveSmartBedPlacement(
+        api,
+        posToPlace,
+        parseUtilityFacing(params?.facing),
+        vitalsNow?.position ?? null,
+        params?.keepExactFacing === true,
+      );
+      if (api.aborted) {
+        return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
+      }
+      actualPos = smartBed.position;
+      chosenFacing = smartBed.facing;
+      bedHeadPos = smartBed.headPosition;
+      pillowAutoAligned = smartBed.autoAligned;
+      // 若自动贴墙调整床尾位后恰好与自身站位重叠，先安全迈开再放床
+      const curNow = (await api.sense.vitals?.())?.position ?? vitalsNow?.position ?? null;
+      if (
+        curNow &&
+        (overlapsBedCell(curNow, actualPos) || (bedHeadPos && overlapsBedCell(curNow, bedHeadPos))) &&
+        typeof api.actions.moveNear === 'function'
+      ) {
+        let stepSpot = null;
+        if (typeof api.sense.findSafeSpot === 'function') {
+          const excl = bedHeadPos ? [actualPos, bedHeadPos] : [actualPos];
+          const sp = await api.sense.findSafeSpot({
+            around: actualPos,
+            minRadius: 1.5,
+            maxRadius: 3.5,
+            avoidSelfRadius: 0,
+            maxYDelta: 1,
+            requireAirFeet: true,
+            excludePositions: excl,
+          });
+          if (sp?.found && sp.position) stepSpot = sp.position;
+        }
+        if (stepSpot) {
+          await moveNearSingle(api, stepSpot, 0.7, 4500);
+          if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
+        }
+      }
+    }
     const placed = await api.actions.place({
-      position: posToPlace,
+      position: actualPos,
       itemName,
       ...(chosenFacing ? { facing: chosenFacing } : {}),
     });
     if (api.aborted) {
       return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
     }
-    const ok = isActionOk(placed);
+    const rawPlacedName = typeof placed?.placed === 'string' && placed.placed.trim() ? normName(placed.placed) : '';
+    const placedMatchesExpected =
+      !rawPlacedName ||
+      rawPlacedName === normName(itemName) ||
+      (normName(itemName) === 'torch' && rawPlacedName === 'wall_torch') ||
+      (normName(itemName) === 'soul_torch' && rawPlacedName === 'soul_wall_torch') ||
+      (normName(itemName) === 'redstone_torch' && rawPlacedName === 'redstone_wall_torch') ||
+      (utilityKind !== null && isKindNameCompatible(itemName, rawPlacedName, utilityKind));
+    const ok = isActionOk(placed) && placedMatchesExpected;
+    const finalFoot = normalizePos(placed?.position) ?? actualPos;
+    const fVec = BED_CARDINAL_VECS[chosenFacing];
+    const finalHead =
+      ok && isBedItemName(itemName)
+        ? (bedHeadPos ?? (fVec ? { x: finalFoot.x + fVec[0], y: finalFoot.y, z: finalFoot.z + fVec[1] } : null))
+        : null;
+    const mismatchDetail = !placedMatchesExpected
+      ? `预期放置 ${itemName}，但实际落下了 ${rawPlacedName}，请检查背包与目标格`
+      : null;
     return {
       ok,
-      outcome: placed?.outcome ?? (ok ? 'success' : 'failure'),
-      reason: ok ? null : (placed?.reason ?? 'place_failed'),
+      outcome: ok ? (placed?.outcome ?? 'success') : (placedMatchesExpected ? (placed?.outcome ?? 'failure') : 'failure'),
+      reason: ok ? null : (placedMatchesExpected ? (placed?.reason ?? 'place_failed') : 'placed_wrong_block'),
       itemName,
-      position: normalizePos(placed?.position) ?? posToPlace,
-      detail: placed?.detail ?? null,
+      ...(rawPlacedName && !placedMatchesExpected ? { placedBlock: rawPlacedName } : {}),
+      position: finalFoot,
+      ...(chosenFacing ? { facing: chosenFacing } : {}),
+      ...(finalHead ? { bedFootPosition: finalFoot, bedHeadPosition: finalHead } : {}),
+      ...(ok && pillowAutoAligned ? { pillowAutoAlignedToWall: true } : {}),
+      detail: mismatchDetail ?? placed?.detail ?? null,
     };
   };
 

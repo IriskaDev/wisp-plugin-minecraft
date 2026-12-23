@@ -10,14 +10,14 @@
  */
 
 import { Vec3 } from 'vec3';
-import { classifyMcEntity } from '../connection/bot-session.js';
+import { classifyMcEntity, syncBotQuickBarSlotToServer } from '../connection/bot-session.js';
 import { appendIgnoreDangerHint } from '../runtime/supervisor.js';
 import {
   lookAtWithTimeoutGuard,
   runWithTimeoutAndAbort,
   type TimeoutGuardResult,
 } from './timeout-guard.js';
-import type { Json, PrimitiveContext, PrimitiveResult } from './types.js';
+import { waitAbortable, type Json, type PrimitiveContext, type PrimitiveResult } from './types.js';
 import {
   distanceTo,
   equipItem,
@@ -1716,6 +1716,1507 @@ export function updateSignBlock(
       lineCount: parsedText.lines.length,
       lines: [...parsedText.lines],
       signUpdated: true,
+    });
+  };
+}
+
+const RIDEABLE_VEHICLE_EXACT: ReadonlySet<string> = new Set([
+  'boat',
+  'chest_boat',
+  'minecart',
+  'horse',
+  'donkey',
+  'mule',
+  'camel',
+  'strider',
+  'pig',
+  'llama',
+  'trader_llama',
+  'skeleton_horse',
+  'zombie_horse',
+]);
+
+/** 判断物品名是否为可放入水面的小船/木筏物品。 */
+export function isBoatItemName(rawName: string | null | undefined): boolean {
+  const norm = normalizeName(rawName);
+  if (norm === '') return false;
+  return (
+    norm === 'boat' ||
+    norm === 'chest_boat' ||
+    norm.endsWith('_boat') ||
+    norm.endsWith('_chest_boat') ||
+    norm.endsWith('_raft') ||
+    norm.endsWith('_chest_raft')
+  );
+}
+
+/** 判断实体名称是否为可乘坐载具（小船、木筏、矿车、坐骑等）。 */
+export function isRideableVehicleName(rawName: string | null | undefined): boolean {
+  const norm = normalizeName(rawName);
+  if (norm === '') return false;
+  return (
+    RIDEABLE_VEHICLE_EXACT.has(norm) ||
+    norm.endsWith('_boat') ||
+    norm.endsWith('_chest_boat') ||
+    norm.endsWith('_raft') ||
+    norm.endsWith('_chest_raft')
+  );
+}
+
+function readVehEntityId(entity: unknown): number | null {
+  if (entity === null || entity === undefined || typeof entity !== 'object') return null;
+  const id = Reflect.get(entity, 'id');
+  return typeof id === 'number' && Number.isFinite(id) ? id : null;
+}
+
+function readVehEntityName(entity: unknown): string {
+  if (entity === null || entity === undefined || typeof entity !== 'object') return '';
+  const name = Reflect.get(entity, 'name');
+  if (typeof name === 'string' && name.trim() !== '') return normalizeName(name);
+  const displayName = Reflect.get(entity, 'displayName');
+  if (typeof displayName === 'string' && displayName.trim() !== '') return normalizeName(displayName);
+  const type = Reflect.get(entity, 'type');
+  return typeof type === 'string' ? normalizeName(type) : '';
+}
+
+function readVehEntityPos(entity: unknown): BlockPos | null {
+  if (entity === null || entity === undefined || typeof entity !== 'object') return null;
+  const pos = Reflect.get(entity, 'position');
+  if (pos === null || pos === undefined || typeof pos !== 'object') return null;
+  const x = Reflect.get(pos, 'x');
+  const y = Reflect.get(pos, 'y');
+  const z = Reflect.get(pos, 'z');
+  if (
+    typeof x === 'number' && Number.isFinite(x) &&
+    typeof y === 'number' && Number.isFinite(y) &&
+    typeof z === 'number' && Number.isFinite(z)
+  ) {
+    return { x, y, z };
+  }
+  return null;
+}
+
+function readVehPassengers(entity: unknown): readonly { readonly id: number | null; readonly name: string }[] {
+  if (entity === null || entity === undefined || typeof entity !== 'object') return [];
+  const raw = Reflect.get(entity, 'passengers');
+  if (!Array.isArray(raw)) return [];
+  const out: { readonly id: number | null; readonly name: string }[] = [];
+  for (const p of raw) {
+    if (p === null || p === undefined || typeof p !== 'object') continue;
+    const username = Reflect.get(p, 'username');
+    const name = typeof username === 'string' && username.trim() !== '' ? username.trim() : readVehEntityName(p);
+    out.push({ id: readVehEntityId(p), name });
+  }
+  return out;
+}
+
+/** 读取当前角色是否正处于骑乘/乘船状态（带实体存活与物理距离健壮性校验，防止残留僵尸 bot.vehicle）。 */
+export function readCurrentVehicleInfo(bot: McBotLike | null): {
+  readonly inVehicle: boolean;
+  readonly vehicleId: number | null;
+  readonly vehicleName: string | null;
+  readonly position: BlockPos | null;
+  readonly passengerNames: readonly string[];
+} {
+  if (bot === null) {
+    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+  }
+  const vehicle = Reflect.get(bot as object, 'vehicle');
+  if (vehicle === null || vehicle === undefined || typeof vehicle !== 'object') {
+    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+  }
+  const vehId = readVehEntityId(vehicle);
+  const vehPos = readVehEntityPos(vehicle);
+  const selfPos = bot.entity?.position;
+  const entities = bot.entities;
+  const clearStaleVehicle = (): void => {
+    try {
+      (bot as unknown as Record<string, unknown>)['vehicle'] = null;
+      if (bot.entity && typeof bot.entity === 'object') {
+        (bot.entity as unknown as Record<string, unknown>)['vehicle'] = null;
+      }
+    } catch {
+      /* ignore readonly proxy */
+    }
+  };
+  // 校验 1：若 bot.entities 已填充且该载具 ID 不复存在，说明载具已卸载/破坏，清理残留引用
+  if (
+    vehId !== null &&
+    entities !== null &&
+    entities !== undefined &&
+    Object.keys(entities).length > 0 &&
+    !Object.hasOwn(entities, String(vehId))
+  ) {
+    clearStaleVehicle();
+    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+  }
+  // 校验 2：物理上不可能坐在距离自身超过 4.2 格的船里，清理滞留的假在船状态
+  if (selfPos !== undefined && vehPos !== null && distanceTo(selfPos, vehPos) > 4.2) {
+    clearStaleVehicle();
+    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+  }
+  const selfId = readVehEntityId(bot.entity);
+  const passengers = readVehPassengers(vehicle)
+    .filter((p) => {
+      if (p.id !== null && p.id === selfId) return false;
+      if (
+        p.id !== null &&
+        entities !== null &&
+        entities !== undefined &&
+        Object.keys(entities).length > 0 &&
+        !Object.hasOwn(entities, String(p.id))
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((p) => p.name)
+    .filter((n) => n !== '');
+  return {
+    inVehicle: true,
+    vehicleId: vehId,
+    vehicleName: readVehEntityName(vehicle) || 'vehicle',
+    position: vehPos,
+    passengerNames: passengers,
+  };
+}
+
+function countInventoryBoats(bot: McBotLike, targetName: string): number {
+  const inv = bot.inventory;
+  if (inv === null || inv === undefined || typeof inv.items !== 'function') return 0;
+  let total = 0;
+  for (const it of inv.items()) {
+    const n = normalizeName(it?.name);
+    if (n === '') continue;
+    if (targetName !== '' ? n === targetName : isBoatItemName(n)) {
+      total += typeof it?.count === 'number' && Number.isFinite(it.count) ? it.count : 1;
+    }
+  }
+  return total;
+}
+
+function findBoatInventoryItemName(bot: McBotLike, requested: string): string | null {
+  const normReq = normalizeName(requested);
+  if (normReq !== '') {
+    if (!isBoatItemName(normReq)) return null;
+    return bot.itemByName(normReq) !== null ? normReq : null;
+  }
+  const inv = bot.inventory;
+  if (inv === null || inv === undefined || typeof inv.items !== 'function') return null;
+  for (const it of inv.items()) {
+    const n = normalizeName(it?.name);
+    if (n !== '' && isBoatItemName(n)) return n;
+  }
+  return null;
+}
+
+function findNearbyBoatEntityIds(bot: McBotLike): Set<number> {
+  const ids = new Set<number>();
+  const entities = bot.entities;
+  if (entities === null || entities === undefined) return ids;
+  for (const ent of Object.values(entities)) {
+    const id = readVehEntityId(ent);
+    if (id === null) continue;
+    const n = readVehEntityName(ent);
+    if (isBoatItemName(n)) ids.add(id);
+  }
+  return ids;
+}
+
+function findNearestWaterSurfacePos(bot: McBotLike, selfPos: BlockPos, radius: number): BlockPos | null {
+  const bx = Math.floor(selfPos.x);
+  const by = Math.floor(selfPos.y);
+  const bz = Math.floor(selfPos.z);
+  let best: { readonly pos: BlockPos; readonly distSq: number } | null = null;
+  for (let dx = -radius; dx <= radius; dx += 1) {
+    for (let dz = -radius; dz <= radius; dz += 1) {
+      for (let dy = -2; dy <= 1; dy += 1) {
+        const cx = bx + dx;
+        const cy = by + dy;
+        const cz = bz + dz;
+        const blk = bot.blockAt(toVec3(bot, { x: cx, y: cy, z: cz }));
+        if (blk === null) continue;
+        const n = normalizeName(blk.name);
+        if (n !== 'water' && n !== 'flowing_water') continue;
+        const above = bot.blockAt(toVec3(bot, { x: cx, y: cy + 1, z: cz }));
+        if (above !== null && above.boundingBox !== 'empty') continue;
+        const dSq = (cx + 0.5 - selfPos.x) ** 2 + (cy + 0.9 - (selfPos.y + 1.62)) ** 2 + (cz + 0.5 - selfPos.z) ** 2;
+        if (dSq <= 4.6 * 4.6 && (best === null || dSq < best.distSq)) {
+          best = { pos: { x: cx, y: cy, z: cz }, distSq: dSq };
+        }
+      }
+    }
+  }
+  return best?.pos ?? null;
+}
+
+/**
+ * 原语：`place-boat`——装备背包内的小船/木筏，对准附近水面或指定坐标右键放下小船实体。
+ */
+export function placeBoat(bot: McBotLike) {
+  return async (args: Json, ctx: PrimitiveContext): Promise<PrimitiveResult> => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason ?? 'interrupted');
+
+    const p: Record<string, Json> =
+      args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, Json>)
+        : {};
+    const selfPos = bot.entity?.position;
+    if (selfPos === undefined) return invalidated('self_position_unavailable');
+
+    const reqItem = typeof p['itemName'] === 'string' ? p['itemName'].trim() : '';
+    const boatItemName = findBoatInventoryItemName(bot, reqItem);
+    if (boatItemName === null) {
+      return failure('no_boat_in_inventory', {
+        detail: reqItem !== '' ? `背包里没有小船物品 ${reqItem}` : '背包里没有可放置的小船或木筏',
+      });
+    }
+
+    let targetBlockPos = parseBlockPos((p['position'] ?? p['blockPos'] ?? p) as Json);
+    if (targetBlockPos === null) {
+      targetBlockPos = findNearestWaterSurfacePos(bot, selfPos, 4);
+      if (targetBlockPos === null) {
+        return failure('no_water_in_reach', {
+          detail: '4 格触及范围内未找到可放船的开阔水面，请先靠近水边或传入水面坐标',
+        });
+      }
+    }
+
+    const lookCenter: BlockPos = {
+      x: targetBlockPos.x + 0.5,
+      y: targetBlockPos.y + 0.9,
+      z: targetBlockPos.z + 0.5,
+    };
+    const eyeDist = distanceTo({ x: selfPos.x, y: selfPos.y + 1.62, z: selfPos.z }, lookCenter);
+    if (eyeDist > MAX_INTERACT_DISTANCE + 0.5) {
+      return failure('target_too_far', {
+        position: jsonPos(targetBlockPos),
+        distance: Number(eyeDist.toFixed(2)),
+        detail: `目标水面距离过远（${eyeDist.toFixed(2)} 格），请先靠近水边再放船`,
+      });
+    }
+
+    const equipFn = equipItem(bot);
+    const eqRes = await equipFn({ itemName: boatItemName, destination: 'hand' }, ctx);
+    if (eqRes.outcome !== 'success') {
+      return eqRes;
+    }
+
+    const beforeIds = findNearbyBoatEntityIds(bot);
+    const beforeCount = countInventoryBoats(bot, boatItemName);
+
+    if (typeof bot.lookAt === 'function') {
+      const lookRes = await lookAtWithTimeoutGuard(bot, toVec3(bot, lookCenter), ctx, 1_000);
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+    }
+
+    const checkSpawnedBoat = (): { readonly entityId: number | null; readonly name: string; readonly pos: BlockPos | null } | null => {
+      const entities = bot.entities;
+      if (entities !== null && entities !== undefined) {
+        let bestNew: { readonly entityId: number; readonly name: string; readonly pos: BlockPos | null; readonly dist: number } | null = null;
+        for (const ent of Object.values(entities)) {
+          const id = readVehEntityId(ent);
+          if (id === null || beforeIds.has(id)) continue;
+          const n = readVehEntityName(ent);
+          if (!isBoatItemName(n)) continue;
+          const ePos = readVehEntityPos(ent);
+          const d = ePos !== null ? distanceTo(ePos, lookCenter) : 0;
+          if (d <= 6.5 && (bestNew === null || d < bestNew.dist)) {
+            bestNew = { entityId: id, name: n, pos: ePos, dist: d };
+          }
+        }
+        if (bestNew !== null) {
+          return { entityId: bestNew.entityId, name: bestNew.name, pos: bestNew.pos };
+        }
+      }
+      if (countInventoryBoats(bot, boatItemName) < beforeCount) {
+        return { entityId: null, name: boatItemName, pos: targetBlockPos };
+      }
+      return null;
+    };
+
+    if (typeof bot.activateItem === 'function') {
+      try {
+        bot.activateItem(false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return failure('boat_place_failed', { detail: msg });
+      }
+      try {
+        if (typeof bot.deactivateItem === 'function') bot.deactivateItem();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const deadline = Date.now() + Math.min(1_200, Math.max(300, ctx.remainingMs));
+    while (Date.now() < deadline) {
+      const stepAlive = ctx.checkAlive();
+      if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+      const found = checkSpawnedBoat();
+      if (found !== null) {
+        return success({
+          action: 'placed_boat',
+          itemName: boatItemName,
+          vehicleName: found.name,
+          ...(found.entityId !== null ? { entityId: found.entityId } : {}),
+          position: found.pos !== null ? jsonPos(found.pos) : jsonPos(targetBlockPos),
+        });
+      }
+      await waitAbortable(80, ctx.signal);
+      if (!ctx.checkAlive().ok) return interrupted('interrupted');
+    }
+
+    const refBlk = bot.blockAt(toVec3(bot, targetBlockPos));
+    if (refBlk !== null && typeof bot.activateBlock === 'function') {
+      await runWithTimeoutAndAbort(
+        async () => {
+          await bot.activateBlock!(refBlk, toVec3(bot, { x: 0, y: 1, z: 0 }));
+        },
+        1_000,
+        ctx,
+      );
+      await waitAbortable(250, ctx.signal);
+      if (!ctx.checkAlive().ok) return interrupted('interrupted');
+      const found2 = checkSpawnedBoat();
+      if (found2 !== null) {
+        return success({
+          action: 'placed_boat',
+          itemName: boatItemName,
+          vehicleName: found2.name,
+          ...(found2.entityId !== null ? { entityId: found2.entityId } : {}),
+          position: found2.pos !== null ? jsonPos(found2.pos) : jsonPos(targetBlockPos),
+        });
+      }
+    }
+
+    return failure('boat_place_failed', {
+      itemName: boatItemName,
+      position: jsonPos(targetBlockPos),
+      detail: `未能将 ${boatItemName} 放入 (${targetBlockPos.x}, ${targetBlockPos.y}, ${targetBlockPos.z})，请确认目标为开阔水面且周围有空间`,
+    });
+  };
+}
+
+/**
+ * 原语：`mount-vehicle`——登上附近的小船/木筏/矿车等载具（优先与指定玩家同乘未满的双人小船）。
+ */
+export function mountVehicle(bot: McBotLike) {
+  return async (args: Json, ctx: PrimitiveContext): Promise<PrimitiveResult> => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason ?? 'interrupted');
+
+    if (typeof bot.mount !== 'function') {
+      return failure('mount_unavailable', { detail: '当前环境不支持载具骑乘（bot.mount 不可用）' });
+    }
+
+    const p: Record<string, Json> =
+      args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, Json>)
+        : {};
+    const selfPos = bot.entity?.position;
+    if (selfPos === undefined) return invalidated('self_position_unavailable');
+
+    const requestedId =
+      typeof p['entityId'] === 'number' && Number.isFinite(p['entityId'])
+        ? Math.trunc(p['entityId'])
+        : null;
+    const preferPlayerRaw =
+      typeof p['preferPlayerName'] === 'string' ? p['preferPlayerName'].trim().toLowerCase() : '';
+    const maxDistance =
+      typeof p['maxDistance'] === 'number' && Number.isFinite(p['maxDistance']) && p['maxDistance'] > 0
+        ? Math.min(6.0, Math.max(2.0, p['maxDistance']))
+        : 5.0;
+
+    const currentVeh = readCurrentVehicleInfo(bot);
+    if (currentVeh.inVehicle && (requestedId === null || currentVeh.vehicleId === requestedId)) {
+      const alreadyWithPreferred =
+        preferPlayerRaw === '' ||
+        currentVeh.passengerNames.some((n) => n.toLowerCase() === preferPlayerRaw);
+      if (alreadyWithPreferred) {
+        return success({
+          action: 'already_mounted',
+          ...(currentVeh.vehicleId !== null ? { vehicleId: currentVeh.vehicleId } : {}),
+          vehicleName: currentVeh.vehicleName ?? 'vehicle',
+          ...(currentVeh.position !== null ? { position: jsonPos(currentVeh.position) } : {}),
+          ridingWith: [...currentVeh.passengerNames],
+        });
+      }
+      // 当前坐在空船/另一艘船上，但指定要与 preferPlayerName 同乘，先下船再登目标船
+      if (typeof bot.dismount === 'function') {
+        try {
+          bot.dismount();
+        } catch {
+          /* ignore */
+        }
+        await waitAbortable(220, ctx.signal);
+        if (!ctx.checkAlive().ok) return interrupted('interrupted');
+      }
+    }
+
+    const entities = bot.entities;
+    if (entities === null || entities === undefined) {
+      return failure('no_vehicle_nearby', { detail: '附近没有找到可乘坐的小船或载具' });
+    }
+
+    let chosen: {
+      readonly entity: unknown;
+      readonly id: number;
+      readonly name: string;
+      readonly pos: BlockPos;
+      readonly dist: number;
+      readonly score: number;
+      readonly passengerNames: readonly string[];
+    } | null = null;
+
+    const selfId = readVehEntityId(bot.entity);
+    for (const ent of Object.values(entities)) {
+      const id = readVehEntityId(ent);
+      if (id === null || id === selfId) continue;
+      const name = readVehEntityName(ent);
+      if (!isRideableVehicleName(name)) continue;
+      if (requestedId !== null && id !== requestedId) continue;
+      const ePos = readVehEntityPos(ent);
+      if (ePos === null) continue;
+      const dist = distanceTo(selfPos, ePos);
+      if (dist > maxDistance) continue;
+
+      const passengers = readVehPassengers(ent).filter((ps) => {
+        if (ps.id !== null && Object.keys(entities).length > 0 && !Object.hasOwn(entities, String(ps.id))) {
+          return false;
+        }
+        if (ps.id !== null && Object.hasOwn(entities, String(ps.id))) {
+          const pPos = readVehEntityPos(entities[String(ps.id)]);
+          if (pPos !== null && distanceTo(pPos, ePos) > 4.2) return false;
+        }
+        return true;
+      });
+      const isBoat = isBoatItemName(name);
+      const seatCap = isBoat ? 2 : 1;
+      if (passengers.length >= seatCap) continue;
+
+      const passengerNames = passengers.map((ps) => ps.name).filter((n) => n !== '');
+      const hasPreferredPlayer =
+        preferPlayerRaw !== '' &&
+        passengerNames.some((n) => n.toLowerCase() === preferPlayerRaw);
+      const score = (hasPreferredPlayer ? -100 : 0) + (isBoat ? -10 : 0) + dist;
+      if (chosen === null || score < chosen.score) {
+        chosen = { entity: ent, id, name, pos: ePos, dist, score, passengerNames };
+      }
+    }
+
+    if (chosen === null) {
+      return failure('no_vehicle_nearby', {
+        detail: `${maxDistance.toFixed(1)} 格内未找到有空位的可乘坐小船或载具`,
+      });
+    }
+
+    if (typeof bot.lookAt === 'function') {
+      const lookRes = await lookAtWithTimeoutGuard(
+        bot,
+        toVec3(bot, { x: chosen.pos.x, y: chosen.pos.y + 0.3, z: chosen.pos.z }),
+        ctx,
+        1_000,
+      );
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+    }
+
+    try {
+      bot.mount(chosen.entity);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return failure('mount_failed', { vehicleId: chosen.id, vehicleName: chosen.name, detail: msg });
+    }
+
+    const deadline = Date.now() + Math.min(1_200, Math.max(300, ctx.remainingMs));
+    while (Date.now() < deadline) {
+      const stepAlive = ctx.checkAlive();
+      if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+      const nowVeh = readCurrentVehicleInfo(bot);
+      if (nowVeh.inVehicle) {
+        return success({
+          action: 'mounted',
+          ...(nowVeh.vehicleId !== null ? { vehicleId: nowVeh.vehicleId } : { vehicleId: chosen.id }),
+          vehicleName: nowVeh.vehicleName ?? chosen.name,
+          position: jsonPos(nowVeh.position ?? chosen.pos),
+          ridingWith: [...(nowVeh.passengerNames.length > 0 ? nowVeh.passengerNames : chosen.passengerNames)],
+        });
+      }
+      await waitAbortable(80, ctx.signal);
+      if (!ctx.checkAlive().ok) return interrupted('interrupted');
+    }
+
+    return failure('mount_timeout', {
+      vehicleId: chosen.id,
+      vehicleName: chosen.name,
+      position: jsonPos(chosen.pos),
+      detail: `尝试登上 ${chosen.name} 未收到服务端上船确认（可能座位已满、被阻挡或船已移远）`,
+    });
+  };
+}
+
+/**
+ * 原语：`dismount-vehicle`——离开当前所乘小船/载具。
+ */
+export function dismountVehicle(bot: McBotLike) {
+  return async (_args: Json, ctx: PrimitiveContext): Promise<PrimitiveResult> => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason ?? 'interrupted');
+
+    const cur = readCurrentVehicleInfo(bot);
+    if (!cur.inVehicle) {
+      return success({ action: 'already_dismounted' });
+    }
+    if (typeof bot.dismount !== 'function') {
+      return failure('dismount_unavailable', { detail: '当前环境不支持下船（bot.dismount 不可用）' });
+    }
+
+    try {
+      bot.dismount();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return failure('dismount_failed', { detail: msg });
+    }
+
+    const startMs = Date.now();
+    let sneakFallbackSent = false;
+    const deadline = startMs + Math.min(1_000, Math.max(300, ctx.remainingMs));
+    while (Date.now() < deadline) {
+      const stepAlive = ctx.checkAlive();
+      if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+      if (!readCurrentVehicleInfo(bot).inVehicle) {
+        const pNow = bot.entity?.position;
+        return success({
+          action: 'dismounted',
+          ...(pNow !== undefined ? { position: jsonPos(pNow) } : {}),
+        });
+      }
+      // 1.21.1 双保险：250ms 未见下船则补发短潜行脉冲触发服务端下船
+      if (!sneakFallbackSent && Date.now() - startMs >= 250 && typeof bot.setControlState === 'function') {
+        sneakFallbackSent = true;
+        try {
+          bot.setControlState('sneak', true);
+          await waitAbortable(110, ctx.signal);
+          bot.setControlState('sneak', false);
+        } catch {
+          /* ignore */
+        }
+        if (!ctx.checkAlive().ok) return interrupted('interrupted');
+        continue;
+      }
+      await waitAbortable(70, ctx.signal);
+      if (!ctx.checkAlive().ok) return interrupted('interrupted');
+    }
+
+    return failure('dismount_timeout', { detail: '尝试下船未收到服务端确认' });
+  };
+}
+
+function readInventoryItemCountMap(bot: McBotLike): Map<string, number> {
+  const counts = new Map<string, number>();
+  const items = bot.inventory?.items?.();
+  if (!Array.isArray(items)) return counts;
+  for (const it of items) {
+    if (!it || typeof it.name !== 'string') continue;
+    const raw = it.name.trim().toLowerCase();
+    const clean = raw.startsWith('minecraft:') ? raw.slice('minecraft:'.length) : raw;
+    if (clean === '') continue;
+    const cnt = typeof it.count === 'number' && Number.isFinite(it.count) ? Math.max(0, Math.floor(it.count)) : 0;
+    if (cnt <= 0) continue;
+    counts.set(clean, (counts.get(clean) ?? 0) + cnt);
+  }
+  return counts;
+}
+
+function findReachableFishingWater(bot: McBotLike, selfPos: BlockPos, maxRadius: number): BlockPos | null {
+  const r = Math.max(2, Math.min(10, Math.floor(maxRadius)));
+  const fx = Math.floor(selfPos.x);
+  const fy = Math.floor(selfPos.y);
+  const fz = Math.floor(selfPos.z);
+  let best: { readonly pos: BlockPos; readonly score: number } | null = null;
+  for (let dx = -r; dx <= r; dx += 1) {
+    for (let dz = -r; dz <= r; dz += 1) {
+      const hDist = Math.hypot(dx, dz);
+      if (hDist < 1.2 || hDist > r + 0.5) continue;
+      for (let dy = -8; dy <= 1; dy += 1) {
+        const pos: BlockPos = { x: fx + dx, y: fy + dy, z: fz + dz };
+        const blk = bot.blockAt(toVec3(bot, pos));
+        if (blk === null) continue;
+        const bName = (blk.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+        if (bName !== 'water' && bName !== 'flowing_water') continue;
+        const above1 = bot.blockAt(toVec3(bot, { x: pos.x, y: pos.y + 1, z: pos.z }));
+        const above2 = bot.blockAt(toVec3(bot, { x: pos.x, y: pos.y + 2, z: pos.z }));
+        const a1 = (above1?.name ?? 'air').trim().toLowerCase().replace(/^minecraft:/, '');
+        const a2 = (above2?.name ?? 'air').trim().toLowerCase().replace(/^minecraft:/, '');
+        if ((a1 !== 'air' && a1 !== 'cave_air') || (a2 !== 'air' && a2 !== 'cave_air')) continue;
+        let waterNeighbors = 0;
+        let farmlandNeighbors = 0;
+        for (const [nx, nz] of [
+          [1, 0],
+          [-1, 0],
+          [0, 1],
+          [0, -1],
+        ] as const) {
+          const nb = bot.blockAt(toVec3(bot, { x: pos.x + nx, y: pos.y, z: pos.z + nz }));
+          const nName = (nb?.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+          if (nName === 'water' || nName === 'flowing_water') waterNeighbors += 1;
+          else if (nName === 'farmland') farmlandNeighbors += 1;
+        }
+        const isSource = isWaterSourceBlock(blk);
+        // 优先开阔河湖水源（支持从高岸/钓亭向下垂钓），重罚 1×1 孤立小水坑与紧贴耕地的灌溉水格
+        const isolatedPenalty = waterNeighbors === 0 ? 12 : waterNeighbors === 1 ? 4 : 0;
+        const idealDistPenalty = Math.abs(hDist - 3.8) * 1.1;
+        const score =
+          idealDistPenalty -
+          waterNeighbors * 1.6 -
+          (isSource ? 1.5 : 0) +
+          Math.abs(dy + 1) * 0.35 +
+          isolatedPenalty +
+          farmlandNeighbors * 15;
+        if (best === null || score < best.score) {
+          best = { pos, score };
+        }
+      }
+    }
+  }
+  return best?.pos ?? null;
+}
+
+function collectNearbyBobberIds(bot: McBotLike, selfPos: BlockPos): Set<string> {
+  const ids = new Set<string>();
+  const entities = bot.entities;
+  if (!entities || typeof entities !== 'object') return ids;
+  for (const [key, raw] of Object.entries(entities)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const nameRaw = Reflect.get(raw, 'name');
+    const name = typeof nameRaw === 'string' ? nameRaw.trim().toLowerCase().replace(/^minecraft:/, '') : '';
+    if (name !== 'fishing_bobber') continue;
+    const pos = Reflect.get(raw, 'position');
+    if (pos && typeof pos === 'object') {
+      const px = Number(Reflect.get(pos, 'x'));
+      const py = Number(Reflect.get(pos, 'y'));
+      const pz = Number(Reflect.get(pos, 'z'));
+      if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+        if (Math.hypot(px - selfPos.x, py - selfPos.y, pz - selfPos.z) <= 32) {
+          const entId = Reflect.get(raw, 'id');
+          ids.add(entId !== undefined && entId !== null ? String(entId) : key);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+function findNewBobberAfterCast(
+  bot: McBotLike,
+  selfPos: BlockPos,
+  preExistingIds: ReadonlySet<string>,
+): { readonly pos: BlockPos; readonly vy: number } | null {
+  const entities = bot.entities;
+  if (!entities || typeof entities !== 'object') return null;
+  for (const [key, raw] of Object.entries(entities)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const nameRaw = Reflect.get(raw, 'name');
+    const name = typeof nameRaw === 'string' ? nameRaw.trim().toLowerCase().replace(/^minecraft:/, '') : '';
+    if (name !== 'fishing_bobber') continue;
+    const entId = Reflect.get(raw, 'id');
+    const idKey = entId !== undefined && entId !== null ? String(entId) : key;
+    if (preExistingIds.has(idKey)) continue;
+    const pos = Reflect.get(raw, 'position');
+    if (pos && typeof pos === 'object') {
+      const px = Number(Reflect.get(pos, 'x'));
+      const py = Number(Reflect.get(pos, 'y'));
+      const pz = Number(Reflect.get(pos, 'z'));
+      if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+        if (Math.hypot(px - selfPos.x, py - selfPos.y, pz - selfPos.z) <= 32) {
+          const vel = Reflect.get(raw, 'velocity');
+          const vyRaw = vel && typeof vel === 'object' ? Number(Reflect.get(vel, 'y')) : 0;
+          return {
+            pos: { x: px, y: py, z: pz },
+            vy: Number.isFinite(vyRaw) ? vyRaw : 0,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isBobberInWater(
+  bot: McBotLike,
+  pos: BlockPos,
+): { readonly inWater: boolean; readonly blockName: string } {
+  const readName = (x: number, y: number, z: number): string => {
+    const blk = bot.blockAt(toVec3(bot, { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }));
+    return (blk?.name ?? 'air').trim().toLowerCase().replace(/^minecraft:/, '');
+  };
+  const atPos = readName(pos.x, pos.y, pos.z);
+  if (atPos === 'water' || atPos === 'flowing_water') {
+    return { inWater: true, blockName: atPos };
+  }
+  const justBelow = readName(pos.x, pos.y - 0.35, pos.z);
+  if (justBelow === 'water' || justBelow === 'flowing_water') {
+    return { inWater: true, blockName: justBelow };
+  }
+  const surfaceMargin = readName(pos.x, pos.y - 0.85, pos.z);
+  const ground = justBelow !== 'air' && justBelow !== 'cave_air' ? justBelow : surfaceMargin;
+  return { inWater: false, blockName: ground };
+}
+
+function computeFishingAimTarget(
+  bot: McBotLike,
+  selfPos: BlockPos,
+  waterPos: BlockPos,
+  attempt: number,
+): Vec3 {
+  let tx = waterPos.x + 0.5;
+  let tz = waterPos.z + 0.5;
+  const dx = tx - selfPos.x;
+  const dz = tz - selfPos.z;
+  const horiz = Math.hypot(dx, dz);
+  if (horiz > 0.01) {
+    const ux = dx / horiz;
+    const uz = dz / horiz;
+    const maxStep = attempt >= 1 ? 3 : 2;
+    for (let step = 1; step <= maxStep; step += 1) {
+      const cx = Math.floor(waterPos.x + 0.5 + ux * step);
+      const cz = Math.floor(waterPos.z + 0.5 + uz * step);
+      const blk = bot.blockAt(toVec3(bot, { x: cx, y: waterPos.y, z: cz }));
+      const bName = (blk?.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+      if (bName !== 'water' && bName !== 'flowing_water') break;
+      const above = bot.blockAt(toVec3(bot, { x: cx, y: waterPos.y + 1, z: cz }));
+      const aName = (above?.name ?? 'air').trim().toLowerCase().replace(/^minecraft:/, '');
+      if (aName !== 'air' && aName !== 'cave_air') break;
+      tx = cx + 0.5;
+      tz = cz + 0.5;
+    }
+  }
+  const hDist = Math.hypot(tx - selfPos.x, tz - selfPos.z);
+  const bankDrop = Math.max(0, selfPos.y - waterPos.y);
+  const lift = Math.min(5.2, hDist * 0.28 + bankDrop * 0.42 + attempt * 1.15);
+  return new Vec3(tx, waterPos.y + 0.85 + lift, tz);
+}
+
+const MAX_BOBBER_CAST_ATTEMPTS = 3;
+
+function hasActiveFishingBobberNear(bot: McBotLike, selfPos: BlockPos): boolean {
+  return collectNearbyBobberIds(bot, selfPos).size > 0;
+}
+
+/**
+ * 原语：`cast-fishing`——使用钓鱼竿面向开阔水面抛竿并等待咬钩收竿。
+ * 自动抬高抛物线并朝河心延伸瞄准，抛竿后校验新增浮漂是否真落水（忽略同伴既有浮漂），
+ * 若挂在岸边方块上则自动收线重抛；支持毫秒级中断收线清理，防止中断/超时后浮漂悬留在水面。
+ */
+export function castFishing(bot: McBotLike) {
+  return async (args: Json, ctx: PrimitiveContext): Promise<PrimitiveResult> => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason ?? 'interrupted');
+
+    const p =
+      args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, Json>)
+        : {};
+    const selfPos = bot.entity?.position;
+    if (!selfPos) return failure('self_position_unavailable');
+
+    const heldClean = (bot.heldItem?.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+    const rodInBag = heldClean === 'fishing_rod' ? bot.heldItem : bot.itemByName('fishing_rod');
+    if (rodInBag === null || rodInBag === undefined) {
+      return failure('no_fishing_rod', {
+        detail: '背包里没有钓鱼竿（fishing_rod），需要 3 根木棍和 2 根线在工作台合成',
+      });
+    }
+
+    if (typeof bot.fish !== 'function') {
+      return failure('fish_unavailable', {
+        detail: '当前环境不支持钓鱼（bot.fish 不可用）',
+      });
+    }
+
+    const searchRadius =
+      typeof p['radius'] === 'number' && Number.isFinite(p['radius'])
+        ? Math.max(2, Math.min(10, Math.floor(p['radius'])))
+        : 9;
+    const explicitPos = parseBlockPos((p['position'] ?? p) as Json);
+    let waterPos: BlockPos | null = null;
+    if (explicitPos !== null) {
+      const hDist = Math.hypot(explicitPos.x + 0.5 - selfPos.x, explicitPos.z + 0.5 - selfPos.z);
+      const dy = explicitPos.y - selfPos.y;
+      const dist = distanceTo(selfPos, {
+        x: explicitPos.x + 0.5,
+        y: explicitPos.y + 0.5,
+        z: explicitPos.z + 0.5,
+      });
+      if (dist <= 12.5 && hDist <= 10.5 && dy >= -8.5 && dy <= 2.5) {
+        const blk = bot.blockAt(toVec3(bot, explicitPos));
+        const bName = (blk?.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+        if (bName === 'water' || bName === 'flowing_water') {
+          waterPos = explicitPos;
+        }
+      }
+    }
+    if (waterPos === null) {
+      waterPos = findReachableFishingWater(bot, selfPos, searchRadius);
+    }
+    if (waterPos === null) {
+      return failure('no_water_nearby', {
+        detail: `附近 ${searchRadius} 格内未找到上方开阔的可抛竿水面，请先走到河边或湖岸干地再钓鱼`,
+      });
+    }
+
+    if (heldClean !== 'fishing_rod') {
+      const eqRes = await equipItem(bot)({ itemName: 'fishing_rod', destination: 'hand' }, ctx);
+      if (eqRes.outcome !== 'success') {
+        return failure(eqRes.reason ?? 'equip_fishing_rod_failed', {
+          detail: '装备钓鱼竿失败',
+        });
+      }
+    }
+
+    const aliveAfterEquip = ctx.checkAlive();
+    if (!aliveAfterEquip.ok) return interrupted(aliveAfterEquip.reason ?? 'interrupted');
+
+    const beforeInv = readInventoryItemCountMap(bot);
+    const castTimeoutMs =
+      typeof p['timeoutMs'] === 'number' && Number.isFinite(p['timeoutMs'])
+        ? Math.max(2_000, Math.min(60_000, Math.floor(p['timeoutMs'])))
+        : Math.max(2_000, Math.min(45_000, ctx.remainingMs - 1_200));
+    const castDeadline = Date.now() + castTimeoutMs;
+
+    const readAliveAbortReason = (): string => {
+      const aliveCheck = ctx.checkAlive();
+      return !aliveCheck.ok ? aliveCheck.reason : 'interrupted';
+    };
+
+    let lastLandedOn = 'ground';
+    for (let attempt = 0; attempt < MAX_BOBBER_CAST_ATTEMPTS; attempt += 1) {
+      const curSelfPos = bot.entity?.position ?? selfPos;
+      if (attempt === 1) {
+        waterPos = findReachableFishingWater(bot, curSelfPos, searchRadius) ?? waterPos;
+      }
+
+      const aimTarget = computeFishingAimTarget(bot, curSelfPos, waterPos, attempt);
+      const lookRes = await lookAtWithTimeoutGuard(bot, aimTarget, ctx, 1_000, { force: true });
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+
+      const attemptRemainingMs = Math.max(500, castDeadline - Date.now());
+      const preBobbers = collectNearbyBobberIds(bot, curSelfPos);
+
+      const fishState: {
+        kind: 'caught' | 'timeout' | 'aborted' | 'error' | 'missed_water';
+        abortReason: string;
+        errorDetail: string;
+        landedOn: string;
+      } = {
+        kind: 'caught',
+        abortReason: 'interrupted',
+        errorDetail: '',
+        landedOn: '',
+      };
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      let bobberTimerId: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+
+      const fishPromise = Promise.resolve().then(() => bot.fish!());
+      // 防止在提前退出（超时/中断/落岸重抛）后底层 promise 迟到 reject 触发 UnhandledRejection
+      fishPromise.catch(() => {});
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void): void => {
+            if (settled) return;
+            settled = true;
+            if (timerId !== null) {
+              clearTimeout(timerId);
+              timerId = null;
+            }
+            if (bobberTimerId !== null) {
+              clearTimeout(bobberTimerId);
+              bobberTimerId = null;
+            }
+            if (onAbort !== null && ctx.signal) {
+              ctx.signal.removeEventListener('abort', onAbort);
+              onAbort = null;
+            }
+            fn();
+          };
+
+          if (ctx.signal?.aborted) {
+            fishState.kind = 'aborted';
+            fishState.abortReason = readAliveAbortReason();
+            finish(() => resolve());
+            return;
+          }
+          onAbort = () => {
+            fishState.kind = 'aborted';
+            fishState.abortReason = readAliveAbortReason();
+            finish(() => resolve());
+          };
+          ctx.signal?.addEventListener('abort', onAbort, { once: true });
+
+          timerId = setTimeout(() => {
+            fishState.kind = 'timeout';
+            finish(() => resolve());
+          }, attemptRemainingMs);
+
+          const checkBobberLanding = (allowRetryWhileFalling: boolean): void => {
+            if (settled) return;
+            const livePos = bot.entity?.position ?? curSelfPos;
+            const bobber = findNewBobberAfterCast(bot, livePos, preBobbers);
+            if (bobber === null) return;
+            const check = isBobberInWater(bot, bobber.pos);
+            if (check.inWater) return;
+            if (allowRetryWhileFalling && Math.abs(bobber.vy) >= 0.08) {
+              bobberTimerId = setTimeout(() => checkBobberLanding(false), 450);
+              return;
+            }
+            fishState.kind = 'missed_water';
+            fishState.landedOn = check.blockName;
+            finish(() => resolve());
+          };
+
+          if (attemptRemainingMs >= 2_200) {
+            bobberTimerId = setTimeout(() => checkBobberLanding(true), 1_500);
+          }
+
+          fishPromise.then(
+            () => {
+              fishState.kind = 'caught';
+              finish(() => resolve());
+            },
+            (err) => {
+              fishState.kind = 'error';
+              fishState.errorDetail = err instanceof Error ? err.message : String(err);
+              finish(() => reject(err));
+            },
+          );
+        });
+      } catch {
+        /* handled via fishState.kind */
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
+        if (bobberTimerId !== null) clearTimeout(bobberTimerId);
+        if (onAbort !== null && ctx.signal) ctx.signal.removeEventListener('abort', onAbort);
+      }
+
+      const retractLineIfActive = (): void => {
+        try {
+          const curPos = bot.entity?.position ?? curSelfPos;
+          const curHeld = (bot.heldItem?.name ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
+          if (curHeld === 'fishing_rod' && (hasActiveFishingBobberNear(bot, curPos) || fishState.kind !== 'caught')) {
+            if (typeof bot.activateItem === 'function') {
+              bot.activateItem(false);
+            }
+          }
+        } catch {
+          /* ignore cleanup error */
+        }
+      };
+
+      const alivePostFish = ctx.checkAlive();
+      if (fishState.kind === 'aborted' || !alivePostFish.ok) {
+        retractLineIfActive();
+        return interrupted(!alivePostFish.ok ? alivePostFish.reason : fishState.abortReason);
+      }
+      if (fishState.kind === 'missed_water') {
+        lastLandedOn = fishState.landedOn || 'ground';
+        retractLineIfActive();
+        if (attempt + 1 < MAX_BOBBER_CAST_ATTEMPTS && castDeadline - Date.now() >= 2_500) {
+          await waitAbortable(350, ctx.signal);
+          const aliveRetry = ctx.checkAlive();
+          if (!aliveRetry.ok) return interrupted(aliveRetry.reason);
+          continue;
+        }
+        return failure('bobber_missed_water', {
+          position: jsonPos(waterPos),
+          landedOn: lastLandedOn,
+          attempts: attempt + 1,
+          detail: `连续抛竿 ${attempt + 1} 次浮漂都落在了岸边方块（${lastLandedOn}）上没入水，请换个离河沿更近、前方无遮挡的岸边站位再钓`,
+        });
+      }
+      if (fishState.kind === 'timeout') {
+        retractLineIfActive();
+        return failure('fishing_bite_timeout', {
+          position: jsonPos(waterPos),
+          waitedMs: castTimeoutMs,
+          detail: `等待 ${(castTimeoutMs / 1000).toFixed(0)} 秒暂未等到鱼咬钩，已安全收竿`,
+        });
+      }
+      if (fishState.kind === 'error') {
+        retractLineIfActive();
+        return failure('fishing_failed', {
+          position: jsonPos(waterPos),
+          detail: fishState.errorDetail || '钓鱼过程意外中断',
+        });
+      }
+      break;
+    }
+
+    // 鱼咬钩收竿后短等飞向玩家的战利品入包，统计真实收获增量
+    const catchDeadline = Date.now() + Math.min(750, Math.max(150, ctx.remainingMs));
+    let caughtEntries: Array<{ readonly itemName: string; readonly count: number }> = [];
+    while (Date.now() < catchDeadline) {
+      const afterInv = readInventoryItemCountMap(bot);
+      const diff: Array<{ readonly itemName: string; readonly count: number }> = [];
+      for (const [name, afterCnt] of afterInv.entries()) {
+        const prevCnt = beforeInv.get(name) ?? 0;
+        if (afterCnt > prevCnt) {
+          diff.push({ itemName: name, count: afterCnt - prevCnt });
+        }
+      }
+      if (diff.length > 0) {
+        caughtEntries = diff;
+        break;
+      }
+      await waitAbortable(80, ctx.signal);
+      const aliveWait = ctx.checkAlive();
+      if (!aliveWait.ok) return interrupted(aliveWait.reason);
+    }
+
+    const totalCaughtCount = caughtEntries.reduce((sum, e) => sum + e.count, 0);
+    return success({
+      action: totalCaughtCount > 0 ? 'caught' : 'reeled_in',
+      position: jsonPos(waterPos),
+      caught: caughtEntries.map((e) => ({ itemName: e.itemName, count: e.count })),
+      totalCaughtCount,
+      ...(totalCaughtCount === 0 ? { needsDropPickup: true } : {}),
+    });
+  };
+}
+
+const MAX_ENTITY_INTERACT_DISTANCE = 4.6;
+const HAZARDOUS_ENTITY_INTERACT_ITEMS: ReadonlySet<string> = new Set([
+  'lava_bucket',
+  'flint_and_steel',
+  'fire_charge',
+  'tnt',
+  'end_crystal',
+]);
+
+function readMetaSlotValue(meta: unknown, index: number): unknown {
+  if (meta === null || meta === undefined || typeof meta !== 'object') return undefined;
+  if (Array.isArray(meta)) return meta[index];
+  return (meta as Record<string, unknown>)[String(index)];
+}
+
+function readEntityTextComponent(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed !== '' ? trimmed : null;
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec['text'] === 'string' && rec['text'].trim() !== '') {
+      return rec['text'].trim();
+    }
+    const val = rec['value'];
+    if (typeof val === 'string' && val.trim() !== '') return val.trim();
+    if (val !== null && typeof val === 'object') {
+      const inner = readEntityTextComponent(val);
+      if (inner !== null) return inner;
+    }
+    const toStr = rec['toString'];
+    if (typeof toStr === 'function') {
+      try {
+        const rendered = (toStr as () => unknown).call(value);
+        if (typeof rendered === 'string' && rendered !== '[object Object]' && rendered.trim() !== '') {
+          return rendered.trim();
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断物品是否带有铁砧改名后的自定义名称（兼容 Mineflayer 1.20.5+ `components` / `componentMap` 与旧版 NBT）。
+ */
+export function hasItemCustomName(item: unknown): boolean {
+  if (item === null || item === undefined || typeof item !== 'object') return false;
+  const rec = item as Record<string, unknown>;
+  if (typeof rec['customName'] === 'string' && rec['customName'].trim() !== '') return true;
+  if (rec['customName'] !== null && rec['customName'] !== undefined && typeof rec['customName'] === 'object') {
+    if (readEntityTextComponent(rec['customName']) !== null) return true;
+  }
+  const compMap = rec['componentMap'];
+  if (compMap !== null && compMap !== undefined && typeof compMap === 'object') {
+    const getter = Reflect.get(compMap, 'get');
+    if (typeof getter === 'function') {
+      try {
+        const got = (getter as (k: string) => unknown).call(compMap, 'custom_name');
+        if (got !== undefined && got !== null && got !== false) {
+          if (typeof got !== 'object' || Object.keys(got as object).length > 0) return true;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (Array.isArray(rec['components'])) {
+    for (const c of rec['components']) {
+      if (c === null || c === undefined || typeof c !== 'object') continue;
+      const cRec = c as Record<string, unknown>;
+      const t = typeof cRec['type'] === 'string' ? cRec['type'].toLowerCase() : '';
+      if ((t === 'custom_name' || t === 'minecraft:custom_name') && cRec['data'] !== undefined && cRec['data'] !== null) {
+        return true;
+      }
+    }
+  }
+  const nbt = rec['nbt'];
+  if (nbt !== null && nbt !== undefined && typeof nbt === 'object') {
+    const nbtVal = (nbt as Record<string, unknown>)['value'];
+    if (nbtVal !== null && nbtVal !== undefined && typeof nbtVal === 'object') {
+      const display = (nbtVal as Record<string, unknown>)['display'];
+      if (display !== null && display !== undefined && typeof display === 'object') {
+        const dVal = (display as Record<string, unknown>)['value'];
+        if (dVal !== null && dVal !== undefined && typeof dVal === 'object') {
+          const nameTag = (dVal as Record<string, unknown>)['Name'];
+          if (nameTag !== null && nameTag !== undefined && typeof nameTag === 'object') {
+            const nameVal = (nameTag as Record<string, unknown>)['value'];
+            if (typeof nameVal === 'string' && nameVal.trim() !== '') return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 读取实体当前的驯服、坐立与自定义名称状态。
+ */
+export function readEntityTameSitState(
+  entity: unknown,
+  normName: string,
+): { readonly tamed: boolean; readonly sitting: boolean; readonly customName: string | null } {
+  if (entity === null || entity === undefined || typeof entity !== 'object') {
+    return { tamed: false, sitting: false, customName: null };
+  }
+  const rec = entity as Record<string, unknown>;
+  const meta = rec['metadata'];
+  let tamed = rec['tamed'] === true || rec['isTamed'] === true;
+  let sitting = rec['sitting'] === true;
+  if (normName === 'wolf' || normName === 'cat' || normName === 'parrot') {
+    const tameRaw = readMetaSlotValue(meta, 17);
+    const tameByte = typeof tameRaw === 'number' && Number.isFinite(tameRaw) ? tameRaw : 0;
+    const ownerUuid = readMetaSlotValue(meta, 18);
+    if ((tameByte & 0x04) !== 0 || (ownerUuid !== undefined && ownerUuid !== null && ownerUuid !== '')) {
+      tamed = true;
+    }
+    if ((tameByte & 0x01) !== 0) {
+      sitting = true;
+    }
+  }
+  if (rec['owner'] !== undefined && rec['owner'] !== null && rec['owner'] !== '') {
+    tamed = true;
+  }
+  let customName: string | null = null;
+  const getCustomName = rec['getCustomName'];
+  if (typeof getCustomName === 'function') {
+    try {
+      customName = readEntityTextComponent((getCustomName as () => unknown).call(entity));
+    } catch {
+      /* ignore */
+    }
+  }
+  if (customName === null) customName = readEntityTextComponent(rec['customName']);
+  if (customName === null) customName = readEntityTextComponent(readMetaSlotValue(meta, 2));
+  return { tamed, sitting, customName };
+}
+
+function readTotalInventoryItemCount(bot: McBotLike, itemName: string): number {
+  if (itemName === '' || itemName === 'hand') return 0;
+  const target = normalizeName(itemName);
+  const inv = bot.inventory;
+  if (!inv || typeof inv.items !== 'function') return 0;
+  let sum = 0;
+  for (const it of inv.items()) {
+    if (!it || typeof it.name !== 'string') continue;
+    if (normalizeName(it.name) === target && typeof it.count === 'number' && Number.isFinite(it.count)) {
+      sum += Math.max(0, Math.floor(it.count));
+    }
+  }
+  return sum;
+}
+
+/**
+ * 原语：`interact-entity`——持指定物品或空手右键交互非玩家生物实体。
+ *
+ * 覆盖驯狼/驯猫、切宠物坐下/站起、喂动物繁殖、剪羊毛、挤牛奶、刷犰狳鳞甲、穿狼铠、拴绳及已刻字命名牌命名。
+ * 安全硬约束：永拒真人玩家（`cannot_interact_player`），默认拦截敌对目标与高危物品，拒绝未在铁砧刻字的空白命名牌。
+ */
+export function interactEntity(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const rawHandle = p['handle'];
+    const handleStr =
+      typeof rawHandle === 'string'
+        ? rawHandle.trim()
+        : typeof rawHandle === 'number' && Number.isFinite(rawHandle)
+          ? String(Math.floor(rawHandle))
+          : '';
+    const rawSpecies = [p['species'], p['entityName'], p['target']]
+      .find((v): v is string => typeof v === 'string' && v.trim() !== '') ?? '';
+    const wantedSpecies = normalizeName(rawSpecies).replace(/[\s-]+/g, '_');
+    const rawItemInput = typeof p['itemName'] === 'string' && p['itemName'].trim() !== ''
+      ? normalizeName(p['itemName'])
+      : null;
+    const bareHand = p['bareHand'] === true;
+    const ignoreDanger = p['ignoreDanger'] === true;
+
+    const selfEntity = bot.entity as { readonly id?: number; readonly position?: BlockPos } | null;
+    const selfPos = selfEntity?.position ?? null;
+    const selfId =
+      selfEntity !== null && typeof selfEntity.id === 'number' && Number.isFinite(selfEntity.id)
+        ? Math.floor(selfEntity.id)
+        : null;
+
+    let targetEntity: unknown = null;
+    let targetId: number | null = null;
+    if (handleStr !== '') {
+      const parsedId = Number.parseInt(handleStr, 10);
+      if (Number.isFinite(parsedId) && String(parsedId) === handleStr) {
+        const byId = bot.entityById(parsedId);
+        if (byId !== null && byId !== undefined) {
+          targetEntity = byId;
+          targetId = parsedId;
+        }
+      }
+      if (targetEntity === null && bot.entities && Object.hasOwn(bot.entities, handleStr)) {
+        targetEntity = bot.entities[handleStr] ?? null;
+        if (targetEntity !== null && typeof targetEntity === 'object') {
+          const eid = (targetEntity as Record<string, unknown>)['id'];
+          targetId = typeof eid === 'number' && Number.isFinite(eid) ? Math.floor(eid) : null;
+        }
+      }
+    } else if (bot.entities && selfPos !== null) {
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const ent of Object.values(bot.entities)) {
+        if (ent === null || ent === undefined || typeof ent !== 'object') continue;
+        const rec = ent as Record<string, unknown>;
+        const eid = typeof rec['id'] === 'number' && Number.isFinite(rec['id']) ? Math.floor(rec['id']) : null;
+        if (eid === null || (selfId !== null && eid === selfId)) continue;
+        const ePos = rec['position'] as BlockPos | undefined;
+        if (!ePos || !Number.isFinite(ePos.x) || !Number.isFinite(ePos.y) || !Number.isFinite(ePos.z)) continue;
+        const eName = normalizeName(typeof rec['name'] === 'string' ? rec['name'] : '').replace(/[\s-]+/g, '_');
+        if (wantedSpecies !== '' && eName !== wantedSpecies && !eName.includes(wantedSpecies)) continue;
+        const d = distanceTo(selfPos, ePos);
+        if (d <= MAX_ENTITY_INTERACT_DISTANCE && d < bestDist) {
+          bestDist = d;
+          targetEntity = ent;
+          targetId = eid;
+        }
+      }
+    }
+
+    if (targetEntity === null || typeof targetEntity !== 'object') {
+      return failure('entity_not_found', {
+        ...(handleStr !== '' ? { handle: handleStr } : {}),
+        ...(wantedSpecies !== '' ? { species: wantedSpecies } : {}),
+        detail: `附近没有找到目标生物（${handleStr || wantedSpecies || '未知目标'}）`,
+      });
+    }
+
+    const tRec = targetEntity as Record<string, unknown>;
+    const resolvedId =
+      targetId !== null
+        ? targetId
+        : typeof tRec['id'] === 'number' && Number.isFinite(tRec['id'])
+          ? Math.floor(tRec['id'])
+          : -1;
+    const entityType = typeof tRec['type'] === 'string' ? tRec['type'] : undefined;
+    const rawEntityName =
+      typeof tRec['name'] === 'string' && tRec['name'].trim() !== ''
+        ? tRec['name']
+        : typeof tRec['displayName'] === 'string'
+          ? tRec['displayName']
+          : wantedSpecies;
+    const entityName = normalizeName(rawEntityName).replace(/[\s-]+/g, '_');
+    const ePos = tRec['position'] as BlockPos | undefined;
+    if (!ePos || !Number.isFinite(ePos.x) || !Number.isFinite(ePos.y) || !Number.isFinite(ePos.z)) {
+      return failure('entity_not_found', { handle: String(resolvedId), entityName, detail: '目标生物坐标无效' });
+    }
+
+    // 硬安全红线：禁止对真人玩家使用实体交互（永不放行）
+    const entCat = classifyMcEntity({
+      type: entityType ?? '',
+      name: entityName,
+    });
+    if (entityType === 'player' || entCat === 'player') {
+      return failure('cannot_interact_player', {
+        handle: String(resolvedId),
+        entityName,
+        detail: '禁止对真人玩家使用生物交互（递物请用 drop_to_player，贴贴请用 snuggle_player）',
+      });
+    }
+
+    // 距离校验
+    if (selfPos !== null) {
+      const center: BlockPos = { x: ePos.x, y: ePos.y + 0.5, z: ePos.z };
+      const eyeDist = distanceTo({ x: selfPos.x, y: selfPos.y + 1.62, z: selfPos.z }, center);
+      const minDist = Math.min(distanceTo(selfPos, center), eyeDist);
+      if (minDist > MAX_ENTITY_INTERACT_DISTANCE) {
+        return failure('entity_too_far', {
+          handle: String(resolvedId),
+          entityName,
+          distance: Number(minDist.toFixed(2)),
+          position: jsonPos(ePos),
+        });
+      }
+    }
+
+    // 默认拦截敌对目标与高危物品
+    if (entCat === 'hostileMob' && !ignoreDanger) {
+      return failure('hostile_target_blocked', {
+        handle: String(resolvedId),
+        entityName,
+        detail: appendIgnoreDangerHint(`目标 ${entityName} 属于敌对生物，默认拦截右键交互`),
+      });
+    }
+    if (rawItemInput !== null && HAZARDOUS_ENTITY_INTERACT_ITEMS.has(rawItemInput) && !ignoreDanger) {
+      return failure('hazard_use_requires_opt_in', {
+        handle: String(resolvedId),
+        entityName,
+        itemName: rawItemInput,
+        detail: appendIgnoreDangerHint(`使用高危物品 ${rawItemInput} 对 ${entityName} 交互存在风险`),
+      });
+    }
+
+    // 装备物品或强制空手；对命名牌做铁砧刻字前置校验
+    if (rawItemInput !== null && !bareHand) {
+      const eqRes = await equipItem(bot)({ itemName: rawItemInput, destination: 'hand' }, ctx);
+      if (eqRes.outcome !== 'success') {
+        return eqRes;
+      }
+      syncBotQuickBarSlotToServer(bot);
+      const postEqAlive = ctx.checkAlive();
+      if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
+      if (rawItemInput === 'name_tag') {
+        const heldNamed = hasItemCustomName(bot.heldItem);
+        const invNamed = hasItemCustomName(bot.itemByName('name_tag'));
+        if (!heldNamed && !invNamed) {
+          return failure('nametag_not_renamed', {
+            handle: String(resolvedId),
+            entityName,
+            itemName: 'name_tag',
+            detail: '这块命名牌还没有在铁砧上刻字！必须先在铁砧消耗 1 级经验把命名牌改名为想要的名字，再拿来对生物右键使用。',
+          });
+        }
+      }
+    } else if (bareHand && bot.heldItem !== null) {
+      if (typeof bot.unequip === 'function') {
+        try {
+          await bot.unequip('hand');
+        } catch {
+          /* 背包满等情况下忽略，交由后续交互兜底 */
+        }
+        syncBotQuickBarSlotToServer(bot);
+      }
+      const postUnequipAlive = ctx.checkAlive();
+      if (!postUnequipAlive.ok) return interrupted(postUnequipAlive.reason ?? 'interrupted');
+    }
+
+    const usedItem = bareHand
+      ? 'hand'
+      : rawItemInput ?? (bot.heldItem?.name ? normalizeName(bot.heldItem.name) : 'hand');
+    const beforeState = readEntityTameSitState(targetEntity, entityName);
+    const totalBefore = readTotalInventoryItemCount(bot, usedItem);
+
+    // 取消潜行避免影响命名/喂食/坐立交互，转向目标实体中心
+    if (typeof bot.setControlState === 'function') {
+      try {
+        bot.setControlState('sneak', false);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof bot.lookAt === 'function') {
+      const lookRes = await lookAtWithTimeoutGuard(
+        bot,
+        new Vec3(ePos.x, ePos.y + 0.5, ePos.z),
+        ctx,
+        1_000,
+        { force: false },
+      );
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+    }
+
+    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 3_500) : 3_500;
+    if (typeof bot.activateEntity === 'function') {
+      const actRes = await runWithTimeoutAndAbort(
+        () => bot.activateEntity!(targetEntity),
+        budgetMs,
+        ctx,
+      );
+      if (!actRes.ok) {
+        return actRes.kind === 'interrupted'
+          ? interrupted(actRes.reason)
+          : actRes.kind === 'timeout'
+            ? timedOut('use_item_timeout')
+            : failure(actRes.reason);
+      }
+    } else if (typeof bot.useOn === 'function') {
+      try {
+        bot.useOn(targetEntity);
+      } catch (err) {
+        return failure('interact_entity_failed', {
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else {
+      return failure('interact_entity_unavailable', {
+        detail: '当前环境不支持对生物实体右键交互（缺少 activateEntity / useOn）',
+      });
+    }
+
+    if (typeof bot.waitForTicks === 'function') {
+      try {
+        await bot.waitForTicks(3);
+      } catch {
+        /* ignore */
+      }
+    } else {
+      await waitAbortable(160, ctx.signal);
+    }
+    const postAlive = ctx.checkAlive();
+    if (!postAlive.ok) return interrupted(postAlive.reason ?? 'interrupted');
+
+    const latestEnt = (resolvedId >= 0 ? bot.entityById(resolvedId) : null) ?? targetEntity;
+    const afterState = readEntityTameSitState(latestEnt, entityName);
+    const totalAfter = readTotalInventoryItemCount(bot, usedItem);
+    const itemConsumed = Math.max(0, totalBefore - totalAfter);
+    const newlyTamed = !beforeState.tamed && afterState.tamed;
+    const sittingChanged = beforeState.sitting !== afterState.sitting;
+    const nameChanged =
+      afterState.customName !== null && afterState.customName !== beforeState.customName;
+
+    return success({
+      handle: String(resolvedId),
+      entityName,
+      position: jsonPos(ePos),
+      usedItem,
+      itemConsumed,
+      tamedBefore: beforeState.tamed,
+      tamedAfter: afterState.tamed,
+      newlyTamed,
+      sittingBefore: beforeState.sitting,
+      sittingAfter: afterState.sitting,
+      sittingChanged,
+      customNameAfter: afterState.customName,
+      nameChanged,
     });
   };
 }

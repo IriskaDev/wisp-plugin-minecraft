@@ -73,6 +73,8 @@ export class ShortTermTrail {
     options?: {
       readonly inPitOrPerch?: boolean;
       readonly nearLava?: boolean;
+      readonly isMoving?: boolean;
+      readonly readOnlySeed?: boolean;
     },
   ): void {
     if (pos === null) return;
@@ -106,10 +108,25 @@ export class ShortTermTrail {
       this.#startMedium = medium;
     }
 
+    const sameAsLast =
+      this.#lastSampledPos !== null &&
+      intPos.x === this.#lastSampledPos.x &&
+      intPos.y === this.#lastSampledPos.y &&
+      intPos.z === this.#lastSampledPos.z;
+
     this.#lastSampledPos = intPos;
-    this.#sampleRing.push(intPos);
-    if (this.#sampleRing.length > MAX_SAMPLE_RING) {
-      this.#sampleRing.shift();
+    if (options?.readOnlySeed === true) {
+      if (sameAsLast && this.#lastDryLand !== null) {
+        return;
+      }
+    } else if (options?.isMoving === false) {
+      // 机器人静止待命/聊天/睡眠时清空停滞计数，避免误报“疑似卡脚/卡树叶”
+      this.#sampleRing.length = 0;
+    } else {
+      this.#sampleRing.push(intPos);
+      if (this.#sampleRing.length > MAX_SAMPLE_RING) {
+        this.#sampleRing.shift();
+      }
     }
 
     const lastMotion = this.#motionRing[this.#motionRing.length - 1];
@@ -290,6 +307,7 @@ export class ShortTermTrail {
 export function formatShortTermTrailViewLine(
   trail: ShortTermTrailSnapshot,
   medium: BodyMedium,
+  options?: { readonly isActivelyMoving?: boolean },
 ): string | null {
   const inHazardOrWater =
     medium === 'shallow_water' ||
@@ -297,11 +315,12 @@ export function formatShortTermTrailViewLine(
     medium === 'underwater' ||
     medium === 'lava' ||
     medium === 'airborne';
+  const effectiveStuck = trail.stuck && options?.isActivelyMoving !== false;
 
-  if (!inHazardOrWater && !trail.loopDetected && !trail.stuck) return null;
+  if (!inHazardOrWater && !trail.loopDetected && !effectiveStuck) return null;
 
   const parts: string[] = [];
-  if ((inHazardOrWater || trail.stuck || trail.loopDetected) && trail.lastDryLand !== null) {
+  if ((inHazardOrWater || effectiveStuck || trail.loopDetected) && trail.lastDryLand !== null) {
     const p = trail.lastDryLand.position;
     const distPart =
       trail.lastDryLand.distance !== null && trail.lastDryLand.directionCn !== null
@@ -324,7 +343,7 @@ export function formatShortTermTrailViewLine(
         ? `疑似绕障折返兜圈（附近 (${c.x}, ${c.y}, ${c.z})），请换向或拆垫块绕行`
         : '疑似绕障折返兜圈，请换向或拆垫块绕行',
     );
-  } else if (trail.stuck) {
+  } else if (effectiveStuck) {
     parts.push('近期多次采样位置停滞（疑似卡脚/卡树叶）');
   }
 

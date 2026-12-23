@@ -8,7 +8,7 @@
  *   3. `src/` 零内核内部直引（`../wisp/src/`、`../../wisp/src/`、`wisp-kernel`），仅允许白名单依赖（Cordis / `@wisp/plugin-api` / `@wisp/play-api` / `node:*` / 声明的 `dependencies`）
  *   4. `src/sandbox/` 纵深隔离加固（`worker_threads` + `vm.createContext` + `codeGeneration: { strings: false, wasm: false }`，且零 `eval(` / `new Function(` 绕过）
  *   5. `package.json` 插件清单契约与构建后 `dist/config-schema.json` 存在性校验
- *   6. `src/builtin-behaviors/` 全部 32 个内置行为脚本存在且通过静态安全校验（无 `require(` / `process.` / `eval(`）
+ *   6. `src/builtin-behaviors/` 全部 36 个内置行为脚本存在且通过静态安全校验（无 `require(` / `process.` / `eval(`）
  *
  * 用法：node scripts/check-boundaries.mjs
  */
@@ -62,12 +62,16 @@ const REQUIRED_BUILTIN_BEHAVIORS = [
   'dig_blocks.js',
   'interact_block.js',
   'use_item_on_block.js',
+  'interact_entity.js',
   'hunt_animal.js',
   'fight_hostile.js',
   'harvest_crops.js',
   'move_direction.js',
   'run_sequence.js',
   'build_blueprint.js',
+  'ride_vehicle.js',
+  'fish.js',
+  'snuggle_player.js',
 ];
 
 let failures = 0;
@@ -572,7 +576,7 @@ async function main() {
     }
   }
 
-  // ---- 检查 6：32 个内置行为脚本存在且通过静态安全校验 ----
+  // ---- 检查 6：36 个内置行为脚本存在且通过静态安全校验 ----
   {
     const behaviorsDir = join(SRC_DIR, 'builtin-behaviors');
     const issues = [];

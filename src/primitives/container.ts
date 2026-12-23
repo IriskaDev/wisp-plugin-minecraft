@@ -10,6 +10,7 @@
  *   4. 所有路径禁用 `as never`，不在 `src/primitives/` 运行期直引 `mineflayer`，每次开窗均在 `try/finally` 内可靠关窗。
  */
 
+import { formatMcReadableName, resolveMcReadableItemId } from '../perception/narrative.js';
 import { appendIgnoreDangerHint, normalizeMcBlockName } from '../runtime/supervisor.js';
 import {
   hasSyncWindowSupport,
@@ -353,13 +354,24 @@ function readReachDistance(bot: McBotLike, pos: BlockPos): number | null {
   return Math.min(bodyDist, eyeDist);
 }
 
+function normalizeContainerItemName(rawName: string): string {
+  const resolved = resolveMcReadableItemId(rawName);
+  if (resolved !== null && resolved !== '') return resolved;
+  return normalizeMcBlockName(rawName);
+}
+
 function resolveItemIdFromBot(bot: McBotLike, rawName: string): number | null {
-  const name = normalizeMcBlockName(rawName);
+  const name = normalizeContainerItemName(rawName);
   if (name === '') return null;
   const reg = bot.registry?.itemsByName?.[name];
   if (reg && typeof reg.id === 'number') return reg.id;
+  const rawTrimmed = rawName.trim();
   for (const item of bot.inventory?.items() ?? []) {
-    if (normalizeMcBlockName(item.name) === name && typeof item.type === 'number') {
+    if (
+      typeof item.type === 'number' &&
+      (normalizeMcBlockName(item.name) === name ||
+        (rawTrimmed !== '' && formatMcReadableName(item.name, 'item') === rawTrimmed))
+    ) {
       return item.type;
     }
   }
@@ -652,8 +664,14 @@ function readContainerItemId(
   itemName: string,
   hostBot: McBotLike,
 ): number | null {
+  const norm = normalizeContainerItemName(itemName);
+  const rawTrimmed = itemName.trim();
   for (const it of readContainerSlotItems(win, containerEnd)) {
-    if (normalizeMcBlockName(it.name) === itemName && typeof it.type === 'number') {
+    if (
+      typeof it.type === 'number' &&
+      (normalizeMcBlockName(it.name) === norm ||
+        (rawTrimmed !== '' && formatMcReadableName(it.name, 'item') === rawTrimmed))
+    ) {
       return it.type;
     }
   }
@@ -778,7 +796,7 @@ function parseTransferSpecs(
       if (typeof rawName !== 'string') {
         return { ok: false, reason: 'invalid_item' };
       }
-      const itemName = normalizeMcBlockName(rawName);
+      const itemName = normalizeContainerItemName(rawName);
       if (itemName === '') {
         return { ok: false, reason: 'invalid_item' };
       }
@@ -805,7 +823,7 @@ function parseTransferSpecs(
   if (typeof rawSingle !== 'string') {
     return { ok: false, reason: 'missing_item_name' };
   }
-  const itemName = normalizeMcBlockName(rawSingle);
+  const itemName = normalizeContainerItemName(rawSingle);
   if (itemName === '') {
     return { ok: false, reason: 'invalid_item' };
   }
@@ -850,7 +868,31 @@ function formatSlotSnapshot(item: McInventoryItemView | null | undefined): Json 
   };
 }
 
-function buildFurnaceSnapshot(win: McFurnaceWindowLike): Record<string, Json> {
+function isFurnaceBlockLit(block: McBlockView | null | undefined): boolean {
+  if (block === null || block === undefined || typeof block !== 'object') return false;
+  const props = block.getProperties?.();
+  if (props !== null && props !== undefined && typeof props === 'object') {
+    const litProp = props['lit'];
+    if (litProp === true || litProp === 'true') return true;
+  }
+  return Reflect.get(block as object, 'lit') === true;
+}
+
+function isFurnaceBurning(win: McFurnaceWindowLike, block?: McBlockView | null): boolean {
+  const fuelRatio = typeof win.fuel === 'number' && Number.isFinite(win.fuel) ? win.fuel : null;
+  const fuelSeconds =
+    typeof win.fuelSeconds === 'number' && Number.isFinite(win.fuelSeconds) ? win.fuelSeconds : null;
+  return (
+    (fuelRatio !== null && fuelRatio > 0) ||
+    (fuelSeconds !== null && fuelSeconds > 0) ||
+    isFurnaceBlockLit(block)
+  );
+}
+
+function buildFurnaceSnapshot(
+  win: McFurnaceWindowLike,
+  block?: McBlockView | null,
+): Record<string, Json> {
   const input = win.inputItem?.() ?? win.slots?.[0] ?? null;
   const fuel = win.fuelItem?.() ?? win.slots?.[1] ?? null;
   const output = win.outputItem?.() ?? win.slots?.[2] ?? null;
@@ -868,7 +910,7 @@ function buildFurnaceSnapshot(win: McFurnaceWindowLike): Record<string, Json> {
     input: formatSlotSnapshot(input),
     fuel: formatSlotSnapshot(fuel),
     output: formatSlotSnapshot(output),
-    burning: (fuelRatio !== null && fuelRatio > 0) || (fuelSeconds !== null && fuelSeconds > 0),
+    burning: isFurnaceBurning(win, block),
     ...(fuelRatio !== null ? { fuelRatio: Number(fuelRatio.toFixed(3)) } : {}),
     ...(fuelSeconds !== null ? { fuelSeconds: Number(fuelSeconds.toFixed(2)) } : {}),
     ...(progressRatio !== null ? { progressRatio: Number(progressRatio.toFixed(3)) } : {}),
@@ -1176,13 +1218,15 @@ export function useChestContainer(
         ? p['mode'].trim().toLowerCase()
         : 'inspect';
     const action =
-      rawAction === 'inspect' || rawAction === 'deposit' || rawAction === 'withdraw'
+      rawAction === 'inspect' || rawAction === 'deposit' || rawAction === 'withdraw' || rawAction === 'sort'
         ? rawAction
         : rawAction === 'store'
           ? 'deposit'
           : rawAction === 'fetch'
             ? 'withdraw'
-            : null;
+            : rawAction === 'organize'
+              ? 'sort'
+              : null;
     if (action === null) {
       return failure('invalid_container_action', { action: rawAction });
     }
@@ -1198,7 +1242,7 @@ export function useChestContainer(
     const { pos, rawBlock, containerType } = access;
 
     let transferSpecs: readonly ParsedTransferSpec[] = [];
-    if (action !== 'inspect') {
+    if (action !== 'inspect' && action !== 'sort') {
       const parsed = parseTransferSpecs(p);
       if (!parsed.ok) {
         return failure(parsed.reason, { position: jsonPos(pos), containerType });
@@ -1251,6 +1295,61 @@ export function useChestContainer(
                 containerType,
                 slotsTotal: summary.totalSlots,
                 emptySlots: summary.emptySlots,
+                items: snapshot,
+                remainingInContainer: snapshot,
+              },
+            };
+          }
+
+          if (action === 'sort') {
+            if (typeof hostBot.clickWindow !== 'function') {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'click_window_unavailable',
+                partialOutput: { position: jsonPos(pos), containerType },
+              };
+            }
+            const sortRes = await sortOpenContainerSlots(
+              hostBot,
+              win,
+              ranges.containerEnd,
+              trackUnderlying,
+              guards,
+              ctx,
+            );
+            const postSummary = summarizeContainerSlots(win, ranges.containerEnd);
+            const snapshot = toJsonRecord(postSummary.items);
+            if (!sortRes.ok) {
+              return {
+                ok: false,
+                outcome: sortRes.outcome,
+                reason: sortRes.reason,
+                partialOutput: {
+                  action: 'sort',
+                  position: jsonPos(pos),
+                  containerType,
+                  stacksMerged: sortRes.stacksMerged,
+                  swapsPerformed: sortRes.swapsPerformed,
+                  clicksPerformed: sortRes.clicksPerformed,
+                  slotsTotal: postSummary.totalSlots,
+                  emptySlots: postSummary.emptySlots,
+                  items: snapshot,
+                  remainingInContainer: snapshot,
+                },
+              };
+            }
+            return {
+              ok: true,
+              data: {
+                action: 'sort',
+                position: jsonPos(pos),
+                containerType,
+                stacksMerged: sortRes.stacksMerged,
+                swapsPerformed: sortRes.swapsPerformed,
+                clicksPerformed: sortRes.clicksPerformed,
+                slotsTotal: postSummary.totalSlots,
+                emptySlots: postSummary.emptySlots,
                 items: snapshot,
                 remainingInContainer: snapshot,
               },
@@ -1630,10 +1729,27 @@ export function useChestContainer(
           const postSummary = summarizeContainerSlots(win, ranges.containerEnd);
           const postSnapshot = toJsonRecord(postSummary.items);
           if (totalCount <= 0) {
+            const failReason =
+              primaryFailureReason ?? (action === 'deposit' ? 'deposit_failed' : 'withdraw_failed');
+            let failDetail: string | undefined;
+            if (action === 'withdraw' && (failReason === 'item_not_in_chest' || failReason === 'unknown_item')) {
+              const wantedLabels = transferSpecs
+                .slice(0, 3)
+                .map((s) => formatMcReadableName(s.itemName, 'item'))
+                .join('、');
+              const existingSummary = postSummary.items
+                .slice(0, 6)
+                .map((it) => `${formatMcReadableName(it.itemName, 'item')}×${String(it.count)}`)
+                .join('、');
+              failDetail =
+                failReason === 'unknown_item'
+                  ? `未识别物品「${wantedLabels}」；当前箱内存放：${existingSummary || '空箱'}`
+                  : `箱子已打开，但里面没有「${wantedLabels}」（当前箱内存放：${existingSummary || '空箱'}）`;
+            }
             return {
               ok: false,
               outcome: 'failure',
-              reason: primaryFailureReason ?? (action === 'deposit' ? 'deposit_failed' : 'withdraw_failed'),
+              reason: failReason,
               partialOutput: {
                 action,
                 position: jsonPos(pos),
@@ -1642,6 +1758,7 @@ export function useChestContainer(
                 emptySlots: postSummary.emptySlots,
                 items: postSnapshot,
                 remainingInContainer: postSnapshot,
+                ...(failDetail !== undefined ? { detail: failDetail } : {}),
               },
             };
           }
@@ -1685,6 +1802,7 @@ export function useChestContainer(
  *   - `'inspect'`: 读取 0/1/2 槽位、燃料余量与烧炼进度；
  *   - `'load'`: 先拾取现有成品（可选），校验炉型/燃料安全白名单后装入原料与安全燃料并可靠关窗；
  *   - `'take_output'`: 取走成品槽产物；
+ *   - `'take_fuel'`: 仅取走燃料槽剩余燃料；
  *   - `'take_all'`: 取走成品、原料与剩余燃料。
  */
 export function useFurnace(
@@ -1706,6 +1824,7 @@ export function useFurnace(
       rawAction === 'inspect' ||
       rawAction === 'load' ||
       rawAction === 'take_output' ||
+      rawAction === 'take_fuel' ||
       rawAction === 'take_all'
         ? rawAction
         : null;
@@ -1734,7 +1853,7 @@ export function useFurnace(
     }
     const requestedInputName =
       typeof rawInputItem === 'string' && rawInputItem.trim() !== ''
-        ? normalizeMcBlockName(rawInputItem)
+        ? normalizeContainerItemName(rawInputItem)
         : null;
 
     const rawFuelItem = p['fuelItem'];
@@ -1743,7 +1862,7 @@ export function useFurnace(
     }
     const requestedFuelName =
       typeof rawFuelItem === 'string' && rawFuelItem.trim() !== ''
-        ? normalizeMcBlockName(rawFuelItem)
+        ? normalizeContainerItemName(rawFuelItem)
         : null;
 
     if (requestedFuelName !== null && requestedFuelName === '') {
@@ -1822,6 +1941,8 @@ export function useFurnace(
           }
 
           const ranges = readWindowSlotRanges(fwin);
+          const readLiveFurnaceBlock = (): McBlockView | null =>
+            hostBot.blockAt(toVec3(hostBot, pos)) ?? rawBlock;
 
           if (action === 'inspect') {
             return {
@@ -1830,7 +1951,7 @@ export function useFurnace(
                 action: 'inspect',
                 position: jsonPos(pos),
                 containerType,
-                furnace: buildFurnaceSnapshot(fwin),
+                furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
               },
             };
           }
@@ -1860,7 +1981,7 @@ export function useFurnace(
               ...(takenFuel !== null ? { takenFuel } : {}),
               ...(loadedInput !== null ? { loadedInput } : {}),
               ...(loadedFuel !== null ? { loadedFuel } : {}),
-              furnace: buildFurnaceSnapshot(fwin),
+              furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
             };
           };
 
@@ -1982,6 +2103,47 @@ export function useFurnace(
             };
           };
 
+          if (action === 'take_fuel') {
+            const fuelRes = await tryTakeSlot(1, fwin.fuelItem?.bind(fwin), fwin.takeFuel?.bind(fwin));
+            if (fuelRes.took !== null) {
+              takenFuel = fuelRes.took;
+              publishFurnacePartial();
+            }
+            const alivePostFuel = ctx.checkAlive();
+            if (!alivePostFuel.ok) {
+              const partialOutput = buildPartialFurnaceOutput();
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: alivePostFuel.reason,
+                ...(partialOutput ? { partialOutput } : {}),
+              };
+            }
+            if (fuelRes.interruptedReason) {
+              const partialOutput = buildPartialFurnaceOutput();
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: fuelRes.interruptedReason,
+                ...(partialOutput ? { partialOutput } : {}),
+              };
+            }
+            if (fuelRes.errorReason) {
+              return { ok: false, outcome: 'failure', reason: fuelRes.errorReason };
+            }
+            return {
+              ok: true,
+              data: {
+                action: 'take_fuel',
+                position: jsonPos(pos),
+                containerType,
+                ...(takenFuel !== null ? { takenFuel } : {}),
+                tookCount: takenFuel?.count ?? 0,
+                furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
+              },
+            };
+          }
+
           if (action === 'take_output' || action === 'take_all') {
             const outRes = await tryTakeSlot(2, fwin.outputItem?.bind(fwin), fwin.takeOutput?.bind(fwin));
             if (outRes.took !== null) {
@@ -2078,7 +2240,7 @@ export function useFurnace(
                   ...(takenInput !== null ? { takenInput } : {}),
                   ...(takenFuel !== null ? { takenFuel } : {}),
                   ...(firstErr !== undefined ? { partial: true, reason: firstErr } : {}),
-                  furnace: buildFurnaceSnapshot(fwin),
+                  furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
                 },
               };
             }
@@ -2091,7 +2253,7 @@ export function useFurnace(
                 containerType,
                 ...(takenOutput !== null ? { takenOutput } : {}),
                 tookCount: takenOutput?.count ?? 0,
-                furnace: buildFurnaceSnapshot(fwin),
+                furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
               },
             };
           }
@@ -2102,7 +2264,7 @@ export function useFurnace(
             action: 'load',
             position: jsonPos(pos),
             containerType,
-            furnace: buildFurnaceSnapshot(fwin),
+            furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
           });
           const existingInput = fwin.inputItem?.() ?? fwin.slots?.[0] ?? null;
           const existingInputName = existingInput ? normalizeMcBlockName(existingInput.name) : '';
@@ -2139,9 +2301,7 @@ export function useFurnace(
           const existingFuel = fwin.fuelItem?.() ?? fwin.slots?.[1] ?? null;
           const existingFuelName = existingFuel ? normalizeMcBlockName(existingFuel.name) : '';
           const existingFuelCount = existingFuel?.count ?? 0;
-          const isCurrentlyBurning =
-            (typeof fwin.fuel === 'number' && fwin.fuel > 0) ||
-            (typeof fwin.fuelSeconds === 'number' && fwin.fuelSeconds > 0);
+          const isCurrentlyBurning = isFurnaceBurning(fwin, readLiveFurnaceBlock());
 
           if (
             !isCurrentlyBurning &&
@@ -2202,8 +2362,15 @@ export function useFurnace(
                 preFuelChoice.itemName,
                 preFuelId,
               );
+              const furnaceAlreadyHasUsableFuel =
+                !fuelSlotWillBeEmpty &&
+                existingFuelCount > 0 &&
+                (requestedFuelName === null
+                  ? isValidVanillaFurnaceFuelName(existingFuelName)
+                  : existingFuelName === requestedFuelName);
               if (
                 preBagFuelCount <= 0 &&
+                !furnaceAlreadyHasUsableFuel &&
                 (requestedFuelName !== null || fuelSlotWillBeEmpty) &&
                 !isCurrentlyBurning
               ) {
@@ -2443,9 +2610,7 @@ export function useFurnace(
           const curFuelSlot = fwin.fuelItem?.() ?? fwin.slots?.[1] ?? null;
           const curFuelName = curFuelSlot ? normalizeMcBlockName(curFuelSlot.name) : '';
           const curFuelCount = curFuelSlot?.count ?? 0;
-          const burningNow =
-            (typeof fwin.fuel === 'number' && fwin.fuel > 0) ||
-            (typeof fwin.fuelSeconds === 'number' && fwin.fuelSeconds > 0);
+          const burningNow = isFurnaceBurning(fwin, readLiveFurnaceBlock());
           const needFuelNow =
             requestedFuelName !== null ||
             (autoFuel && curFuelCount === 0 && !burningNow);
@@ -2625,6 +2790,34 @@ export function useFurnace(
             return { ok: false, outcome: 'failure', reason: 'nothing_loaded' };
           }
 
+          if (
+            loadedFuel !== null &&
+            !isFurnaceBurning(fwin, readLiveFurnaceBlock()) &&
+            (fwin.inputItem?.() ?? fwin.slots?.[0] ?? null) !== null
+          ) {
+            const igniteDeadline = Date.now() + 120;
+            while (Date.now() < igniteDeadline) {
+              if (!ctx.checkAlive().ok || guards.isCancelled()) break;
+              if (isFurnaceBurning(fwin, readLiveFurnaceBlock())) break;
+              await Promise.race([
+                new Promise<void>((resolve) => {
+                  setTimeout(resolve, 40);
+                }),
+                guards.abortPromise.catch(() => {}),
+              ]);
+            }
+            const alivePostIgnite = ctx.checkAlive();
+            if (!alivePostIgnite.ok || guards.isCancelled()) {
+              const partialOutput = buildPartialFurnaceOutput();
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: !alivePostIgnite.ok ? alivePostIgnite.reason : 'window_aborted',
+                ...(partialOutput ? { partialOutput } : {}),
+              };
+            }
+          }
+
           return {
             ok: true,
             data: {
@@ -2635,7 +2828,7 @@ export function useFurnace(
               ...(loadedFuel !== null ? { loadedFuel } : {}),
               ...(takenOutput !== null ? { takenOutput } : {}),
               ...(takenFuel !== null ? { takenFuel } : {}),
-              furnace: buildFurnaceSnapshot(fwin),
+              furnace: buildFurnaceSnapshot(fwin, readLiveFurnaceBlock()),
             },
           };
         } finally {
@@ -2681,6 +2874,498 @@ export function withdrawFromChest(
   };
 }
 
+export type StorageItemCategory =
+  | 'gear'
+  | 'food'
+  | 'ores'
+  | 'wood'
+  | 'stone'
+  | 'misc';
+
+const STORAGE_CATEGORY_RANK: Readonly<Record<StorageItemCategory, number>> = {
+  gear: 0,
+  food: 1,
+  ores: 2,
+  wood: 3,
+  stone: 4,
+  misc: 5,
+};
+
+const STORAGE_FOOD_EXACT = new Set([
+  'bread',
+  'apple',
+  'golden_apple',
+  'enchanted_golden_apple',
+  'carrot',
+  'golden_carrot',
+  'potato',
+  'baked_potato',
+  'poisonous_potato',
+  'beetroot',
+  'beetroot_soup',
+  'mushroom_stew',
+  'rabbit_stew',
+  'suspicious_stew',
+  'melon_slice',
+  'sweet_berries',
+  'glow_berries',
+  'pumpkin_pie',
+  'cookie',
+  'cake',
+  'honey_bottle',
+  'dried_kelp',
+  'wheat',
+  'wheat_seeds',
+  'pumpkin_seeds',
+  'melon_seeds',
+  'beetroot_seeds',
+  'torchflower_seeds',
+  'pitcher_pod',
+  'sugar',
+  'sugar_cane',
+  'egg',
+  'bone_meal',
+  'milk_bucket',
+  'beef',
+  'porkchop',
+  'mutton',
+  'chicken',
+  'rabbit',
+  'cod',
+  'salmon',
+  'tropical_fish',
+  'pufferfish',
+  'rotten_flesh',
+]);
+
+const STORAGE_GEAR_EXACT = new Set([
+  'bow',
+  'crossbow',
+  'shield',
+  'trident',
+  'mace',
+  'elytra',
+  'totem_of_undying',
+  'fishing_rod',
+  'shears',
+  'flint_and_steel',
+  'brush',
+  'spyglass',
+  'compass',
+  'recovery_compass',
+  'clock',
+  'lead',
+  'arrow',
+  'spectral_arrow',
+  'tipped_arrow',
+]);
+
+const STORAGE_ORES_EXACT = new Set([
+  'coal',
+  'charcoal',
+  'diamond',
+  'emerald',
+  'lapis_lazuli',
+  'redstone',
+  'quartz',
+  'amethyst_shard',
+  'prismarine_shard',
+  'prismarine_crystals',
+  'glowstone_dust',
+  'blaze_rod',
+  'blaze_powder',
+  'ender_pearl',
+  'ender_eye',
+  'ghast_tear',
+  'slime_ball',
+  'magma_cream',
+  'gunpowder',
+  'string',
+  'leather',
+  'rabbit_hide',
+  'feather',
+  'bone',
+  'ink_sac',
+  'glow_ink_sac',
+  'clay_ball',
+  'brick',
+  'nether_brick',
+  'flint',
+  'paper',
+  'book',
+  'enchanted_book',
+  'name_tag',
+  'saddle',
+  'torch',
+  'soul_torch',
+  'lantern',
+  'soul_lantern',
+  'bucket',
+  'water_bucket',
+  'lava_bucket',
+  'powder_snow_bucket',
+]);
+
+const STORAGE_STONE_EXACT = new Set([
+  'cobblestone',
+  'mossy_cobblestone',
+  'cobbled_deepslate',
+  'stone',
+  'smooth_stone',
+  'stone_bricks',
+  'mossy_stone_bricks',
+  'cracked_stone_bricks',
+  'chiseled_stone_bricks',
+  'deepslate',
+  'deepslate_bricks',
+  'deepslate_tiles',
+  'andesite',
+  'diorite',
+  'granite',
+  'tuff',
+  'calcite',
+  'dripstone_block',
+  'bricks',
+  'mud_bricks',
+  'nether_bricks',
+  'sandstone',
+  'red_sandstone',
+  'basalt',
+  'blackstone',
+  'netherrack',
+  'obsidian',
+  'crying_obsidian',
+  'dirt',
+  'coarse_dirt',
+  'rooted_dirt',
+  'grass_block',
+  'mud',
+  'packed_mud',
+  'clay',
+  'sand',
+  'red_sand',
+  'gravel',
+  'glass',
+  'glass_pane',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+]);
+
+/** 按 Minecraft 常见仓库分区对物品进行确定性分类（供箱子排序与跨箱归类共用）。 */
+export function classifyStorageItemCategory(rawName: string | null | undefined): StorageItemCategory {
+  const n = normalizeMcBlockName(rawName);
+  if (n === '') return 'misc';
+  if (
+    STORAGE_GEAR_EXACT.has(n) ||
+    n.endsWith('_sword') ||
+    n.endsWith('_pickaxe') ||
+    n.endsWith('_axe') ||
+    n.endsWith('_shovel') ||
+    n.endsWith('_hoe') ||
+    n.endsWith('_helmet') ||
+    n.endsWith('_chestplate') ||
+    n.endsWith('_leggings') ||
+    n.endsWith('_boots') ||
+    n.endsWith('_horse_armor')
+  ) {
+    return 'gear';
+  }
+  if (STORAGE_FOOD_EXACT.has(n) || n.startsWith('cooked_') || n.endsWith('_seeds')) {
+    return 'food';
+  }
+  if (
+    STORAGE_ORES_EXACT.has(n) ||
+    n.startsWith('raw_') ||
+    n.endsWith('_ore') ||
+    n.endsWith('_ingot') ||
+    n.endsWith('_nugget') ||
+    n.endsWith('_shard') ||
+    n === 'iron_block' ||
+    n === 'gold_block' ||
+    n === 'diamond_block' ||
+    n === 'emerald_block' ||
+    n === 'coal_block' ||
+    n === 'copper_block' ||
+    n === 'redstone_block' ||
+    n === 'lapis_block' ||
+    n === 'netherite_scrap' ||
+    n === 'netherite_block'
+  ) {
+    return 'ores';
+  }
+  if (
+    n === 'stick' ||
+    n === 'bamboo' ||
+    n === 'ladder' ||
+    n === 'crafting_table' ||
+    n === 'chest' ||
+    n === 'trapped_chest' ||
+    n === 'barrel' ||
+    n === 'bookshelf' ||
+    n === 'scaffolding' ||
+    n.endsWith('_log') ||
+    n.endsWith('_wood') ||
+    n.endsWith('_stem') ||
+    n.endsWith('_hyphae') ||
+    n.endsWith('_planks') ||
+    n.endsWith('_stairs') ||
+    n.endsWith('_slab') ||
+    n.endsWith('_fence') ||
+    n.endsWith('_fence_gate') ||
+    n.endsWith('_door') ||
+    n.endsWith('_trapdoor') ||
+    n.endsWith('_sign') ||
+    n.endsWith('_boat') ||
+    n.endsWith('_raft') ||
+    n.endsWith('_bed')
+  ) {
+    return 'wood';
+  }
+  if (
+    STORAGE_STONE_EXACT.has(n) ||
+    n.endsWith('_terracotta') ||
+    n.endsWith('_concrete') ||
+    n.endsWith('_concrete_powder') ||
+    n.endsWith('_stained_glass') ||
+    n.endsWith('_stained_glass_pane') ||
+    n.endsWith('_wall')
+  ) {
+    return 'stone';
+  }
+  return 'misc';
+}
+
+function buildSortStackKey(item: McInventoryItemView, fallbackSlot: number): string {
+  const name = normalizeMcBlockName(item.name);
+  const typePart = typeof item.type === 'number' ? String(item.type) : name;
+  const metaPart = typeof item.metadata === 'number' ? String(item.metadata) : '0';
+  const rawObj = item as unknown as Record<string, unknown>;
+  const comp = rawObj['components'];
+  const nbt = rawObj['nbt'];
+  const ench = rawObj['enchants'];
+  const hasExtra =
+    (Array.isArray(comp) && comp.length > 0) ||
+    (comp !== null && comp !== undefined && typeof comp === 'object' && !Array.isArray(comp) && Object.keys(comp).length > 0) ||
+    (nbt !== null && nbt !== undefined) ||
+    (Array.isArray(ench) && ench.length > 0);
+  if (!hasExtra) {
+    return `${typePart}|${metaPart}|plain`;
+  }
+  try {
+    return `${typePart}|${metaPart}|${JSON.stringify({ comp: comp ?? null, nbt: nbt ?? null, ench: ench ?? null })}`;
+  } catch {
+    return `${typePart}|${metaPart}|unique:${fallbackSlot}`;
+  }
+}
+
+function readSortMaxStackSize(item: McInventoryItemView, hostBot: McBotLike): number {
+  const rawObj = item as unknown as Record<string, unknown>;
+  const direct = rawObj['stackSize'];
+  if (typeof direct === 'number' && Number.isFinite(direct) && direct >= 1) {
+    return Math.floor(direct);
+  }
+  const n = normalizeMcBlockName(item.name);
+  const regEntry = hostBot.registry?.itemsByName?.[n] as { readonly stackSize?: number } | undefined;
+  if (typeof regEntry?.stackSize === 'number' && Number.isFinite(regEntry.stackSize) && regEntry.stackSize >= 1) {
+    return Math.floor(regEntry.stackSize);
+  }
+  return resolveKnownItemStackSize(n) ?? 64;
+}
+
+function readCursorSlotItem(win: McWindowLike, hostBot: McBotLike): McInventoryItemView | null {
+  const c = win.selectedItem ?? hostBot.inventory?.selectedItem ?? null;
+  if (c === null || c === undefined || typeof c.count !== 'number' || c.count <= 0) return null;
+  return c;
+}
+
+function itemSlotCount(item: McInventoryItemView | null | undefined): number {
+  return item && typeof item.count === 'number' && Number.isFinite(item.count) && item.count > 0
+    ? Math.floor(item.count)
+    : 0;
+}
+
+async function sortOpenContainerSlots(
+  hostBot: McBotLike,
+  win: McWindowLike,
+  containerEnd: number,
+  trackUnderlying: <R>(rawPromise: Promise<R>) => Promise<R>,
+  guards: { readonly isCancelled: () => boolean; readonly abortPromise: Promise<never> },
+  ctx: PrimitiveContext,
+): Promise<
+  | { readonly ok: true; readonly stacksMerged: number; readonly swapsPerformed: number; readonly clicksPerformed: number }
+  | { readonly ok: false; readonly outcome: 'interrupted' | 'failure'; readonly reason: string; readonly stacksMerged: number; readonly swapsPerformed: number; readonly clicksPerformed: number }
+> {
+  const slots = Array.isArray(win.slots) ? win.slots : null;
+  if (slots === null || containerEnd <= 0) {
+    return { ok: true, stacksMerged: 0, swapsPerformed: 0, clicksPerformed: 0 };
+  }
+  const totalSlots = Math.min(containerEnd, slots.length);
+  const MAX_CLICKS = 160;
+  let stacksMerged = 0;
+  let swapsPerformed = 0;
+  let clicksPerformed = 0;
+
+  const clickSlot = async (slotIdx: number): Promise<void> => {
+    clicksPerformed += 1;
+    await Promise.race([
+      trackUnderlying(hostBot.clickWindow!(slotIdx, 0, 0)),
+      guards.abortPromise,
+    ]);
+  };
+
+  try {
+    // 阶段 1：合并相同物品的未满零散堆叠（严格比对 type/metadata/components，不破坏附魔或命名物）
+    for (let i = 0; i < totalSlots && clicksPerformed < MAX_CLICKS; i += 1) {
+      const alive = ctx.checkAlive();
+      if (!alive.ok || guards.isCancelled()) {
+        return {
+          ok: false,
+          outcome: 'interrupted',
+          reason: !alive.ok ? alive.reason : 'window_aborted',
+          stacksMerged,
+          swapsPerformed,
+          clicksPerformed,
+        };
+      }
+      let target = win.slots?.[i] ?? null;
+      let targetCount = itemSlotCount(target);
+      if (!target || targetCount <= 0) continue;
+      const maxStack = readSortMaxStackSize(target, hostBot);
+      if (maxStack <= 1 || targetCount >= maxStack) continue;
+      const targetKey = buildSortStackKey(target, i);
+
+      for (let j = totalSlots - 1; j > i && clicksPerformed + 3 <= MAX_CLICKS; j -= 1) {
+        const aliveInner = ctx.checkAlive();
+        if (!aliveInner.ok || guards.isCancelled()) {
+          return {
+            ok: false,
+            outcome: 'interrupted',
+            reason: !aliveInner.ok ? aliveInner.reason : 'window_aborted',
+            stacksMerged,
+            swapsPerformed,
+            clicksPerformed,
+          };
+        }
+        const donor = win.slots?.[j] ?? null;
+        const donorCount = itemSlotCount(donor);
+        if (!donor || donorCount <= 0 || donorCount >= maxStack) continue;
+        if (buildSortStackKey(donor, j) !== targetKey) continue;
+
+        await clickSlot(j);
+        await clickSlot(i);
+        if (readCursorSlotItem(win, hostBot) !== null) {
+          await clickSlot(j);
+        }
+        stacksMerged += 1;
+        target = win.slots?.[i] ?? null;
+        targetCount = itemSlotCount(target);
+        if (!target || targetCount >= maxStack) break;
+      }
+    }
+
+    // 阶段 2：按语义类别（装备→食物→矿材→木料→石材→杂物）与物品名整齐排列，空格归集至尾部
+    const desired: Array<{
+      readonly rank: number;
+      readonly name: string;
+      readonly count: number;
+      readonly stackKey: string;
+    }> = [];
+    for (let i = 0; i < totalSlots; i += 1) {
+      const it = win.slots?.[i] ?? null;
+      const itCount = itemSlotCount(it);
+      if (!it || itCount <= 0) continue;
+      const name = normalizeMcBlockName(it.name);
+      const cat = classifyStorageItemCategory(name);
+      desired.push({
+        rank: STORAGE_CATEGORY_RANK[cat],
+        name,
+        count: itCount,
+        stackKey: buildSortStackKey(it, i),
+      });
+    }
+    desired.sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        a.name.localeCompare(b.name) ||
+        b.count - a.count ||
+        a.stackKey.localeCompare(b.stackKey),
+    );
+
+    for (let targetIdx = 0; targetIdx < desired.length && clicksPerformed + 3 <= MAX_CLICKS; targetIdx += 1) {
+      const alive = ctx.checkAlive();
+      if (!alive.ok || guards.isCancelled()) {
+        return {
+          ok: false,
+          outcome: 'interrupted',
+          reason: !alive.ok ? alive.reason : 'window_aborted',
+          stacksMerged,
+          swapsPerformed,
+          clicksPerformed,
+        };
+      }
+      const want = desired[targetIdx]!;
+      const cur = win.slots?.[targetIdx] ?? null;
+      if (cur && itemSlotCount(cur) === want.count && buildSortStackKey(cur, targetIdx) === want.stackKey) {
+        continue;
+      }
+      let srcIdx = -1;
+      for (let j = targetIdx + 1; j < totalSlots; j += 1) {
+        const cand = win.slots?.[j] ?? null;
+        const candCount = itemSlotCount(cand);
+        if (!cand || candCount <= 0) continue;
+        if (candCount === want.count && buildSortStackKey(cand, j) === want.stackKey) {
+          srcIdx = j;
+          break;
+        }
+      }
+      if (srcIdx < 0) {
+        for (let j = targetIdx + 1; j < totalSlots; j += 1) {
+          const cand = win.slots?.[j] ?? null;
+          if (!cand || itemSlotCount(cand) <= 0) continue;
+          if (buildSortStackKey(cand, j) === want.stackKey) {
+            srcIdx = j;
+            break;
+          }
+        }
+      }
+      if (srcIdx < 0) continue;
+
+      await clickSlot(srcIdx);
+      await clickSlot(targetIdx);
+      if (readCursorSlotItem(win, hostBot) !== null) {
+        await clickSlot(srcIdx);
+      }
+      swapsPerformed += 1;
+    }
+
+    return { ok: true, stacksMerged, swapsPerformed, clicksPerformed };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      outcome: guards.isCancelled() || !ctx.checkAlive().ok ? 'interrupted' : 'failure',
+      reason: guards.isCancelled() ? 'window_aborted' : msg || 'sort_failed',
+      stacksMerged,
+      swapsPerformed,
+      clicksPerformed,
+    };
+  } finally {
+    await recoverCursorInsideWindow(hostBot, win, 0, totalSlots, trackUnderlying, guards, ctx);
+  }
+}
+
+export function sortChestContainer(
+  bot: McBotLike,
+  hooks?: ContainerHooks,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  const fn = useChestContainer(bot, hooks);
+  return (input, ctx) => {
+    const obj = input !== null && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, Json>) : {};
+    return fn({ ...obj, action: 'sort' }, ctx);
+  };
+}
+
 export function inspectFurnace(
   bot: McBotLike,
   hooks?: ContainerHooks,
@@ -2711,5 +3396,16 @@ export function takeFurnaceOutput(
   return (input, ctx) => {
     const obj = input !== null && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, Json>) : {};
     return fn({ ...obj, action: 'take_output' }, ctx);
+  };
+}
+
+export function takeFurnaceFuel(
+  bot: McBotLike,
+  hooks?: ContainerHooks,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  const fn = useFurnace(bot, hooks);
+  return (input, ctx) => {
+    const obj = input !== null && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, Json>) : {};
+    return fn({ ...obj, action: 'take_fuel' }, ctx);
   };
 }

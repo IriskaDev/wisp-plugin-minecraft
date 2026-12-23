@@ -1087,18 +1087,27 @@ export async function run(_api, params) {
         '成功完成后必须清零对应 failureStreak',
       );
 
-      // A2.5: 入站聊天自动挂载 playerGaze，无几何时安全降级为 no-op，mc-world-view 绝对不包含视线字段
+      // A2.5: 入站聊天与 mc-world-view 默认绝不自动推送视线；仅在主动调用 mc_observe({ scope: 'player_gaze' }) 时按需查询
       const chatTrigStart = scope._triggers.length;
       currentBot.emit('chat', 'Steve', '看那个箱子');
       await waitFor(() => scope._triggers.length > chatTrigStart);
       const chatTrig = scope._triggers[chatTrigStart];
       assert.equal(chatTrig.sourceKind, 'external');
-      assert.ok(chatTrig.content.includes('玩家此刻视线看向：箱子 @(4, 65, 2)'));
-      assert.equal(chatTrig.meta?.playerGaze?.kind, 'block');
-      assert.equal(chatTrig.meta?.playerGaze?.blockName, 'chest');
-      assert.deepEqual(chatTrig.meta?.playerGaze?.position, { x: 4, y: 65, z: 2 });
+      assert.equal(chatTrig.meta?.playerGaze, undefined, '入站聊天不得自动挂载 playerGaze');
+      assert.equal(chatTrig.content.includes('视线看向'), false, '入站聊天不得自动拼接视线后缀');
 
-      // 无几何数据说话者发消息 -> 安全 no-op
+      const steveGazeRes = await scope._tools.invoke(
+        'mc_observe',
+        { scope: 'player_gaze', playerName: 'Steve' },
+        exec,
+      );
+      assert.equal(steveGazeRes.ok, true);
+      assert.equal(steveGazeRes.kind, 'block');
+      assert.equal(steveGazeRes.blockName, 'chest');
+      assert.deepEqual(steveGazeRes.position, { x: 4, y: 65, z: 2 });
+      assert.ok(steveGazeRes.text.includes('玩家此刻视线看向：箱子 @(4, 65, 2)'));
+
+      // 无几何数据说话者发消息与按需查询 -> 安全 no-op / player_not_visible
       const ghostTrigStart = scope._triggers.length;
       currentBot.emit('chat', 'UnknownGhost', 'hello');
       await waitFor(() => scope._triggers.length > ghostTrigStart);
@@ -1107,13 +1116,22 @@ export async function run(_api, params) {
       assert.equal(ghostTrig.meta?.playerGaze, undefined);
       assert.equal(ghostTrig.content.includes('视线看向'), false);
 
-      // 硬约束：mc-world-view 绝不包含 playerGaze / 视线看向
+      const ghostGazeRes = await scope._tools.invoke(
+        'mc_observe',
+        { scope: 'player_gaze', playerName: 'UnknownGhost' },
+        exec,
+      );
+      assert.equal(ghostGazeRes.ok, false);
+      assert.equal(ghostGazeRes.reason, 'player_not_visible');
+
+      // 硬约束：mc-world-view 绝不包含 playerGaze / 视线看向 / 持续注视
       const worldViewProvider = scope._prompts._contexts.get('mc-world-view');
       assert.ok(worldViewProvider !== undefined);
       const worldViewContent = await worldViewProvider.render(exec);
       const worldViewStr = typeof worldViewContent === 'string' ? worldViewContent : JSON.stringify(worldViewContent);
       assert.equal(worldViewStr.includes('playerGaze'), false, 'mc-world-view 禁止出现 playerGaze');
       assert.equal(worldViewStr.includes('视线看向'), false, 'mc-world-view 禁止注入持续视线上下文');
+      assert.equal(worldViewStr.includes('持续注视'), false, 'mc-world-view 禁止注入持续注视热点');
     } finally {
       await adapter.leave('ent_mc29').catch(() => {});
       await scope.dispose().catch(() => {});

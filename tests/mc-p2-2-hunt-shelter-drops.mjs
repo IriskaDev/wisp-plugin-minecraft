@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PLAY_PLAYBOOK_INDEX_MAX_CHARS } from '@wisp/play-api';
 
 const DIST_DIR = new URL('../dist/', import.meta.url);
 
@@ -4183,12 +4184,24 @@ await test('4. build_temp_shelter.js L1/L2/L3(山壁洞与平地3x3带门火把�
             makeMockBot({
               position: { x: 0.5, y: 64, z: 0.5 },
               blocks: bOre,
-              items: [{ name: 'iron_pickaxe', count: 1, durabilityUsed: 248, maxDurability: 250 }],
+              items: [{ name: 'diamond_pickaxe', count: 1, durabilityUsed: 1559, maxDurability: 1561 }],
             }),
             { searchRadius: 8, allowStoneBurrow: true },
           ).burrow.found,
           false,
-          '受保护低耐久 iron_pickaxe (剩余2耐久) 不得用于挖 iron_ore 山洞',
+          '受保护低耐久 diamond_pickaxe (剩余2耐久) 不得用于挖 iron_ore 山洞',
+        );
+        assert.equal(
+          inspectShelterArea(
+            makeMockBot({
+              position: { x: 0.5, y: 64, z: 0.5 },
+              blocks: bOre,
+              items: [{ name: 'iron_pickaxe', count: 1, durabilityUsed: 248, maxDurability: 250 }],
+            }),
+            { searchRadius: 8, allowStoneBurrow: true },
+          ).burrow.found,
+          true,
+          '普通无附魔 iron_pickaxe (剩余2耐久) 不再锁死，允许挖 iron_ore 山洞用完',
         );
         assert.equal(
           inspectShelterArea(makeMockBot({ position: { x: 0.5, y: 64, z: 0.5 }, blocks: bOre, items: [{ name: 'stone_pickaxe', count: 1 }] }), { searchRadius: 8, allowStoneBurrow: true }).burrow.found,
@@ -4652,12 +4665,12 @@ await test('4. build_temp_shelter.js L1/L2/L3(山壁洞与平地3x3带门火把�
 });
 
 // =========================================================================
-// 5. 叙事中文化、37 内置校验、Playbook 码点预算 <= 1150 与核心 13 工具基线
+// 5. 叙事中文化、37 内置校验、Playbook 码点预算 <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与核心 13 工具基线
 // =========================================================================
-await test('5. 叙事中文化无泄漏、32 内置脚本契约全过、PlaybookIndex <= 1150 与 15 工具基线', async () => {
+await test('5. 叙事中文化无泄漏、35 内置脚本契约全过、PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与 15 工具基线', async () => {
   assert.equal(BUILTIN_MODE_NAMES.length, 0);
-  assert.equal(BUILTIN_TASK_NAMES.length, 32);
-  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 32);
+  assert.equal(BUILTIN_TASK_NAMES.length, 35);
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 35);
   assert.equal(MC_TOOL_NAMES.length, 15);
   assert.ok(MC_TOOL_NAMES.includes('mc_set_idle'));
   assert.ok(MC_TOOL_NAMES.includes('mc_tactic'));
@@ -4680,7 +4693,7 @@ await test('5. 叙事中文化无泄漏、32 内置脚本契约全过、Playbook
 
   const runner5 = new WorkerScriptRunner();
   const loaded = loadBuiltinBehaviors();
-  assert.equal(loaded.length, 32);
+  assert.equal(loaded.length, 35);
   for (const entry of loaded) {
     const vRes = await runner5.validateScript(entry.code, 1000);
     assert.equal(vRes.ok, true, `${entry.name} 运行时静态校验通过: ${JSON.stringify(vRes)}`);
@@ -4688,7 +4701,10 @@ await test('5. 叙事中文化无泄漏、32 内置脚本契约全过、Playbook
   }
 
   const indexCodepoints = [...JSON.stringify(MC_PLAYBOOK_PROVIDER.getIndex('ent'))].length;
-  assert.ok(indexCodepoints <= 1150, `PlaybookIndexCodepoints=${indexCodepoints} 必须 <= 1150`);
+  assert.ok(
+    indexCodepoints <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
+    `PlaybookIndexCodepoints=${indexCodepoints} 必须 <= ${PLAY_PLAYBOOK_INDEX_MAX_CHARS}`,
+  );
 
   const nar = new McNarrativeTracker();
   const shelterOk = nar.recordActivityOutcome({

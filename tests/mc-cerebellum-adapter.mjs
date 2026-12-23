@@ -225,6 +225,17 @@ await test('2. BlockSemanticsAdapter：4 种冰分类/摩擦、重力块、爬�
     assert.equal(sem.isPassable, true, climbName);
     assert.equal(sem.isWaterloggedSolid, false, climbName);
   }
+  const scafMockSem = adapter.classify({
+    name: 'scaffolding',
+    diggable: true,
+    boundingBox: 'empty',
+    shapes: [],
+  });
+  assert.equal(scafMockSem.topSurfaceOffset, 1);
+  assert.equal(scafMockSem.isClimbable, true);
+  assert.equal(scafMockSem.isPassable, true);
+  assert.equal(scafMockSem.isSolidFloor, true);
+  assert.equal(scafMockSem.isStandable, true);
   const wetLadder = adapter.classify(makeBlock121('ladder', { waterlogged: true }));
   assert.equal(wetLadder.isClimbable, true);
   assert.equal(wetLadder.isWaterLike, true);
@@ -490,8 +501,34 @@ await test('4. ToolMiningAdapter.profileFor：避开 1.21.1 incorrect_for 陷阱
   assert.equal(profGrass.bestItemName, null);
   assert.equal(profGrass.bestSlot, null);
 
-  // 4c. 濒坏保护 & ignoreLowDurability 开关
+  // 4c. 濒坏保护（仅钻石/下界合金/附魔受限，普通无附魔铁工具可用完） & ignoreLowDurability 开关
   const botLowDur = {
+    registry: md121,
+    entity: { position: { x: 0, y: 64, z: 0 }, onGround: true, isInWater: false },
+    inventory: {
+      items: () => [
+        {
+          name: 'diamond_pickaxe',
+          type: md121.itemsByName.diamond_pickaxe.id,
+          count: 1,
+          slot: 36,
+          durabilityUsed: 1558,
+          maxDurability: 1561,
+        },
+      ],
+      slots: [],
+    },
+  };
+  const diaOre = makeBlock121('diamond_ore');
+  const lowBlocked = mining.profileFor(botLowDur, diaOre);
+  assert.equal(lowBlocked.canHarvest, false);
+  assert.equal(lowBlocked.blockedReason, 'protected_low_durability');
+
+  const lowIgnored = mining.profileFor(botLowDur, diaOre, { ignoreLowDurability: true });
+  assert.equal(lowIgnored.canHarvest, true);
+  assert.equal(lowIgnored.bestItemName, 'diamond_pickaxe');
+
+  const botLowIron = {
     registry: md121,
     entity: { position: { x: 0, y: 64, z: 0 }, onGround: true, isInWater: false },
     inventory: {
@@ -508,14 +545,9 @@ await test('4. ToolMiningAdapter.profileFor：避开 1.21.1 incorrect_for 陷阱
       slots: [],
     },
   };
-  const diaOre = makeBlock121('diamond_ore');
-  const lowBlocked = mining.profileFor(botLowDur, diaOre);
-  assert.equal(lowBlocked.canHarvest, false);
-  assert.equal(lowBlocked.blockedReason, 'protected_low_durability');
-
-  const lowIgnored = mining.profileFor(botLowDur, diaOre, { ignoreLowDurability: true });
-  assert.equal(lowIgnored.canHarvest, true);
-  assert.equal(lowIgnored.bestItemName, 'iron_pickaxe');
+  const ironUsedUp = mining.profileFor(botLowIron, diaOre);
+  assert.equal(ironUsedUp.canHarvest, true);
+  assert.equal(ironUsedUp.bestItemName, 'iron_pickaxe');
 
   // 4d. preferSilkTouch 优先选中带精准采集的镐
   const silkPick = Item121.fromNotch({

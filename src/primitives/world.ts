@@ -16,6 +16,7 @@ import {
   HOSTILE_MOB_NAMES,
   classifyMcEntity,
   isProtectedAllyOrPetEntity,
+  syncBotQuickBarSlotToServer,
 } from '../connection/bot-session.js';
 import {
   EMERGENCY_EDIBLE_FOODS,
@@ -456,6 +457,12 @@ export interface McBotLike {
   /** 交互激活指定方块（开关门、栅栏门、活板门、按钮、拉杆等）。 */
   activateBlock?(block: unknown, direction?: Vec3Like, cursorPos?: Vec3Like): Promise<void>;
 
+  /** 右键交互指定生物/实体（驯服、喂食繁殖、坐立切换、剪毛、命名牌等）。 */
+  activateEntity?(entity: unknown): Promise<void>;
+
+  /** 对指定实体使用当前手持物品（mineflayer entities 插件原生兜底）。 */
+  useOn?(entity: unknown): void;
+
   /** 向指定告示牌方块写入正面或背面文字（最多 4 行、每行最多 45 字符）。 */
   updateSign?(block: unknown, text: string, back?: boolean): Promise<void> | void;
 
@@ -470,6 +477,21 @@ export interface McBotLike {
 
   /** 是否处于睡眠中。 */
   readonly isSleeping?: boolean;
+
+  /** 当前所乘载具实体（小船、矿车、马等；未乘载具为 null）。 */
+  readonly vehicle?: unknown | null;
+
+  /** 登上/骑乘载具实体（小船、矿车、马等）。 */
+  mount?(entity: unknown): void;
+
+  /** 离开当前所乘载具。 */
+  dismount?(): void;
+
+  /** 控制载具转向与前进（`left`: -1..1, `forward`: -1..1）。 */
+  moveVehicle?(left: number, forward: number): void;
+
+  /** 使用手中钓鱼竿抛竿并在鱼咬钩时自动收竿（Mineflayer `fishing` 插件）。 */
+  fish?(): Promise<void>;
 
   /** 世界是否正在下雨/雷暴。 */
   readonly isRaining?: boolean;
@@ -1203,8 +1225,73 @@ export interface IndoorStatusDiagnosis {
   readonly summaryCn: string;
 }
 
-const INDOOR_BFS_MAX_RADIUS = 8;
-const INDOOR_BFS_MAX_CELLS = 96;
+const INDOOR_NATURAL_TERRAIN_BLOCKS: ReadonlySet<string> = new Set([
+  'stone',
+  'deepslate',
+  'granite',
+  'diorite',
+  'andesite',
+  'tuff',
+  'calcite',
+  'dripstone_block',
+  'dirt',
+  'coarse_dirt',
+  'rooted_dirt',
+  'grass_block',
+  'podzol',
+  'mycelium',
+  'mud',
+  'clay',
+  'sand',
+  'red_sand',
+  'gravel',
+  'sandstone',
+  'red_sandstone',
+  'netherrack',
+  'blackstone',
+  'basalt',
+  'end_stone',
+]);
+
+function isBuiltRoomMarkerBlock(name: string): boolean {
+  if (name === '') return false;
+  if (
+    name === 'glass' ||
+    name === 'glass_pane' ||
+    name === 'iron_bars' ||
+    name === 'crafting_table' ||
+    name === 'furnace' ||
+    name === 'blast_furnace' ||
+    name === 'smoker' ||
+    name === 'chest' ||
+    name === 'trapped_chest' ||
+    name === 'barrel' ||
+    name === 'lantern' ||
+    name === 'soul_lantern' ||
+    name === 'torch' ||
+    name === 'wall_torch' ||
+    name === 'smooth_stone'
+  ) {
+    return true;
+  }
+  return (
+    name.endsWith('_planks') ||
+    name.endsWith('_bricks') ||
+    name.endsWith('_door') ||
+    name.endsWith('_bed') ||
+    name.endsWith('_stairs') ||
+    name.endsWith('_slab') ||
+    name.endsWith('_stained_glass') ||
+    name.endsWith('_stained_glass_pane') ||
+    name.endsWith('_carpet') ||
+    name.endsWith('_concrete') ||
+    name.endsWith('_terracotta') ||
+    (name.startsWith('stripped_') && (name.endsWith('_log') || name.endsWith('_wood')))
+  );
+}
+
+const INDOOR_BFS_MAX_RADIUS = 14;
+const INDOOR_BFS_MAX_CELLS = 280;
 
 function isLeafOverheadName(name: string): boolean {
   return (
@@ -1336,7 +1423,10 @@ export function diagnoseIndoorStatus(
     const openDoorMap = new Map<string, BlockPos>();
     const openGapMap = new Map<string, IndoorOpenGap>();
     const closedDoorKeys = new Set<string>();
+    const wallBarrierKeys = new Set<string>();
     const breachDirSet = new Set<string>();
+    let builtWallCount = 0;
+    let naturalWallCount = 0;
     let escapedToSky = false;
     let escapedRadius = false;
     let head = 0;
@@ -1368,21 +1458,38 @@ export function diagnoseIndoorStatus(
         if (doorBlk !== null) {
           if (!isOpenDoorOrGateBlock(doorBlk)) {
             closedDoorKeys.add(nKey);
+            wallBarrierKeys.add(nKey);
             edgeKind = 'closed_door';
           } else if (treatOpenDoorsAsClosed) {
             closedDoorKeys.add(nKey);
+            wallBarrierKeys.add(nKey);
             edgeKind = 'closed_door';
           } else {
             openDoorMap.set(nKey, { x: nx, y: by, z: nz });
             edgeKind = 'open_door';
           }
         } else if (isIndoorWallBarrier(footBlk) && isIndoorWallBarrier(headBlk)) {
+          wallBarrierKeys.add(nKey);
           edgeKind = 'wall';
+          const fn = normalizeMcBlockName(footBlk?.name);
+          const hn = normalizeMcBlockName(headBlk?.name);
+          if (isBuiltRoomMarkerBlock(fn) || isBuiltRoomMarkerBlock(hn)) {
+            builtWallCount += 1;
+          } else if (INDOOR_NATURAL_TERRAIN_BLOCKS.has(fn) && INDOOR_NATURAL_TERRAIN_BLOCKS.has(hn)) {
+            naturalWallCount += 1;
+          }
         } else if (
           isIndoorWallBarrier(footBlk) &&
           isIndoorWallBarrier(safeBlockAt(bot, { x: nx, y: by + 2, z: nz }))
         ) {
+          wallBarrierKeys.add(nKey);
           edgeKind = 'window_slit';
+          const fn = normalizeMcBlockName(footBlk?.name);
+          if (isBuiltRoomMarkerBlock(fn)) {
+            builtWallCount += 1;
+          } else if (INDOOR_NATURAL_TERRAIN_BLOCKS.has(fn)) {
+            naturalWallCount += 1;
+          }
         } else {
           edgeKind = 'open';
         }
@@ -1430,9 +1537,8 @@ export function diagnoseIndoorStatus(
           Math.abs(nz - bz) > INDOOR_BFS_MAX_RADIUS ||
           visited.size >= INDOOR_BFS_MAX_CELLS
         ) {
+          // 仅触达有界扫描半径边界（仍位于屋顶/地下空间内），严禁伪报成「露天缺口坐标」诱导在房间中央砌墙
           escapedRadius = true;
-          breachDirSet.add(dirLabel);
-          recordOpenGap();
           continue;
         }
 
@@ -1449,6 +1555,7 @@ export function diagnoseIndoorStatus(
       }
     }
 
+    const totalSkyGapCount = openGapMap.size;
     const openGaps = Array.from(openGapMap.values())
       .sort(
         (a, b) =>
@@ -1463,6 +1570,10 @@ export function diagnoseIndoorStatus(
       escapedRadius,
       openDoors: Array.from(openDoorMap.values()),
       openGaps,
+      totalSkyGapCount,
+      wallBarrierCount: wallBarrierKeys.size,
+      builtWallCount,
+      naturalWallCount,
       closedDoorCount: closedDoorKeys.size,
       breachDirections: Array.from(breachDirSet),
       interiorCellCount: visited.size,
@@ -1471,6 +1582,24 @@ export function diagnoseIndoorStatus(
 
   const pass1 = runBfs(false);
   if (!pass1.escapedToSky && !pass1.escapedRadius) {
+    const roofNorm = normalizeMcBlockName(originRoof.blockName);
+    const isNaturalCavern =
+      pass1.closedDoorCount === 0 &&
+      pass1.builtWallCount === 0 &&
+      INDOOR_NATURAL_TERRAIN_BLOCKS.has(roofNorm) &&
+      pass1.naturalWallCount >= Math.max(1, Math.ceil(pass1.wallBarrierCount * 0.6));
+    const isTinyDoorlessShaft =
+      pass1.closedDoorCount === 0 &&
+      pass1.builtWallCount === 0 &&
+      pass1.interiorCellCount <= 3;
+    const enclosedSummaryCn =
+      pass1.closedDoorCount > 0
+        ? '封闭室内（有屋顶、门已关、四周封闭）'
+        : isNaturalCavern
+          ? '封闭岩洞/矿道（天然岩土四周封闭、无门，非人工房屋）'
+          : isTinyDoorlessShaft
+            ? `封闭狭小空间/竖井（四周封闭、无门，约${pass1.interiorCellCount}格，非正常房间）`
+            : '封闭室内（有屋顶、四周封闭）';
     return {
       status: 'enclosed_indoors',
       inEnclosedRoom: true,
@@ -1481,16 +1610,13 @@ export function diagnoseIndoorStatus(
       closedDoorCount: pass1.closedDoorCount,
       breachDirections: [],
       interiorCellCount: pass1.interiorCellCount,
-      summaryCn:
-        pass1.closedDoorCount > 0
-          ? '封闭室内（有屋顶、门已关、四周封闭）'
-          : '封闭室内（有屋顶、四周封闭）',
+      summaryCn: enclosedSummaryCn,
     };
   }
 
   if (pass1.openDoors.length > 0) {
     const pass2 = runBfs(true);
-    if (!pass2.escapedToSky && !pass2.escapedRadius) {
+    if (!pass2.escapedToSky) {
       const doorDesc = pass1.openDoors
         .slice(0, 2)
         .map((d) => `${compassDir8Cn(d.x - bx, d.z - bz)}侧门 (${d.x},${d.y},${d.z})`)
@@ -1505,12 +1631,51 @@ export function diagnoseIndoorStatus(
         closedDoorCount: pass1.closedDoorCount,
         breachDirections: pass1.breachDirections,
         interiorCellCount: pass2.interiorCellCount,
-        summaryCn: `室内但门未关（${doorDesc}敞开）`,
+        summaryCn: pass2.escapedRadius
+          ? `室内但门未关（${doorDesc}敞开；关门后检测范围内全有屋顶遮挡）`
+          : `室内但门未关（${doorDesc}敞开）`,
       };
     }
   }
 
+  if (!pass1.escapedToSky && pass1.escapedRadius) {
+    return {
+      status: 'not_enclosed',
+      inEnclosedRoom: false,
+      overheadKind: 'solid_roof',
+      ceilingBlock: originRoof.blockName,
+      openDoors: pass1.openDoors,
+      openGaps: [],
+      closedDoorCount: pass1.closedDoorCount,
+      breachDirections: [],
+      interiorCellCount: pass1.interiorCellCount,
+      summaryCn:
+        '大型有顶室内/深矿道（14 格检测范围内全有屋顶遮挡且未发现露天缺口，无需在室内砌墙封堵）',
+    };
+  }
+
   const dirsText = pass1.breachDirections.length > 0 ? pass1.breachDirections.slice(0, 4).join('/') : '周边';
+  const isSmallRepairableBreach =
+    pass1.totalSkyGapCount >= 1 &&
+    pass1.totalSkyGapCount <= 3 &&
+    pass1.breachDirections.length <= 2 &&
+    pass1.wallBarrierCount >= Math.max(3, pass1.totalSkyGapCount * 2);
+
+  if (!isSmallRepairableBreach) {
+    return {
+      status: 'not_enclosed',
+      inEnclosedRoom: false,
+      overheadKind: 'solid_roof',
+      ceilingBlock: originRoof.blockName,
+      openDoors: pass1.openDoors,
+      openGaps: [],
+      closedDoorCount: pass1.closedDoorCount,
+      breachDirections: pass1.breachDirections,
+      interiorCellCount: pass1.interiorCellCount,
+      summaryCn: `半遮蔽屋檐/露天敞口（头顶有遮挡，${dirsText}方向大片敞开直通屋外，非封闭房间）`,
+    };
+  }
+
   const gapsText =
     pass1.openGaps.length > 0
       ? `；缺口坐标：${pass1.openGaps
@@ -2073,12 +2238,32 @@ function isNonOccludingDigCell(blk: McBlockView | null): boolean {
   );
 }
 
-function hasDigLineOfSight(
+const TREE_CANOPY_FOLIAGE_EXACT = new Set([
+  'azalea',
+  'flowering_azalea',
+  'mangrove_roots',
+  'vine',
+  'moss_carpet',
+  'hanging_roots',
+  'leaf_litter',
+]);
+
+/** 是否为自然树冠遮挡叶片/藤蔓类方块（仅用于砍树通视线与树下垫脚清顶）。 */
+export function isTreeCanopyFoliageName(rawName: string | null | undefined): boolean {
+  const n = normalizeMcBlockName(rawName);
+  if (n === '') return false;
+  return n.endsWith('_leaves') || TREE_CANOPY_FOLIAGE_EXACT.has(n);
+}
+
+/**
+ * 检查从眼位到目标方块的挖掘视线；若畅通返回 `null`，若所有可达面均被遮挡则返回首个遮挡方块坐标与名称。
+ */
+export function findDigOccludingBlock(
   bot: McBotLike,
   self: BlockPos,
   pos: BlockPos,
   targetBlock: McBlockView,
-): boolean {
+): { readonly pos: BlockPos; readonly name: string } | null {
   const feetCellX = Math.floor(self.x);
   const feetCellY = Math.floor(self.y);
   const feetCellZ = Math.floor(self.z);
@@ -2089,20 +2274,24 @@ function hasDigLineOfSight(
   const eyeCellY = Math.floor(eyeY);
   const eyeCellZ = Math.floor(eyeZ);
 
-  if (pos.x === feetCellX && pos.y === feetCellY && pos.z === feetCellZ) return true;
-  if (pos.x === eyeCellX && pos.y === eyeCellY && pos.z === eyeCellZ) return true;
+  if (pos.x === feetCellX && pos.y === feetCellY && pos.z === feetCellZ) return null;
+  if (pos.x === eyeCellX && pos.y === eyeCellY && pos.z === eyeCellZ) return null;
 
   // Constant mock compatibility: if bot.blockAt returns the exact same block reference everywhere, allow it.
   if (bot.blockAt(toVec3(bot, { x: eyeCellX, y: eyeCellY, z: eyeCellZ })) === targetBlock) {
-    return true;
+    return null;
   }
 
-  const rayTo = (tx: number, ty: number, tz: number): boolean => {
+  const rayHit = (
+    tx: number,
+    ty: number,
+    tz: number,
+  ): { readonly pos: BlockPos; readonly name: string } | null => {
     const dx = tx - eyeX;
     const dy = ty - eyeY;
     const dz = tz - eyeZ;
     const dist = Math.hypot(dx, dy, dz);
-    if (dist <= 0.05) return true;
+    if (dist <= 0.05) return null;
     const step = 0.25;
     let lastCx = eyeCellX;
     let lastCy = eyeCellY;
@@ -2112,21 +2301,30 @@ function hasDigLineOfSight(
       const cx = Math.floor(eyeX + dx * ratio);
       const cy = Math.floor(eyeY + dy * ratio);
       const cz = Math.floor(eyeZ + dz * ratio);
-      if (cx === pos.x && cy === pos.y && cz === pos.z) return true;
+      if (cx === pos.x && cy === pos.y && cz === pos.z) return null;
       if (cx === lastCx && cy === lastCy && cz === lastCz) continue;
       lastCx = cx;
       lastCy = cy;
       lastCz = cz;
       if (cx === eyeCellX && cy === eyeCellY && cz === eyeCellZ) continue;
       const mid = bot.blockAt(toVec3(bot, { x: cx, y: cy, z: cz }));
-      if (!isNonOccludingDigCell(mid)) return false;
+      if (!isNonOccludingDigCell(mid)) {
+        return {
+          pos: { x: cx, y: cy, z: cz },
+          name: mid ? normalizeMcBlockName(mid.name) : '',
+        };
+      }
     }
-    return true;
+    return null;
   };
 
-  if (rayTo(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)) {
-    return true;
+  const centerHit = rayHit(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
+  if (centerHit === null) {
+    return null;
   }
+
+  let bestLeafHit: { readonly pos: BlockPos; readonly name: string } | null =
+    isTreeCanopyFoliageName(centerHit.name) ? centerHit : null;
 
   const faces: readonly [number, number, number][] = [
     [1, 0, 0],
@@ -2139,11 +2337,19 @@ function hasDigLineOfSight(
   for (const [ox, oy, oz] of faces) {
     const nb = bot.blockAt(toVec3(bot, { x: pos.x + ox, y: pos.y + oy, z: pos.z + oz }));
     if (!isNonOccludingDigCell(nb)) continue;
-    if (rayTo(pos.x + 0.5 + ox * 0.48, pos.y + 0.5 + oy * 0.48, pos.z + 0.5 + oz * 0.48)) {
-      return true;
+    const faceHit = rayHit(
+      pos.x + 0.5 + ox * 0.48,
+      pos.y + 0.5 + oy * 0.48,
+      pos.z + 0.5 + oz * 0.48,
+    );
+    if (faceHit === null) {
+      return null;
+    }
+    if (bestLeafHit === null && isTreeCanopyFoliageName(faceHit.name)) {
+      bestLeafHit = faceHit;
     }
   }
-  return false;
+  return bestLeafHit ?? centerHit;
 }
 
 /** 仅当方块为静态水（1.21 `level === 0` 或旧版 `metadata === 0` 或无状态字段）时返回 true；明确排除 `flowing_water` 与流水。 */
@@ -2202,7 +2408,12 @@ export function resolveDigTarget(
   input: Json,
 ):
   | { readonly ok: true; readonly pos: BlockPos; readonly block: McBlockView }
-  | { readonly ok: false; readonly reason: string } {
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly occludingPos?: BlockPos;
+      readonly occludingBlockName?: string;
+    } {
   const p =
     input !== null && typeof input === 'object' && !Array.isArray(input)
       ? (input as Record<string, Json>)
@@ -2227,8 +2438,16 @@ export function resolveDigTarget(
       self.z - (pos.z + 0.5),
     );
     if (d > 5.2) return { ok: false, reason: `目标太远，手够不到：${d.toFixed(1)}` };
-    if (!hasDigLineOfSight(bot, self, pos, block)) {
-      return { ok: false, reason: 'line_of_sight_blocked' };
+    if (p['allowOccluded'] !== true) {
+      const occluder = findDigOccludingBlock(bot, self, pos, block);
+      if (occluder !== null) {
+        return {
+          ok: false,
+          reason: 'line_of_sight_blocked',
+          occludingPos: occluder.pos,
+          occludingBlockName: occluder.name,
+        };
+      }
     }
   }
 
@@ -2303,6 +2522,56 @@ export function digBlock(
     const afterLook = ctx.checkAlive();
     if (!afterLook.ok) {
       return interrupted(afterLook.reason);
+    }
+
+    // 陆地刚落脚/踩台阶瞬间可能短暂 onGround=false（触发 5x 滞空惩罚），最多等 250ms 等着地稳定
+    const digEnt = bot.entity;
+    const isDryLandAirborne =
+      digEnt !== undefined &&
+      digEnt !== null &&
+      Reflect.get(digEnt, 'onGround') === false &&
+      Reflect.get(bot as object, 'isInWater') !== true &&
+      Reflect.get(digEnt, 'isInWater') !== true &&
+      Reflect.get(bot as object, 'vehicle') == null &&
+      (!Number.isFinite(ctx.remainingMs) || ctx.remainingMs > 600);
+    if (isDryLandAirborne && digEnt.position !== undefined) {
+      const feetPos = {
+        x: Math.floor(digEnt.position.x),
+        y: Math.floor(digEnt.position.y),
+        z: Math.floor(digEnt.position.z),
+      };
+      const feetName = normalizeMcBlockName(bot.blockAt(toVec3(bot, feetPos))?.name);
+      const isNonGroundMedium =
+        feetName === 'water' ||
+        feetName === 'flowing_water' ||
+        feetName === 'lava' ||
+        feetName === 'flowing_lava' ||
+        feetName === 'ladder' ||
+        feetName === 'vine' ||
+        feetName === 'scaffolding' ||
+        feetName === 'weeping_vines' ||
+        feetName === 'twisting_vines';
+      if (!isNonGroundMedium) {
+        const settleDeadline = Date.now() + 250;
+        while (Date.now() < settleDeadline) {
+          if (Reflect.get(digEnt, 'onGround') !== false) break;
+          if (!ctx.checkAlive().ok || ctx.signal?.aborted) break;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 50);
+          });
+        }
+        const afterSettle = ctx.checkAlive();
+        if (!afterSettle.ok) {
+          return interrupted(afterSettle.reason);
+        }
+        if (ctx.signal?.aborted) {
+          const reason =
+            typeof ctx.signal.reason === 'string' && ctx.signal.reason.trim() !== ''
+              ? ctx.signal.reason
+              : 'interrupted';
+          return interrupted(reason);
+        }
+      }
     }
 
     const digBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 35_000) : 12_000;
@@ -2568,15 +2837,45 @@ function isTrapdoorBlockName(rawName: string): boolean {
   return rawName === 'trapdoor' || rawName === 'trap_door' || rawName.endsWith('_trapdoor');
 }
 
+const PLACED_ITEM_TO_BLOCKS: Readonly<Record<string, readonly string[]>> = {
+  torch: ['torch', 'wall_torch'],
+  soul_torch: ['soul_torch', 'soul_wall_torch'],
+  redstone_torch: ['redstone_torch', 'redstone_wall_torch'],
+  redstone: ['redstone_wire'],
+  string: ['tripwire'],
+  wheat_seeds: ['wheat'],
+  beetroot_seeds: ['beetroots'],
+  melon_seeds: ['melon_stem'],
+  pumpkin_seeds: ['pumpkin_stem'],
+  torchflower_seeds: ['torchflower_crop'],
+  pitcher_pod: ['pitcher_crop'],
+  carrot: ['carrots'],
+  potato: ['potatoes'],
+  cocoa_beans: ['cocoa'],
+  sweet_berries: ['sweet_berry_bush'],
+  glow_berries: ['cave_vines', 'cave_vines_plant'],
+  bamboo: ['bamboo', 'bamboo_sapling'],
+  kelp: ['kelp', 'kelp_plant'],
+  water_bucket: ['water', 'flowing_water'],
+  lava_bucket: ['lava', 'flowing_lava'],
+  powder_snow_bucket: ['powder_snow'],
+  flint_and_steel: ['fire', 'soul_fire'],
+  fire_charge: ['fire', 'soul_fire'],
+};
+
 function isPlacedBlockMatch(snapshotName: string | null, afterName: string | null | undefined): boolean {
   if (snapshotName === null || afterName === undefined || afterName === null) return false;
   const want = normalizeMcBlockName(snapshotName);
   const got = normalizeMcBlockName(afterName);
   if (want === got) return true;
-  if (want === 'torch' && got === 'wall_torch') return true;
-  if (want === 'soul_torch' && got === 'soul_wall_torch') return true;
+  const mapped = PLACED_ITEM_TO_BLOCKS[want];
+  if (mapped !== undefined && mapped.includes(got)) return true;
   if (want.endsWith('_sign') && got === `${want.slice(0, -'_sign'.length)}_wall_sign`) return true;
   if (want.endsWith('_hanging_sign') && got === `${want.slice(0, -'_hanging_sign'.length)}_wall_hanging_sign`) return true;
+  if (want.endsWith('_banner') && got === `${want.slice(0, -'_banner'.length)}_wall_banner`) return true;
+  if (want.endsWith('_head') && got === `${want.slice(0, -'_head'.length)}_wall_head`) return true;
+  if (want.endsWith('_skull') && got === `${want.slice(0, -'_skull'.length)}_wall_skull`) return true;
+  if (want.endsWith('_coral_fan') && got === `${want.slice(0, -'_coral_fan'.length)}_coral_wall_fan`) return true;
   return false;
 }
 
@@ -2598,10 +2897,25 @@ function parsePlaceFacing(raw: Json | undefined): BlockSixFacing | null {
   return null;
 }
 
+type PlaceSupportSide = 'below' | 'above' | 'north' | 'south' | 'east' | 'west';
+
 function parsePlaceHalf(raw: Json | undefined): BlockHalf | null {
   if (typeof raw !== 'string') return null;
   const h = raw.trim().toLowerCase();
-  if (h === 'top' || h === 'bottom') return h;
+  if (h === 'top' || h === 'upper' || h === '上' || h === '上半' || h === '上半砖' || h === '上半块') return 'top';
+  if (h === 'bottom' || h === 'lower' || h === '下' || h === '下半' || h === '下半砖' || h === '下半块') return 'bottom';
+  return null;
+}
+
+function parsePlaceSupportSide(raw: Json | undefined): PlaceSupportSide | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (s === 'below' || s === 'down' || s === 'bottom' || s === '下') return 'below';
+  if (s === 'above' || s === 'up' || s === 'top' || s === '上') return 'above';
+  if (s === 'north' || s === 'n' || s === '北') return 'north';
+  if (s === 'south' || s === 's' || s === '南') return 'south';
+  if (s === 'east' || s === 'e' || s === '东') return 'east';
+  if (s === 'west' || s === 'w' || s === '西') return 'west';
   return null;
 }
 
@@ -2674,7 +2988,7 @@ export function resolvePlacementLook(
   return { yaw: Math.atan2(-(-fx), -(-fz)), pitch: 0 };
 }
 
-const ACTUAL_PROP_KEYS = ['facing', 'axis', 'half', 'type', 'face', 'hanging'] as const;
+const ACTUAL_PROP_KEYS = ['facing', 'axis', 'half', 'part', 'type', 'face', 'hanging'] as const;
 
 function extractCompactActualProperties(
   block: McBlockView | null | undefined,
@@ -2718,6 +3032,7 @@ export function placeBlock(
     const half = parsePlaceHalf(p['half']);
     const axis = parsePlaceAxis(p['axis']);
     const face = parsePlaceFace(p['face']);
+    const supportSide = parsePlaceSupportSide(p['supportSide'] ?? p['against']);
 
     const self = bot.entity?.position;
     if (self !== undefined) {
@@ -2745,22 +3060,74 @@ export function placeBlock(
     const beforeIsLava = beforeBlockClean === 'lava' || beforeBlockClean === 'flowing_lava';
 
     // 真实玩家碰撞箱 AABB 相交检测（prismarine-physics: playerHalfWidth=0.3, playerHeight=1.8）
-    const overlapsPlayerBody = (bpos: BlockPos): boolean => {
-      if (self === undefined) return false;
+    const overlapsBodyAt = (
+      body: { readonly x: number; readonly y: number; readonly z: number },
+      bpos: BlockPos,
+    ): boolean => {
       const HALF_W = 0.3;
       const HEIGHT = 1.8;
       return (
-        self.x - HALF_W < bpos.x + 1 &&
-        self.x + HALF_W > bpos.x &&
-        self.y < bpos.y + 1 &&
-        self.y + HEIGHT > bpos.y &&
-        self.z - HALF_W < bpos.z + 1 &&
-        self.z + HALF_W > bpos.z
+        body.x - HALF_W < bpos.x + 1 &&
+        body.x + HALF_W > bpos.x &&
+        body.y < bpos.y + 1 &&
+        body.y + HEIGHT > bpos.y &&
+        body.z - HALF_W < bpos.z + 1 &&
+        body.z + HALF_W > bpos.z
       );
+    };
+    const overlapsPlayerBody = (bpos: BlockPos): boolean =>
+      self !== undefined && overlapsBodyAt(self, bpos);
+
+    // 仅检测其他活体玩家是否正踩在「本次待放的具体实心方块格」内（站在蓝图内其余空位绝不触发）
+    const findOtherPlayerOverlappingBlock = (bpos: BlockPos): string | null => {
+      const entities = bot.entities;
+      if (!entities || typeof entities !== 'object') return null;
+      const selfId = readWorldEntityProp(bot.entity, 'id');
+      const selfUser =
+        typeof readWorldEntityProp(bot, 'username') === 'string'
+          ? String(readWorldEntityProp(bot, 'username')).trim().toLowerCase()
+          : '';
+      const playersMap = readWorldEntityProp(bot, 'players');
+      for (const rawEnt of Object.values(entities)) {
+        if (!rawEnt || typeof rawEnt !== 'object') continue;
+        const eid = readWorldEntityProp(rawEnt, 'id');
+        if (selfId !== undefined && eid === selfId) continue;
+        const entType = String(readWorldEntityProp(rawEnt, 'type') ?? '').toLowerCase();
+        const unameRaw = readWorldEntityProp(rawEnt, 'username');
+        const uname = typeof unameRaw === 'string' ? unameRaw.trim() : '';
+        if (entType !== 'player' && uname === '') continue;
+        if (selfUser !== '' && uname.toLowerCase() === selfUser) continue;
+        // 旁观模式玩家无实体碰撞箱，不阻挡方块放置
+        if (uname !== '' && playersMap && typeof playersMap === 'object') {
+          const pInfo = readWorldEntityProp(playersMap, uname);
+          const gm = readWorldEntityProp(pInfo, 'gamemode');
+          if (gm === 3 || gm === 'spectator') continue;
+        }
+        const epos = readWorldEntityProp(rawEnt, 'position');
+        if (!epos || typeof epos !== 'object') continue;
+        const ex = Number(readWorldEntityProp(epos, 'x'));
+        const ey = Number(readWorldEntityProp(epos, 'y'));
+        const ez = Number(readWorldEntityProp(epos, 'z'));
+        if (!Number.isFinite(ex) || !Number.isFinite(ey) || !Number.isFinite(ez)) continue;
+        if (overlapsBodyAt({ x: ex, y: ey, z: ez }, bpos)) {
+          return uname !== '' ? uname : 'player';
+        }
+      }
+      return null;
     };
 
     if (!isPassableNonSolidPlacementItem(heldClean) && overlapsPlayerBody(pos)) {
       return failure(`目标位置会将自己封住（${pos.x},${pos.y},${pos.z}）`);
+    }
+    if (!isPassableNonSolidPlacementItem(heldClean)) {
+      const blockingPlayer = findOtherPlayerOverlappingBlock(pos);
+      if (blockingPlayer !== null) {
+        return failure('other_player_in_way', {
+          playerName: blockingPlayer,
+          position: { x: pos.x, y: pos.y, z: pos.z },
+          detail: `玩家 ${blockingPlayer} 正站在待放方块格 (${pos.x},${pos.y},${pos.z}) 上，暂跳过该格（对方站在蓝图内其余空地/室内完全不影响施工，无需另找地方或重画蓝图）`,
+        });
+      }
     }
     if (
       beforeIsFluid &&
@@ -2795,6 +3162,14 @@ export function placeBlock(
       if (overlapsPlayerBody(headPos)) {
         return failure(`床头位置会将自己封住（${headPos.x},${headPos.y},${headPos.z}）`);
       }
+      const headBlockingPlayer = findOtherPlayerOverlappingBlock(headPos);
+      if (headBlockingPlayer !== null) {
+        return failure('other_player_in_way', {
+          playerName: headBlockingPlayer,
+          position: { x: headPos.x, y: headPos.y, z: headPos.z },
+          detail: `玩家 ${headBlockingPlayer} 正站在床头格 (${headPos.x},${headPos.y},${headPos.z}) 上，暂跳过该格（无需另找地方或重画蓝图）`,
+        });
+      }
     }
 
     const supRes = findPlacementSupportInternal(bot, pos, {
@@ -2804,6 +3179,7 @@ export function placeBlock(
       half,
       facing,
       face,
+      supportSide,
     });
     if (!supRes.ok) {
       return failure(
@@ -2812,175 +3188,244 @@ export function placeBlock(
           : `${supRes.failCode}: ${supRes.reason}`,
       );
     }
-    const support = supRes.support;
 
-    const refBeforeBlock = bot.blockAt(toVec3(bot, support.refPos));
-    const refBeforeName =
-      refBeforeBlock !== null ? normalizeMcBlockName(refBeforeBlock.name) : '';
+    const candidates = supRes.candidates.slice(0, 3);
     const snapshotName = held.name;
-    const detectMisplacedAtSupport = (): {
-      readonly misplacedPosition: BlockPos;
-      readonly misplacedBlock: string;
-    } | null => {
-      if (snapshotName === null) return null;
-      const refAfter = bot.blockAt(toVec3(bot, support.refPos));
-      if (refAfter === null) return null;
-      const refAfterNorm = normalizeMcBlockName(refAfter.name);
-      if (refAfterNorm === refBeforeName) return null;
-      if (!isPlacedBlockMatch(snapshotName, refAfter.name)) return null;
-      return {
-        misplacedPosition: {
-          x: support.refPos.x,
-          y: support.refPos.y,
-          z: support.refPos.z,
-        },
-        misplacedBlock: refAfter.name,
-      };
-    };
-
-    const lookTarget = facing !== null ? resolvePlacementLook(held.name, facing, support.faceVector) : null;
-    if (lookTarget !== null && typeof bot.look === 'function') {
-      await bot.look(lookTarget.yaw, lookTarget.pitch, true).catch(() => {});
-      if (typeof bot.waitForTicks === 'function') {
-        await bot.waitForTicks(1).catch(() => {});
-      }
-      const afterDirLook = ctx.checkAlive();
-      if (!afterDirLook.ok) return interrupted(afterDirLook.reason);
-    }
-
     const effectiveHalf =
       half !== null && classifyHalfCompareMode(held.name) !== 'door_ignore_half' ? half : null;
-    const placeBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 10_000) : 10_000;
-    const useOptionsPlace =
-      (lookTarget !== null || effectiveHalf !== null) && typeof bot._placeBlockWithOptions === 'function';
-    const needSneakForInteractive =
-      refBeforeBlock !== null &&
-      isInteractiveSupportBlock(refBeforeBlock) &&
-      typeof bot.setControlState === 'function';
-    if (needSneakForInteractive) {
-      try {
-        bot.setControlState!('sneak', true);
-      } catch {
-        /* ignore */
-      }
-    }
-    let placeRes: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
-    try {
-      placeRes = await runWithTimeoutAndAbort(
-        () =>
-          useOptionsPlace
-            ? bot._placeBlockWithOptions!(support.referenceBlock, support.faceVector, {
-                swingArm: 'right',
-                ...(lookTarget !== null ? { forceLook: 'ignore' as const } : {}),
-                ...(effectiveHalf !== null ? { half: effectiveHalf } : {}),
-              })
-            : bot.placeBlock(support.referenceBlock, support.faceVector),
-        placeBudgetMs,
-        ctx,
-      );
-    } finally {
-      if (needSneakForInteractive) {
-        try {
-          bot.setControlState!('sneak', false);
-        } catch {
-          /* ignore */
-        }
-      }
-    }
     const isStillUnchangedCover = (afterName: string): boolean =>
       beforeIsReplaceableCover &&
       normalizeMcBlockName(afterName) === beforeBlockClean &&
       (snapshotName === null || !isPlacedBlockMatch(snapshotName, afterName));
+    const beforeReplaceable = beforeIsAir || beforeIsFluid || beforeIsReplaceableCover;
+    const isStillReplaceable = (name: string): boolean =>
+      isAirBlockName(name) || isReplaceableFluidBlockName(name) || isStillUnchangedCover(name);
 
-    if (!placeRes.ok) {
-      if (placeRes.kind === 'interrupted') {
-        return interrupted(placeRes.reason);
-      }
-      const afterErr = bot.blockAt(toVec3(bot, pos));
-      if (afterErr === null) {
-        return outcomeUnknown(placeRes.kind === 'timeout' ? '放置超时且区块卸载' : '放置抛错且区块卸载');
+    let lastFailure: PrimitiveResult | null = null;
+    for (let candIdx = 0; candIdx < candidates.length; candIdx += 1) {
+      const support = candidates[candIdx]!;
+      const hasMoreCandidates = candIdx + 1 < candidates.length;
+
+      const refBeforeBlock = bot.blockAt(toVec3(bot, support.refPos));
+      const refBeforeName =
+        refBeforeBlock !== null ? normalizeMcBlockName(refBeforeBlock.name) : '';
+      const detectMisplacedAtSupport = (): {
+        readonly misplacedPosition: BlockPos;
+        readonly misplacedBlock: string;
+      } | null => {
+        if (snapshotName === null) return null;
+        const refAfter = bot.blockAt(toVec3(bot, support.refPos));
+        if (refAfter === null) return null;
+        const refAfterNorm = normalizeMcBlockName(refAfter.name);
+        if (refAfterNorm === refBeforeName) return null;
+        if (!isPlacedBlockMatch(snapshotName, refAfter.name)) return null;
+        return {
+          misplacedPosition: {
+            x: support.refPos.x,
+            y: support.refPos.y,
+            z: support.refPos.z,
+          },
+          misplacedBlock: refAfter.name,
+        };
+      };
+
+      const lookTarget = facing !== null ? resolvePlacementLook(held.name, facing, support.faceVector) : null;
+      if (lookTarget !== null && typeof bot.look === 'function') {
+        await bot.look(lookTarget.yaw, lookTarget.pitch, true).catch(() => {});
+        if (typeof bot.waitForTicks === 'function') {
+          await bot.waitForTicks(1).catch(() => {});
+        }
+        const afterDirLook = ctx.checkAlive();
+        if (!afterDirLook.ok) return interrupted(afterDirLook.reason);
       }
 
-      const beforeReplaceable = beforeIsAir || beforeIsFluid || beforeIsReplaceableCover;
-      const isStillReplaceable = (name: string): boolean =>
-        isAirBlockName(name) || isReplaceableFluidBlockName(name) || isStillUnchangedCover(name);
-      const matchesOurBlock =
-        snapshotName !== null && isPlacedBlockMatch(snapshotName, afterErr.name) && beforeReplaceable;
-      if (matchesOurBlock) {
-        const actualProperties = extractCompactActualProperties(afterErr);
-        return success({
+      const placeBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 10_000) : 10_000;
+      const useOptionsPlace =
+        (lookTarget !== null || effectiveHalf !== null) && typeof bot._placeBlockWithOptions === 'function';
+      const needSneakForInteractive =
+        refBeforeBlock !== null &&
+        isInteractiveSupportBlock(refBeforeBlock) &&
+        typeof bot.setControlState === 'function';
+      if (needSneakForInteractive) {
+        try {
+          bot.setControlState!('sneak', true);
+        } catch {
+          /* ignore */
+        }
+      }
+      let placeRes: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
+      try {
+        placeRes = await runWithTimeoutAndAbort(
+          () =>
+            useOptionsPlace
+              ? bot._placeBlockWithOptions!(support.referenceBlock, support.faceVector, {
+                  swingArm: 'right',
+                  ...(lookTarget !== null ? { forceLook: 'ignore' as const } : {}),
+                  ...(effectiveHalf !== null ? { half: effectiveHalf } : {}),
+                })
+              : bot.placeBlock(support.referenceBlock, support.faceVector),
+          placeBudgetMs,
+          ctx,
+        );
+      } finally {
+        if (needSneakForInteractive) {
+          try {
+            bot.setControlState!('sneak', false);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      if (!placeRes.ok) {
+        if (placeRes.kind === 'interrupted') {
+          return interrupted(placeRes.reason);
+        }
+        const afterErr = bot.blockAt(toVec3(bot, pos));
+        if (afterErr === null) {
+          return outcomeUnknown(placeRes.kind === 'timeout' ? '放置超时且区块卸载' : '放置抛错且区块卸载');
+        }
+
+        const matchesOurBlock =
+          snapshotName !== null && isPlacedBlockMatch(snapshotName, afterErr.name) && beforeReplaceable;
+        if (matchesOurBlock) {
+          const actualProperties = extractCompactActualProperties(afterErr);
+          return success({
+            handle: blockHandleOf(pos),
+            placed: afterErr.name,
+            position: { x: pos.x, y: pos.y, z: pos.z },
+            ...(actualProperties !== null ? { actualProperties } : {}),
+            note: placeRes.kind === 'timeout' ? '超时但目标格已是发起前手上的方块' : '抛错但目标格已是发起前手上的方块',
+          });
+        }
+
+        if (!isStillReplaceable(afterErr.name)) {
+          return outcomeUnknown(
+            placeRes.kind === 'timeout'
+              ? `放置超时，目标位置现为 ${afterErr.name}（不确定是否为本次放置造成）`
+              : `放置抛错，目标位置现为 ${afterErr.name}（不确定是否为本次放置造成）`,
+          );
+        }
+        const misplacedOnErr = detectMisplacedAtSupport();
+        if (misplacedOnErr !== null) {
+          return outcomeUnknown(
+            placeRes.kind === 'timeout'
+              ? `放置超时且方块疑落在了参照格 ${blockHandleOf(misplacedOnErr.misplacedPosition)}（${misplacedOnErr.misplacedBlock}）`
+              : `放置抛错且方块疑落在了参照格 ${blockHandleOf(misplacedOnErr.misplacedPosition)}（${misplacedOnErr.misplacedBlock}）`,
+            {
+              misplacedPosition: {
+                x: misplacedOnErr.misplacedPosition.x,
+                y: misplacedOnErr.misplacedPosition.y,
+                z: misplacedOnErr.misplacedPosition.z,
+              },
+              misplacedBlock: misplacedOnErr.misplacedBlock,
+            },
+          );
+        }
+        lastFailure =
+          placeRes.kind === 'timeout'
+            ? timedOut('放置超时: ' + placeRes.reason)
+            : failure(placeRes.reason);
+        if (hasMoreCandidates && placeRes.kind !== 'timeout' && ctx.checkAlive().ok) {
+          continue;
+        }
+        return lastFailure;
+      }
+
+      const after = bot.blockAt(toVec3(bot, pos));
+      if (after === null) return outcomeUnknown('放置后区块卸载');
+      if (isStillReplaceable(after.name)) {
+        const misplaced = detectMisplacedAtSupport();
+        if (misplaced !== null) {
+          return outcomeUnknown(
+            `place 返回但方块疑落在了参照格 ${blockHandleOf(misplaced.misplacedPosition)}（${misplaced.misplacedBlock}）而非目标格`,
+            {
+              misplacedPosition: {
+                x: misplaced.misplacedPosition.x,
+                y: misplaced.misplacedPosition.y,
+                z: misplaced.misplacedPosition.z,
+              },
+              misplacedBlock: misplaced.misplacedBlock,
+            },
+          );
+        }
+        lastFailure = outcomeUnknown(
+          isReplaceableFluidBlockName(after.name)
+            ? `place 返回但目标位置仍是液体（${after.name}）`
+            : 'place 返回但目标位置仍是空气',
+        );
+        if (hasMoreCandidates && ctx.checkAlive().ok) {
+          continue;
+        }
+        return lastFailure;
+      }
+
+      if (snapshotName !== null && !isPlacedBlockMatch(snapshotName, after.name)) {
+        const curQuickBarRaw = Reflect.get(bot as object, 'quickBarSlot');
+        if (
+          typeof curQuickBarRaw === 'number' &&
+          Number.isInteger(curQuickBarRaw) &&
+          curQuickBarRaw >= 0 &&
+          curQuickBarRaw < 9
+        ) {
+          syncBotQuickBarSlotToServer(bot, curQuickBarRaw);
+        }
+        return failure('placed_wrong_block', {
           handle: blockHandleOf(pos),
-          placed: afterErr.name,
+          expected: snapshotName,
+          placed: after.name,
           position: { x: pos.x, y: pos.y, z: pos.z },
-          ...(actualProperties !== null ? { actualProperties } : {}),
-          note: placeRes.kind === 'timeout' ? '超时但目标格已是发起前手上的方块' : '抛错但目标格已是发起前手上的方块',
+          misplacedPosition: { x: pos.x, y: pos.y, z: pos.z },
+          misplacedBlock: after.name,
+          detail: `预期放置 ${snapshotName}，但实际在 (${pos.x},${pos.y},${pos.z}) 落下了 ${after.name}（疑因快捷栏与服务端失步，已重新同步快捷栏）`,
         });
       }
 
-      if (!isStillReplaceable(afterErr.name)) {
-        return outcomeUnknown(
-          placeRes.kind === 'timeout'
-            ? `放置超时，目标位置现为 ${afterErr.name}（不确定是否为本次放置造成）`
-            : `放置抛错，目标位置现为 ${afterErr.name}（不确定是否为本次放置造成）`,
-        );
+      const actualProperties = extractCompactActualProperties(after);
+      let halfMismatch: { readonly expected: BlockHalf; readonly actual: string } | null = null;
+      if (effectiveHalf !== null && actualProperties !== null) {
+        const mode = classifyHalfCompareMode(after.name);
+        if (mode === 'slab_type' && typeof actualProperties['type'] === 'string') {
+          if (actualProperties['type'] !== effectiveHalf) {
+            halfMismatch = { expected: effectiveHalf, actual: actualProperties['type'] };
+          }
+        } else if (mode === 'stairs_trapdoor_half' && typeof actualProperties['half'] === 'string') {
+          if (actualProperties['half'] !== effectiveHalf) {
+            halfMismatch = { expected: effectiveHalf, actual: actualProperties['half'] };
+          }
+        }
       }
-      const misplacedOnErr = detectMisplacedAtSupport();
-      if (misplacedOnErr !== null) {
-        return outcomeUnknown(
-          placeRes.kind === 'timeout'
-            ? `放置超时且方块疑落在了参照格 ${blockHandleOf(misplacedOnErr.misplacedPosition)}（${misplacedOnErr.misplacedBlock}）`
-            : `放置抛错且方块疑落在了参照格 ${blockHandleOf(misplacedOnErr.misplacedPosition)}（${misplacedOnErr.misplacedBlock}）`,
-          {
-            misplacedPosition: {
-              x: misplacedOnErr.misplacedPosition.x,
-              y: misplacedOnErr.misplacedPosition.y,
-              z: misplacedOnErr.misplacedPosition.z,
-            },
-            misplacedBlock: misplacedOnErr.misplacedBlock,
-          },
-        );
-      }
-      if (placeRes.kind === 'timeout') {
-        return timedOut('放置超时: ' + placeRes.reason);
-      }
-      return failure(placeRes.reason);
+      const bedFacingRaw =
+        typeof actualProperties?.['facing'] === 'string'
+          ? parsePlaceFacing(actualProperties['facing'])
+          : facing;
+      const bedHeadPosition =
+        isBedItemOrBlockName(after.name) &&
+        bedFacingRaw !== null &&
+        bedFacingRaw !== 'up' &&
+        bedFacingRaw !== 'down'
+          ? {
+              x: pos.x + SIX_DIR_VECS[bedFacingRaw][0],
+              y: pos.y,
+              z: pos.z + SIX_DIR_VECS[bedFacingRaw][2],
+            }
+          : null;
+      return success({
+        handle: blockHandleOf(pos),
+        placed: after.name,
+        position: { x: pos.x, y: pos.y, z: pos.z },
+        ...(actualProperties !== null ? { actualProperties } : {}),
+        ...(halfMismatch !== null ? { halfMismatch } : {}),
+        ...(bedHeadPosition !== null
+          ? {
+              bedFootPosition: { x: pos.x, y: pos.y, z: pos.z },
+              bedHeadPosition,
+            }
+          : {}),
+      });
     }
 
-    const after = bot.blockAt(toVec3(bot, pos));
-    if (after === null) return outcomeUnknown('放置后区块卸载');
-    if (
-      isAirBlockName(after.name) ||
-      isReplaceableFluidBlockName(after.name) ||
-      isStillUnchangedCover(after.name)
-    ) {
-      const misplaced = detectMisplacedAtSupport();
-      if (misplaced !== null) {
-        return outcomeUnknown(
-          `place 返回但方块疑落在了参照格 ${blockHandleOf(misplaced.misplacedPosition)}（${misplaced.misplacedBlock}）而非目标格`,
-          {
-            misplacedPosition: {
-              x: misplaced.misplacedPosition.x,
-              y: misplaced.misplacedPosition.y,
-              z: misplaced.misplacedPosition.z,
-            },
-            misplacedBlock: misplaced.misplacedBlock,
-          },
-        );
-      }
-      return outcomeUnknown(
-        isReplaceableFluidBlockName(after.name)
-          ? `place 返回但目标位置仍是液体（${after.name}）`
-          : 'place 返回但目标位置仍是空气',
-      );
-    }
-
-    const actualProperties = extractCompactActualProperties(after);
-    return success({
-      handle: blockHandleOf(pos),
-      placed: after.name,
-      position: { x: pos.x, y: pos.y, z: pos.z },
-      ...(actualProperties !== null ? { actualProperties } : {}),
-    });
+    return lastFailure ?? failure('放置失败：所有候选依附面均未生效');
   };
 }
 
@@ -3254,6 +3699,26 @@ export function equipItem(
       if (res.aborted) return interrupted(res.reason);
       if (res.reason === 'equip_timeout') return timedOut('装备超时');
       return failure(res.reason);
+    }
+
+    // 主手装备命中 Mineflayer 同槽位短路时不会重发 held_item_slot；
+    // 补发一次幂等同步包，防止死亡重生或跨维后客户端与服务端快捷栏选中槽位失步。
+    if (rawDest === 'hand') {
+      const curHotbarRaw = Reflect.get(bot as object, 'quickBarSlot');
+      const curHotbarSlot =
+        typeof curHotbarRaw === 'number' && Number.isInteger(curHotbarRaw) && curHotbarRaw >= 0 && curHotbarRaw < 9
+          ? curHotbarRaw
+          : null;
+      const itemSlotRaw =
+        typeof item === 'object' && item !== null ? Reflect.get(item as object, 'slot') : undefined;
+      const itemHotbarSlot =
+        typeof itemSlotRaw === 'number' && Number.isInteger(itemSlotRaw) && itemSlotRaw >= 36 && itemSlotRaw < 45
+          ? itemSlotRaw - 36
+          : null;
+      const syncSlot = curHotbarSlot ?? itemHotbarSlot;
+      if (syncSlot !== null) {
+        syncBotQuickBarSlotToServer(bot, syncSlot);
+      }
     }
 
     return success({ itemName, destination: rawDest });
@@ -3718,8 +4183,58 @@ type SupportFailCode =
   | 'no_support';
 
 type PlacementSupportInternalResult =
-  | { readonly ok: true; readonly support: PlacementSupportCandidate }
+  | {
+      readonly ok: true;
+      readonly support: PlacementSupportCandidate;
+      readonly candidates: readonly PlacementSupportCandidate[];
+    }
   | { readonly ok: false; readonly failCode: SupportFailCode; readonly reason: string };
+
+/**
+ * 判断依附参照方块是否为非满格几何体（单层半砖/楼梯/石墙/栅栏/玻璃板/活板门等），
+ * 在存在整块实心相邻方块时应一律降级避让，避免半格碰撞或视角裁切导致落块错位。
+ */
+function isNonFullGeometrySupportBlock(block: McBlockView, refNorm: string): boolean {
+  if (NON_FULL_VALID_SUPPORT_BLOCKS.has(refNorm)) return true;
+  if (refNorm.endsWith('_slab')) {
+    const slabType = String(readRawBlockProps(block)?.['type'] ?? '').trim().toLowerCase();
+    return slabType !== 'double';
+  }
+  return (
+    refNorm.endsWith('_stairs') ||
+    refNorm.endsWith('_wall') ||
+    refNorm.endsWith('_fence') ||
+    refNorm.endsWith('_pane') ||
+    refNorm === 'iron_bars' ||
+    refNorm.endsWith('_trapdoor') ||
+    refNorm.endsWith('_carpet') ||
+    refNorm.endsWith('_pressure_plate')
+  );
+}
+
+/**
+ * 对应 MC 原版 `SlabBlock.canBeReplaced`：手持半砖点击同材质单层半砖的空半区/迎面时，
+ * 服务端会把新半砖直接合并进参照格变成 `type=double`，导致目标格依然为空气并破坏相邻半砖。
+ */
+function wouldTriggerSameSlabDoubleMerge(
+  heldNorm: string,
+  refBlock: McBlockView,
+  refNorm: string,
+  faceVector: BlockPos,
+  half: BlockHalf | null,
+): boolean {
+  if (!heldNorm.endsWith('_slab') || refNorm !== heldNorm) return false;
+  const refType = String(readRawBlockProps(refBlock)?.['type'] ?? '').trim().toLowerCase();
+  if (refType === 'double') return false;
+  if (refType === 'bottom') {
+    return faceVector.y === 1 || (faceVector.y === 0 && half === 'top');
+  }
+  if (refType === 'top') {
+    return faceVector.y === -1 || (faceVector.y === 0 && (half === 'bottom' || half === null));
+  }
+  // 未知单层半砖朝向时，点顶/底面或未显式指定半格的侧面均有合并成 double 的风险
+  return faceVector.y !== 0 || half === null;
+}
 
 const DIR_BELOW = { d: { x: 0, y: -1, z: 0 }, name: 'below' } as const;
 const DIR_ABOVE = { d: { x: 0, y: 1, z: 0 }, name: 'above' } as const;
@@ -3756,6 +4271,7 @@ function findPlacementSupportInternal(
     readonly half?: BlockHalf | null;
     readonly facing?: BlockSixFacing | null;
     readonly face?: BlockAttachFace | null;
+    readonly supportSide?: PlaceSupportSide | null;
   },
 ): PlacementSupportInternalResult {
   const normName = normalizeMcBlockName(options?.blockName);
@@ -3855,8 +4371,23 @@ function findPlacementSupportInternal(
     }
   }
 
-  let nonFullFallback: PlacementSupportCandidate | null = null;
-  let interactiveFallback: PlacementSupportCandidate | null = null;
+  const supportSide = options?.supportSide ?? null;
+  if (supportSide !== null) {
+    const matched = directions.filter((dir) => dir.name === supportSide);
+    if (matched.length === 0) {
+      return {
+        ok: false,
+        failCode,
+        reason: `指定的依附方向 supportSide="${supportSide}" 与当前姿态约束${half ? `（half="${half}"）` : ''}${axis ? `（axis="${axis}"）` : ''}不兼容`,
+      };
+    }
+    directions = matched;
+  }
+
+  const fullCandidates: PlacementSupportCandidate[] = [];
+  const nonFullCandidates: PlacementSupportCandidate[] = [];
+  const interactiveCandidates: PlacementSupportCandidate[] = [];
+  let skippedSlabMergeCount = 0;
 
   for (const dir of directions) {
     const refPos: BlockPos = {
@@ -3876,23 +4407,32 @@ function findPlacementSupportInternal(
       refPos,
     };
     const refNorm = normalizeMcBlockName(ref.name);
+    if (wouldTriggerSameSlabDoubleMerge(normName, ref, refNorm, cand.faceVector, half)) {
+      skippedSlabMergeCount += 1;
+      continue;
+    }
     if (isInteractiveSupportBlock(ref)) {
-      interactiveFallback ??= cand;
+      interactiveCandidates.push(cand);
       continue;
     }
-    if (NON_FULL_VALID_SUPPORT_BLOCKS.has(refNorm)) {
-      nonFullFallback ??= cand;
+    if (isNonFullGeometrySupportBlock(ref, refNorm)) {
+      nonFullCandidates.push(cand);
       continue;
     }
 
-    return { ok: true, support: cand };
+    fullCandidates.push(cand);
   }
 
-  if (nonFullFallback !== null) {
-    return { ok: true, support: nonFullFallback };
+  const ordered = [...fullCandidates, ...nonFullCandidates, ...interactiveCandidates];
+  if (ordered.length > 0) {
+    return { ok: true, support: ordered[0]!, candidates: ordered };
   }
-  if (interactiveFallback !== null) {
-    return { ok: true, support: interactiveFallback };
+  if (skippedSlabMergeCount > 0) {
+    return {
+      ok: false,
+      failCode,
+      reason: `${failDetail}（相邻仅存在会触发同材质双层合并的半砖，已主动避让；请先补相邻整块实心方块或调整施工顺序）`,
+    };
   }
   return { ok: false, failCode, reason: failDetail };
 }
@@ -3964,7 +4504,12 @@ function computeSkyLightDarken(bot: McBotLike): number {
       darken = Math.round(((24_000 - tod) / 1000) * 11);
     }
   }
-  if (typeof bot.thunderState === 'number' && Number.isFinite(bot.thunderState) && bot.thunderState > 0) {
+  if (
+    bot.isRaining === true &&
+    typeof bot.thunderState === 'number' &&
+    Number.isFinite(bot.thunderState) &&
+    bot.thunderState > 0
+  ) {
     darken = Math.max(darken, 8);
   } else if (bot.isRaining === true) {
     darken = Math.max(darken, 3);
@@ -4414,19 +4959,24 @@ export function defendWithShield(
   };
 }
 
+export interface NearbyOreVeinCluster {
+  readonly position: BlockPos;
+  readonly distance: number;
+  readonly visibleCount: number;
+}
+
 export interface NearbyTerrainResourceHit {
   readonly kind: string;
   readonly label: string;
   readonly distance: number;
   readonly position?: BlockPos;
   readonly visibleCount?: number;
+  readonly otherVeins?: readonly NearbyOreVeinCluster[];
 }
 
 const RESOURCE_SCAN_STONE_BLOCKS = new Set([
   'stone',
-  'cobblestone',
   'deepslate',
-  'cobbled_deepslate',
 ]);
 
 function classifyTerrainResourceBlock(rawName: string): {
@@ -4473,41 +5023,78 @@ function classifyTerrainResourceBlock(rawName: string): {
   if (n.endsWith('_log') || n === 'bamboo_block') {
     return { kind: 'log', label: '原木' };
   }
+  if (n === 'bamboo' || n === 'bamboo_sapling') {
+    return { kind: 'bamboo', label: '竹子' };
+  }
+  if (n === 'sugar_cane') {
+    return { kind: 'sugar_cane', label: '甘蔗' };
+  }
   if (RESOURCE_SCAN_STONE_BLOCKS.has(n)) {
     return { kind: 'stone', label: '石头/圆石' };
   }
   return null;
 }
 
-function countVisible26NeighborCluster(
-  seed: BlockPos,
+function isExtendedRangeResourceKind(kind: string): boolean {
+  return kind.endsWith('_ore') || kind === 'bamboo' || kind === 'sugar_cane';
+}
+
+function decomposeVisible26NeighborClusters(
+  origin: BlockPos,
   visiblePositions: readonly BlockPos[],
-): number {
+): readonly NearbyOreVeinCluster[] {
+  if (visiblePositions.length === 0) return [];
   const byKey = new Map<string, BlockPos>();
   for (const p of visiblePositions) {
     byKey.set(`${p.x},${p.y},${p.z}`, p);
   }
-  const seedKey = `${seed.x},${seed.y},${seed.z}`;
-  if (!byKey.has(seedKey)) return 1;
-  const visited = new Set<string>([seedKey]);
-  const queue: BlockPos[] = [seed];
-  for (let head = 0; head < queue.length; head += 1) {
-    const cur = queue[head]!;
-    for (let dx = -1; dx <= 1; dx += 1) {
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dz = -1; dz <= 1; dz += 1) {
-          if (dx === 0 && dy === 0 && dz === 0) continue;
-          const nk = `${cur.x + dx},${cur.y + dy},${cur.z + dz}`;
-          if (visited.has(nk)) continue;
-          const next = byKey.get(nk);
-          if (!next) continue;
-          visited.add(nk);
-          queue.push(next);
+  const visited = new Set<string>();
+  const clusters: NearbyOreVeinCluster[] = [];
+
+  for (const [seedKey, seed] of byKey.entries()) {
+    if (visited.has(seedKey)) continue;
+    visited.add(seedKey);
+    const queue: BlockPos[] = [seed];
+    let nearestPos = seed;
+    let nearestDist = Math.hypot(seed.x - origin.x, seed.y - origin.y, seed.z - origin.z);
+
+    for (let head = 0; head < queue.length; head += 1) {
+      const cur = queue[head]!;
+      const curDist = Math.hypot(cur.x - origin.x, cur.y - origin.y, cur.z - origin.z);
+      if (curDist < nearestDist) {
+        nearestDist = curDist;
+        nearestPos = cur;
+      }
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dz = -1; dz <= 1; dz += 1) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            const nk = `${cur.x + dx},${cur.y + dy},${cur.z + dz}`;
+            if (visited.has(nk)) continue;
+            const next = byKey.get(nk);
+            if (!next) continue;
+            visited.add(nk);
+            queue.push(next);
+          }
         }
       }
     }
+
+    clusters.push({
+      position: nearestPos,
+      distance: Number(nearestDist.toFixed(1)),
+      visibleCount: queue.length,
+    });
   }
-  return visited.size;
+
+  clusters.sort(
+    (a, b) =>
+      a.distance - b.distance ||
+      a.position.x - b.position.x ||
+      a.position.y - b.position.y ||
+      a.position.z - b.position.z,
+  );
+  return clusters;
 }
 
 /**
@@ -4520,6 +5107,10 @@ export function summarizeNearbyTerrainResources(
   options?: {
     readonly minDy?: number;
     readonly maxDy?: number;
+    readonly oreRadius?: number;
+    readonly oreMinDy?: number;
+    readonly oreMaxDy?: number;
+    readonly maxOreClustersPerKind?: number;
     readonly isBlockAllowed?: (pos: BlockPos, blk: McBlockView, kind: string) => boolean;
   },
 ): readonly NearbyTerrainResourceHit[] {
@@ -4530,14 +5121,54 @@ export function summarizeNearbyTerrainResources(
   const r = Math.min(12, Math.max(2, Math.floor(radius)));
   const minDy = options?.minDy !== undefined && Number.isFinite(options.minDy) ? Math.floor(options.minDy) : -3;
   const maxDy = options?.maxDy !== undefined && Number.isFinite(options.maxDy) ? Math.floor(options.maxDy) : 5;
+  const effOreRadius =
+    options?.oreRadius !== undefined && Number.isFinite(options.oreRadius)
+      ? Math.min(24, Math.max(r, Math.floor(options.oreRadius)))
+      : r;
+  const rawOreMinDy =
+    options?.oreMinDy !== undefined && Number.isFinite(options.oreMinDy) ? Math.floor(options.oreMinDy) : minDy;
+  const rawOreMaxDy =
+    options?.oreMaxDy !== undefined && Number.isFinite(options.oreMaxDy) ? Math.floor(options.oreMaxDy) : maxDy;
+  const effOreMinDy = Math.min(minDy, rawOreMinDy);
+  const effOreMaxDy = Math.max(maxDy, rawOreMaxDy);
+  const maxClustersPerKind =
+    options?.maxOreClustersPerKind !== undefined && Number.isFinite(options.maxOreClustersPerKind)
+      ? Math.min(6, Math.max(1, Math.floor(options.maxOreClustersPerKind)))
+      : 1;
+
   const ox = Math.floor(origin.x);
   const oy = Math.floor(origin.y);
   const oz = Math.floor(origin.z);
+  const intOrigin: BlockPos = { x: ox, y: oy, z: oz };
   const bestByKind = new Map<
     string,
     { readonly hit: NearbyTerrainResourceHit; readonly rawDist: number; readonly pos: BlockPos }
   >();
-  const visibleOreCoords = new Map<string, BlockPos[]>();
+  const visibleOreCoords = new Map<string, { readonly label: string; readonly coords: BlockPos[] }>();
+
+  const recordVisibleOre = (kind: string, label: string, pos: BlockPos, dist: number): void => {
+    let entry = visibleOreCoords.get(kind);
+    if (!entry) {
+      entry = { label, coords: [] };
+      visibleOreCoords.set(kind, entry);
+    }
+    if (kind.endsWith('_ore') || entry.coords.length < 128) {
+      entry.coords.push(pos);
+    }
+    const existing = bestByKind.get(kind);
+    if (existing === undefined || dist < existing.rawDist) {
+      bestByKind.set(kind, {
+        rawDist: dist,
+        pos,
+        hit: {
+          kind,
+          label,
+          distance: Number(dist.toFixed(1)),
+          position: pos,
+        },
+      });
+    }
+  };
 
   for (let dx = -r; dx <= r; dx += 1) {
     for (let dz = -r; dz <= r; dz += 1) {
@@ -4548,24 +5179,18 @@ export function summarizeNearbyTerrainResources(
         if (blk === null) continue;
         const cat = classifyTerrainResourceBlock(blk.name);
         if (cat === null) continue;
-        const isOre = cat.kind.endsWith('_ore');
+        const isExtended = isExtendedRangeResourceKind(cat.kind);
         const dist = Math.hypot(dx, dy, dz);
         const existing = bestByKind.get(cat.kind);
-        if (!isOre && existing !== undefined && dist >= existing.rawDist) {
+        if (!isExtended && existing !== undefined && dist >= existing.rawDist) {
           continue;
         }
         if (options?.isBlockAllowed !== undefined && !options.isBlockAllowed(pos, blk, cat.kind)) {
           continue;
         }
-        if (isOre) {
-          let list = visibleOreCoords.get(cat.kind);
-          if (!list) {
-            list = [];
-            visibleOreCoords.set(cat.kind, list);
-          }
-          list.push(pos);
-        }
-        if (existing === undefined || dist < existing.rawDist) {
+        if (isExtended) {
+          recordVisibleOre(cat.kind, cat.label, pos, dist);
+        } else if (existing === undefined || dist < existing.rawDist) {
           bestByKind.set(cat.kind, {
             rawDist: dist,
             pos,
@@ -4581,13 +5206,51 @@ export function summarizeNearbyTerrainResources(
     }
   }
 
+  if (effOreRadius > r || effOreMinDy < minDy || effOreMaxDy > maxDy) {
+    const rSq = r * r;
+    const oreRSq = effOreRadius * effOreRadius;
+    for (let dx = -effOreRadius; dx <= effOreRadius; dx += 1) {
+      for (let dz = -effOreRadius; dz <= effOreRadius; dz += 1) {
+        const xzSq = dx * dx + dz * dz;
+        if (xzSq > oreRSq) continue;
+        const inInnerCyl = xzSq <= rSq;
+        for (let dy = effOreMinDy; dy <= effOreMaxDy; dy += 1) {
+          if (inInnerCyl && dy >= minDy && dy <= maxDy) continue;
+          const pos: BlockPos = { x: ox + dx, y: oy + dy, z: oz + dz };
+          const blk = safeBlockAt(bot, pos);
+          if (blk === null) continue;
+          const cat = classifyTerrainResourceBlock(blk.name);
+          if (cat === null || !isExtendedRangeResourceKind(cat.kind)) continue;
+          if (options?.isBlockAllowed !== undefined && !options.isBlockAllowed(pos, blk, cat.kind)) {
+            continue;
+          }
+          const dist = Math.hypot(dx, dy, dz);
+          recordVisibleOre(cat.kind, cat.label, pos, dist);
+        }
+      }
+    }
+  }
+
   return [...bestByKind.values()]
     .map((e) => {
-      if (!e.hit.kind.endsWith('_ore')) return e.hit;
-      const cluster = countVisible26NeighborCluster(e.pos, visibleOreCoords.get(e.hit.kind) ?? []);
+      if (!isExtendedRangeResourceKind(e.hit.kind)) return e.hit;
+      const oreInfo = visibleOreCoords.get(e.hit.kind);
+      const clusters = decomposeVisible26NeighborClusters(intOrigin, oreInfo?.coords ?? [e.pos]);
+      const primary = clusters[0];
+      if (!primary) {
+        return {
+          ...e.hit,
+          visibleCount: 1,
+        };
+      }
+      const extra = maxClustersPerKind > 1 ? clusters.slice(1, maxClustersPerKind) : [];
       return {
-        ...e.hit,
-        visibleCount: cluster,
+        kind: e.hit.kind,
+        label: e.hit.label,
+        distance: primary.distance,
+        position: primary.position,
+        visibleCount: primary.visibleCount,
+        ...(extra.length > 0 ? { otherVeins: extra } : {}),
       };
     })
     .sort((a, b) => a.distance - b.distance);

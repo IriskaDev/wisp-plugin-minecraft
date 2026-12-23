@@ -63,6 +63,7 @@ const {
   resolveMineflayerVersion,
   classifyMcEntity,
   validateMcConfig,
+  installDigTimeMaterialPatch,
 } = await importDist('connection/bot-session.js');
 const { SlotEmitter } = await importDist('perception/slot-emitter.js');
 const {
@@ -2245,6 +2246,65 @@ await test('world.findSafeSpotAround & movement.emote：避险筛点/found:false
     assert.equal(errEmoteRes.reason, errMsg);
     assert.equal(sneakLog[sneakLog.length - 1], false);
   }
+
+  // emote kind="snuggle"：全程按住 sneak，距玩家 >0.9 且 <=3.5 格时短暂向前挪近，完成与急停时必松开 sneak/forward
+  const snuggleStates = { sneak: [], forward: [] };
+  const snuggleLooks = [];
+  let snuggleBotPos = new Vec3(0.5, 64, 0.5);
+  const snuggleBot = {
+    entity: { position: snuggleBotPos, yaw: 0, pitch: 0 },
+    setControlState: (s, v) => {
+      if (s === 'sneak') snuggleStates.sneak.push(v);
+      if (s === 'forward') {
+        snuggleStates.forward.push(v);
+        if (v === true) {
+          snuggleBotPos.x = 1.9;
+        }
+      }
+    },
+    look: async (y, p) => {
+      snuggleLooks.push({ y, p });
+    },
+    clearControlStates: () => {},
+  };
+  const snuggleOk = await emote(snuggleBot)(
+    { kind: 'snuggle', handle: 'owner1', position: { x: 2.5, y: 64, z: 0.5 }, durationMs: 420 },
+    {
+      remainingMs: 3000,
+      now: Date.now(),
+      checkAlive: () => ({ ok: true }),
+      resolveEntityPosition: () => ({ x: 2.5, y: 64, z: 0.5 }),
+    },
+  );
+  assert.equal(snuggleOk.outcome, 'success');
+  assert.equal(snuggleOk.output?.kind, 'snuggle');
+  assert.equal(snuggleOk.output?.snuggledClose, true);
+  assert.equal(snuggleStates.sneak[0], true);
+  assert.equal(snuggleStates.sneak[snuggleStates.sneak.length - 1], false);
+  assert.ok(snuggleStates.forward.includes(true), 'snuggle 距离 >0.9 格时应蹲着往前挪近贴贴');
+  assert.equal(snuggleStates.forward[snuggleStates.forward.length - 1], false);
+  assert.ok(snuggleLooks.length >= 2);
+
+  // 中途急停必须立即中断并释放 sneak 与 forward
+  let snuggleAlive = true;
+  snuggleBotPos.x = 0.5;
+  snuggleStates.sneak.length = 0;
+  snuggleStates.forward.length = 0;
+  setTimeout(() => {
+    snuggleAlive = false;
+  }, 90);
+  const snuggleInt = await emote(snuggleBot)(
+    { kind: 'snuggle', handle: 'owner1', position: { x: 2.5, y: 64, z: 0.5 }, durationMs: 1200 },
+    {
+      remainingMs: 3000,
+      now: Date.now(),
+      checkAlive: () => (snuggleAlive ? { ok: true } : { ok: false, reason: 'halted' }),
+      resolveEntityPosition: () => ({ x: 2.5, y: 64, z: 0.5 }),
+    },
+  );
+  assert.equal(snuggleInt.outcome, 'interrupted');
+  assert.equal(snuggleStates.sneak[snuggleStates.sneak.length - 1], false);
+  assert.equal(snuggleStates.forward[snuggleStates.forward.length - 1], false);
 });
 
 await test('Wave 3 挖掘/采集/庇护所行为护栏回归：脚下 ±0.3 禁挖、gather 拒敲 4 种冰与换工具解锁、build_temp_shelter 输出 zoneBounds', async () => {
@@ -2841,6 +2901,148 @@ await test('批 3B 回归：眼高/透视挖块(A8)、草雪覆盖与水中放�
   const torchOnTable = await placeBlock(pBot)({ x: -2, y: 64, z: 0 }, ctx);
   assert.equal(torchOnTable.outcome, 'success', '应允许在工作台上插火把');
   assert.deepEqual(sneakSeq, [['sneak', true], ['sneak', false]], '贴互动方块放块应自动潜行并恢复');
+});
+
+await test('MC 1.21.1 installDigTimeMaterialPatch 修正矿石镐掘耗时、防非数组 enchants 崩且不污染全局 minecraft-data', async () => {
+  const require = createRequire(import.meta.url);
+  const Registry = require('prismarine-registry');
+  const BlockCtor = require('prismarine-block');
+  const md121 = require('minecraft-data')('1.21.1');
+
+  const reg = Registry('1.21.1');
+  const Block = BlockCtor(reg);
+  const makeBlock = (name) => Block.fromStateId(reg.blocksByName[name].minStateId, 0);
+  const makeItem = (name, enchants = []) => ({
+    type: reg.itemsByName[name].id,
+    name,
+    enchants,
+  });
+
+  // 构造最小 bot 替身并在 inject_allowed 时安装真实 mineflayer digging.digTime 计算逻辑
+  const bot = new EventEmitter();
+  bot.registry = reg;
+  bot.game = { gameMode: 'survival' };
+  bot.entity = {
+    position: new Vec3(0, 64, 0),
+    eyeHeight: 1.62,
+    onGround: true,
+    effects: {},
+  };
+  bot.inventory = { slots: new Array(46).fill(null) };
+  bot.heldItem = makeItem('stone_pickaxe');
+  bot.getEquipmentDestSlot = (dest) => (dest === 'head' ? 5 : 36);
+  bot._getBlockAtEyeLevel = () => ({ name: 'air' });
+
+  installDigTimeMaterialPatch(bot);
+  // 模拟 mineflayer inject_allowed 期间注入原版 digging.digTime（使用 enchantments.concat 并调用 block.digTime）
+  bot.digTime = function origDigTime(block) {
+    let type = null;
+    let enchantments = [];
+    if (this.heldItem) {
+      type = this.heldItem.type;
+      enchantments = this.heldItem.enchants;
+    }
+    const headSlot = this.getEquipmentDestSlot('head');
+    const headItem = this.inventory.slots[headSlot];
+    if (headItem) {
+      enchantments = enchantments.concat(headItem.enchants);
+    }
+    return block.digTime(
+      type,
+      this.game.gameMode === 'creative',
+      ['water', 'flowing_water'].includes(this._getBlockAtEyeLevel()?.name),
+      !this.entity.onGround,
+      enchantments,
+      this.entity.effects,
+    );
+  };
+  bot.emit('inject_allowed');
+
+  const ironOre = makeBlock('iron_ore');
+  const deepslateIronOre = makeBlock('deepslate_iron_ore');
+  const obsidian = makeBlock('obsidian');
+
+  // 1. 铁矿 + 石镐着地应为 1150ms（原 bug 为 4550ms），滞空应为 5650ms（原 bug 为 22500ms）
+  assert.equal(bot.digTime(ironOre), 1150, 'iron_ore + stone_pickaxe 着地应恢复为 1150ms');
+  bot.entity.onGround = false;
+  assert.equal(bot.digTime(ironOre), 5650, 'iron_ore + stone_pickaxe 滞空应为 5650ms');
+  bot.entity.onGround = true;
+
+  // 2. 深板岩铁矿 + 石镐着地应为 1700ms
+  assert.equal(bot.digTime(deepslateIronOre), 1700, 'deepslate_iron_ore + stone_pickaxe 应为 1700ms');
+
+  // 3. 黑曜石 + 钻石镐着地应为 9400ms
+  bot.heldItem = makeItem('diamond_pickaxe');
+  assert.equal(bot.digTime(obsidian), 9400, 'obsidian + diamond_pickaxe 应为 9400ms');
+
+  // 4. 木斧挖铁矿不应获得镐掘加速（保持 15000ms）
+  bot.heldItem = makeItem('wooden_axe');
+  assert.equal(bot.digTime(ironOre), 15000, 'wooden_axe 挖 iron_ore 仍应为 15000ms');
+
+  // 5. 1.21.1 非数组 enchants ({ enchantments: [...] }) 不抛 TypeError 且正常套用效率附魔
+  bot.heldItem = makeItem('stone_pickaxe', { enchantments: [{ name: 'efficiency', lvl: 2 }] });
+  assert.doesNotThrow(() => bot.digTime(ironOre), '1.21.1 非数组 enchants 不应抛 TypeError');
+  assert.ok(bot.digTime(ironOre) < 1150, '非数组 efficiency 附魔应正常生效加速');
+
+  // 6. 绝不能就地污染全局共享的 minecraft-data.materials
+  assert.equal(
+    md121.materials['incorrect_for_wooden_tool']?.[String(reg.itemsByName.stone_pickaxe.id)],
+    undefined,
+    '全局共享 minecraft-data.materials.incorrect_for_wooden_tool 不得被就地污染',
+  );
+});
+
+await test('digBlock 陆地短暂滞空（onGround=false）应等待着地稳定后再开挖，水中不盲等', async () => {
+  const ctx = { checkAlive: () => ({ ok: true }), remainingMs: 5000, now: Date.now() };
+  const mk = (name, x, y, z, boundingBox = 'block') => ({
+    name,
+    diggable: name !== 'air' && name !== 'bedrock',
+    boundingBox,
+    position: new Vec3(x, y, z),
+  });
+
+  // Case A: 陆地起步 onGround=false，约 60ms 后着地 onGround=true -> 调用 bot.dig 时必须已着地
+  const mapA = new Map([
+    ['0,63,0', mk('stone', 0, 63, 0)],
+    ['0,64,0', mk('air', 0, 64, 0, 'empty')],
+    ['1,64,0', mk('iron_ore', 1, 64, 0)],
+  ]);
+  let onGroundSeenAtDig = null;
+  const botA = {
+    entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0, pitch: 0, onGround: false, isInWater: false },
+    blockAt: (v) => mapA.get(`${Math.floor(v.x)},${Math.floor(v.y)},${Math.floor(v.z)}`) ?? mk('air', v.x, v.y, v.z, 'empty'),
+    lookAt: async () => {},
+    dig: async (blk) => {
+      onGroundSeenAtDig = botA.entity.onGround;
+      mapA.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, mk('air', blk.position.x, blk.position.y, blk.position.z, 'empty'));
+    },
+  };
+  setTimeout(() => {
+    botA.entity.onGround = true;
+  }, 60);
+  const resA = await digBlock(botA)({ digPos: { x: 1, y: 64, z: 0 } }, ctx);
+  assert.equal(resA.outcome, 'success', JSON.stringify(resA));
+  assert.equal(onGroundSeenAtDig, true, '陆地短暂滞空应在等着地稳定后再调用 bot.dig');
+
+  // Case B: 水中 onGround=false 不等待着地，直接开挖（< 100ms 内完成）
+  const mapB = new Map([
+    ['0,63,0', mk('water', 0, 63, 0, 'empty')],
+    ['0,64,0', mk('water', 0, 64, 0, 'empty')],
+    ['1,64,0', mk('iron_ore', 1, 64, 0)],
+  ]);
+  const botB = {
+    entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0, pitch: 0, onGround: false, isInWater: true },
+    isInWater: true,
+    blockAt: (v) => mapB.get(`${Math.floor(v.x)},${Math.floor(v.y)},${Math.floor(v.z)}`) ?? mk('air', v.x, v.y, v.z, 'empty'),
+    lookAt: async () => {},
+    dig: async (blk) => {
+      mapB.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, mk('air', blk.position.x, blk.position.y, blk.position.z, 'empty'));
+    },
+  };
+  const t0 = Date.now();
+  const resB = await digBlock(botB)({ digPos: { x: 1, y: 64, z: 0 } }, ctx);
+  assert.equal(resB.outcome, 'success', JSON.stringify(resB));
+  assert.ok(Date.now() - t0 < 150, `水中不应阻塞等待 onGround（实际 ${Date.now() - t0}ms）`);
 });
 
 console.log('');

@@ -5,12 +5,13 @@
 
 export const meta = {
   name: 'follow_player',
-  description: '持续跟随指定玩家并保持目标距离，目标消失后诚实回报 target_lost。',
+  description: '持续跟随指定玩家并保持目标距离，留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
   params: {
     targetName: {
       type: 'string',
-      required: true,
-      description: '要跟随的玩家名称',
+      required: false,
+      default: '',
+      description: '要跟随的玩家名称；留空自动锁定主人或视野内最近玩家',
     },
     distance: {
       type: 'number',
@@ -169,7 +170,29 @@ async function tryOpenDoorForFollow(api, failedDoors, now, preferNear, selfPos) 
 }
 
 export async function run(api, params) {
-  const targetName = String(params.targetName || '').trim();
+  let targetName = String(params?.targetName || '').trim();
+  if (!targetName) {
+    if (typeof api.sense.findPlayer === 'function') {
+      const autoPlayer = await api.sense.findPlayer({});
+      if (autoPlayer && autoPlayer.found === true && typeof autoPlayer.name === 'string' && autoPlayer.name.trim() !== '') {
+        targetName = autoPlayer.name.trim();
+      }
+    }
+    if (!targetName && typeof api.sense.observe === 'function') {
+      try {
+        const obs = await api.sense.observe({ radius: 32, includeBlocks: false });
+        const players = Array.isArray(obs?.entities)
+          ? obs.entities.filter((e) => e && e.category === 'player' && typeof (e.name ?? e.displayName) === 'string')
+          : [];
+        if (players.length > 0) {
+          players.sort((a, b) => (a.distance ?? 999) - (b.distance ?? 999));
+          targetName = String(players[0].name ?? players[0].displayName ?? '').trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
   if (!targetName) {
     return { ok: false, reason: 'missing_target_name' };
   }

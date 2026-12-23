@@ -5956,6 +5956,182 @@ export async function run(api) {
     });
     assert.equal(crystalAutoRes.recommendedTarget, null, 'end_crystal 未显式指定句柄时不得自动作为近战目标');
   });
+
+  // 7b. combat_assist 进行中掉血至撤退血线时，on-damaged 不得强行中断进 idle；跑路挨射时警告副手盾未举起
+  await test('7b. combat_assist 掉血不遭 on-damaged 拦杀且举盾面朝射手撤步 + 跑路挨射提示副手盾', async () => {
+    const runner7b = new WorkerScriptRunner();
+    const store7b = new BehaviorScriptStore({
+      dataDir: join(tempRoot, 'r3-7b-store'),
+      builtins: loadBuiltinBehaviors(),
+      validator: runner7b,
+      apiReference: BEHAVIOR_API_REFERENCE,
+    });
+    const emitDamagePacket7b = (botObj, attackerId, nextHealth) => {
+      botObj.health = nextHealth;
+      botObj._client.emit('damage_event', {
+        entityId: botObj.entity.id,
+        sourceTypeId: 1,
+        sourceCauseId: attackerId + 1,
+      });
+      botObj._client.emit('update_health', { health: nextHealth });
+    };
+    let nowMs7b = 2_200_000;
+    const obs7b = [];
+    const bot = makeCombatMockBot({
+      withClient: true,
+      health: 16,
+      items: [
+        { name: 'iron_sword', count: 1 },
+        { name: 'shield', count: 1 },
+      ],
+      entities: {
+        701: { id: 701, name: 'pillager', type: 'mob', position: { x: 4.5, y: 64, z: 0.5 }, heldItem: { name: 'crossbow' } },
+      },
+    });
+    const shieldObj = bot._items.find((i) => i.name === 'shield');
+    bot._invSlots[45] = shieldObj;
+    const lookTargets = [];
+    const origLookAt = bot.lookAt.bind(bot);
+    bot.lookAt = async (pos, ...rest) => {
+      lookTargets.push({ x: pos.x, y: pos.y, z: pos.z });
+      return origLookAt(pos, ...rest);
+    };
+    let hitCount = 0;
+    let assistStillAliveAfterLowHpPump = false;
+    const origAttack = bot.attack.bind(bot);
+    bot.attack = async (target, ...rest) => {
+      hitCount += 1;
+      const out = await origAttack(target, ...rest);
+      if (hitCount === 1) {
+        // 第一刀后血量骤降至 5，模拟被掠夺者十字弩命中进入低血撤退期，立即注入 P1 on-damaged
+        emitDamagePacket7b(bot, 701, 5);
+        await new Promise((r) => setTimeout(r, 25));
+        nowMs7b += 1_000;
+        await rt.pumpReflexNow();
+        assistStillAliveAfterLowHpPump = rt.getStatus().combatAssistActive === true;
+      }
+      return out;
+    };
+    const conn = new McConnection(
+      { address: { host: '127.0.0.1', port: 25565 }, identity: { username: 'PillagerGuardBot' } },
+      async () => bot,
+    );
+    await conn.connect();
+    const rt = new CharacterRuntime({
+      entityId: 'ent_r3_7b',
+      username: 'PillagerGuardBot',
+      connection: conn,
+      cerebellumBackend: null,
+      haltBarrier: new PerEntityHaltBarrier('ent_r3_7b'),
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner7b,
+      scriptStore: store7b,
+      defaultViewDistance: 24,
+      autonomyRadiusBlocks: 24,
+      isUserAccount: (n) => n === 'Steve',
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 6000,
+      defaultMode: null,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      onObservation: (o) => obs7b.push(o),
+      now: () => nowMs7b,
+    });
+    try {
+      rt.startLoops();
+      emitDamagePacket7b(bot, 701, 13);
+      await new Promise((r) => setTimeout(r, 25));
+      await rt.pumpReflexNow();
+      const entered = await waitFor(() => rt.getStatus().combatAssistActive, 2500);
+      assert.equal(entered, true, '持铁剑挨掠夺者打应进入 combat_assist');
+      const exited = await waitFor(() => !rt.getStatus().combatAssistActive, 6000);
+      assert.equal(exited, true, 'combat_assist 应在自身低血举盾撤步后自然结束');
+      assert.equal(assistStillAliveAfterLowHpPump, true, 'combat_assist 中掉血并泵入 P1 on-damaged 后仍须保持 active 自行撤退');
+      assert.equal(
+        obs7b.some((o) => o.kind === 'reflex' && o.meta?.reflexChannel === 'on-damaged'),
+        false,
+        'combat_assist 运行期间低血受击不得由 P1 on-damaged 抢占中断并丢进 idle',
+      );
+      assert.equal(
+        bot._calls.activateItem.some((c) => c.offHand === true),
+        true,
+        '低血撤退期间必须举起副手盾格挡',
+      );
+      assert.equal(
+        lookTargets.some((p) => Math.abs(p.x - 4.5) < 0.2),
+        true,
+        '撤步举盾时必须面朝掠夺者坐标',
+      );
+
+      // 7b-2: 即使在 combat_assist 中，4m 内贴脸苦力怕红线仍须允许 P1 抢占逃生
+      nowMs7b += 10_000;
+      bot.health = 18;
+      bot._state.x = 0.5;
+      bot._state.z = 0.5;
+      bot._client.emit('update_health', { health: 18 });
+      obs7b.length = 0;
+      bot._entities[702] = { id: 702, name: 'creeper', type: 'mob', position: { x: 3.0, y: 64, z: 0.5 } };
+      emitDamagePacket7b(bot, 701, 16);
+      await new Promise((r) => setTimeout(r, 25));
+      await rt.pumpReflexNow();
+      const firedCreeperReflex = await waitFor(
+        () => obs7b.some((o) => o.kind === 'reflex'),
+        2000,
+      );
+      assert.equal(firedCreeperReflex, true, '4m 内存在苦力怕红线时仍必须触发 P1 避险反射');
+      delete bot._entities[702];
+
+      // 7b-3: goto_position（overrideReflex）持镐赶路背身被掠夺者射中且副手有盾 -> damaged-alert 显式警告副手盾不挡箭
+      nowMs7b += 10_000;
+      bot.health = 12;
+      bot._state.x = -12.5;
+      bot._state.z = 0.5;
+      const pick7b = { name: 'iron_pickaxe', count: 1, type: 2, slot: 9 };
+      bot._items.length = 0;
+      bot._items.push(pick7b, shieldObj);
+      bot._invSlots.fill(null);
+      bot._invSlots[9] = pick7b;
+      bot._invSlots[45] = shieldObj;
+      bot.heldItem = pick7b;
+      obs7b.length = 0;
+      const gotoRes = await rt.runBehavior(
+        'goto_position',
+        { position: { x: 16, y: 64, z: 0.5 }, timeoutMs: 3500 },
+        { overrideReflex: true },
+      );
+      assert.equal(gotoRes.ok, true, JSON.stringify(gotoRes));
+      const gotoRunning = await waitFor(() => rt.getStatus().activeBehavior?.behaviorName === 'goto_position', 1500);
+      assert.equal(gotoRunning, true, 'goto_position 应处于运行中');
+      bot._entities[701].position = { x: -4.5, y: 64, z: 0.5 };
+      emitDamagePacket7b(bot, 701, 10);
+      await new Promise((r) => setTimeout(r, 25));
+      await rt.pumpReflexNow();
+      assert.equal(
+        rt.getStatus().activeBehavior?.behaviorName,
+        'goto_position',
+        `受击后 goto_position 仍应持续运行; status=${JSON.stringify(rt.getStatus())}`,
+      );
+      const gotAlert = await waitFor(
+        () => obs7b.some((o) => o.meta?.kind === 'damaged-alert'),
+        2000,
+      );
+      assert.equal(gotAlert, true, 'goto_position 下受击应发出 damaged-alert');
+      const alert = obs7b.find((o) => o.meta?.kind === 'damaged-alert');
+      assert.ok(alert, 'goto_position 下受击应存在 damaged-alert 观察记录');
+      assert.equal(
+        alert.content.includes('未触发自动闪避'),
+        true,
+        `expected 未触发自动闪避 in alert, got: ${JSON.stringify(alert)} | active=${JSON.stringify(rt.getStatus().activeBehavior)}`,
+      );
+      assert.equal(alert.content.includes('pillager'), true, `expected pillager in: ${alert.content}`);
+      assert.equal(alert.content.includes('副手盾'), true, `应提示副手盾未举起不挡箭，实际: ${alert.content}`);
+    } finally {
+      await rt.dispose();
+      await conn.disconnect();
+    }
+  });
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
 }

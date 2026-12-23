@@ -386,6 +386,212 @@ export async function run(api, params) {
   const maxAttempts = requestedCount + 20;
   let attempts = 0;
   const isLogTarget = blockNames.some((n) => n.endsWith('_log') || n.endsWith('_stem') || n.endsWith('_wood')) || /^(.*_log|.*_stem|.*_wood|bamboo_block)$/.test(blockName.toLowerCase());
+  const fellScannedTree = async (tree, sTree) => {
+    const uniq = [], uSeen = new Set();
+    for (const r of tree.logs) { const lp = { x: Math.floor(r.x), y: Math.floor(r.y), z: Math.floor(r.z) }, lk = posKey(lp); if (lk && !uSeen.has(lk)) { uSeen.add(lk); uniq.push(lp); } if (lk) permanentExcludes.set(lk, lp); }
+    const bKeys = new Set((tree.basePositions ?? []).map(posKey).filter(Boolean)), minY = typeof tree.minY === 'number' ? tree.minY : Math.min(...uniq.map((l) => l.y));
+    const treeStumps = bKeys.size > 0 && uniq.length > bKeys.size ? uniq.filter((l) => bKeys.has(posKey(l))).sort((a, b) => a.y - b.y) : [];
+    const mainTreeLogs = treeStumps.length > 0
+      ? [...uniq.filter((l) => !bKeys.has(posKey(l)) && l.y <= minY + 4).sort((a, b) => a.y - b.y), ...uniq.filter((l) => !bKeys.has(posKey(l)) && l.y > minY + 4).sort((a, b) => a.y - b.y)]
+      : [...uniq].sort((a, b) => a.y - b.y);
+    const scaff = [], dugTreeKeys = new Set(); let treeDug = 0, didSc = false;
+    const gAnch = (tree.basePositions ?? [])[0] ?? uniq[0];
+    const isTreeLeaf = (n) => { const s = typeof n === 'string' ? n.trim().toLowerCase() : ''; return Boolean(s) && (s.endsWith('_leaves') || s === 'azalea' || s === 'flowering_azalea' || s === 'mangrove_roots' || s === 'vine' || s === 'moss_carpet'); };
+    const clearLeafCell = async (bp) => {
+      if (api.aborted || typeof api.sense?.inspectBlock !== 'function') return false;
+      try {
+        const blk = await api.sense.inspectBlock({ position: bp });
+        if (api.aborted || !blk?.found || !isTreeLeaf(blk.name)) return false;
+        const dr = await api.actions.dig({ position: bp, blockName: blk.name, autoEquipTool: false });
+        return Boolean(dr && dr.ok !== false && (!dr.outcome || dr.outcome === 'success'));
+      } catch { return false; }
+    };
+    const isOffScaff = (vp, bp) => {
+      if (!vp) return false;
+      const fCells = computeFootingPositions(vp);
+      if (bp && fCells.some((c) => posKey(c) === posKey(bp))) return false;
+      if (scaff.some((q) => fCells.some((c) => posKey(c) === posKey(q)))) return false;
+      return true;
+    };
+    const stepOffTreePos = async (bp, groundY) => {
+      if (typeof api.sense?.vitals === 'function') {
+        const vi = await api.sense.vitals();
+        if (vi?.position) {
+          selfPosCache = vi.position;
+          if (isOffScaff(vi.position, bp)) return true;
+        }
+      }
+      if (typeof api.sense?.findSafeSpot === 'function') {
+        const sp = await api.sense.findSafeSpot({ around: bp, minRadius: 1.5, maxRadius: 4.0, avoidSelfRadius: 0.9, maxYDelta: 5, requireAirFeet: true });
+        if (api.aborted) return false;
+        if (sp?.found && sp.position) {
+          await api.actions.moveNear({ position: sp.position, distance: 0.4, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 5000 });
+          if (api.aborted) return false;
+          const va = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+          if (va?.position) { selfPosCache = va.position; if (isOffScaff(va.position, bp)) return true; }
+        }
+      }
+      const sy = typeof groundY === 'number' && Number.isFinite(groundY) ? Math.floor(groundY) : bp.y;
+      const dirs = [[2, 0, 0.6], [0, 2, 0.6], [-2, 0, 0.6], [0, -2, 0.6], [1, 1, 0.3], [-1, 1, 0.3], [-1, -1, 0.3], [1, -1, 0.3], [1, 0, 0.15], [0, 1, 0.15], [-1, 0, 0.15], [0, -1, 0.15]];
+      for (let di = 0; di < dirs.length && !api.aborted; di += 1) {
+        const [dx, dz, dist] = dirs[di];
+        await api.actions.moveNear({ position: { x: bp.x + dx + 0.5, y: sy, z: bp.z + dz + 0.5 }, distance: dist, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 4000 });
+        if (api.aborted) return false;
+        const va = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+        if (va?.position) {
+          selfPosCache = va.position;
+          if (isOffScaff(va.position, bp)) return true;
+        }
+      }
+      if (typeof api.sense?.inspectBlock === 'function') {
+        const vL = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+        const curY = vL?.position ? Math.floor(vL.position.y) : bp.y;
+        for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+          if (api.aborted) return false;
+          const c1 = await clearLeafCell({ x: bp.x + dx, y: curY + 1, z: bp.z + dz });
+          const c2 = await clearLeafCell({ x: bp.x + dx, y: curY + 2, z: bp.z + dz });
+          if (!c1 && !c2) continue;
+          await api.actions.moveNear({ position: { x: bp.x + dx + 0.5, y: sy, z: bp.z + dz + 0.5 }, distance: 0.15, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 4000 });
+          if (api.aborted) return false;
+          const va = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+          if (va?.position) { selfPosCache = va.position; if (isOffScaff(va.position, bp)) return true; }
+        }
+      }
+      return false;
+    };
+    const eyeReach = (pos, lp) => (pos ? Math.hypot(pos.x - (lp.x + 0.5), pos.y + 1.62 - (lp.y + 0.5), pos.z - (lp.z + 0.5)) : Infinity);
+    const digTreeLog = async (lp) => {
+      if (api.aborted || isPlayerMiningPos(sTree, lp)) return;
+      let v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+      if (v0?.position) selfPosCache = v0.position;
+      if (v0?.position && computeFootingPositions(v0.position).some((c) => posKey(c) === posKey(lp))) {
+        await stepOffTreePos(lp, minY);
+        if (api.aborted) return;
+        v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : v0;
+      }
+      const fY0 = v0?.position ? Math.floor(v0.position.y) : minY, hD = v0?.position ? Math.hypot(v0.position.x - (lp.x + 0.5), v0.position.z - (lp.z + 0.5)) : Infinity;
+      const highLog = lp.y - fY0 >= 3;
+      const eD0 = eyeReach(v0?.position, lp);
+      if (eD0 > 4.5 || (!didSc && highLog && hD > 1.8 && eD0 > 3.8)) {
+        await api.actions.moveNear({ position: { x: lp.x + 0.5, y: lp.y > fY0 ? fY0 : lp.y, z: lp.z + 0.5 }, distance: highLog ? 1.2 : 1.8, verticalTolerance: 2, timeoutMs: 8000 });
+        if (api.aborted) return;
+        v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : v0;
+      }
+      let fY = v0?.position ? Math.floor(v0.position.y) : fY0; let onS = false;
+      if (eyeReach(v0?.position, lp) > 4.5 && lp.y - fY > 4) {
+        const stmp = uniq.find((l) => bKeys.has(posKey(l)) && !dugTreeKeys.has(posKey(l)));
+        if (stmp && v0?.position && fY <= stmp.y) {
+          await clearLeafCell({ x: Math.floor(v0.position.x), y: fY + 2, z: Math.floor(v0.position.z) });
+          await clearLeafCell({ x: stmp.x, y: stmp.y + 2, z: stmp.z });
+          await clearLeafCell({ x: stmp.x, y: stmp.y + 3, z: stmp.z });
+          if (api.aborted) return;
+          await api.actions.moveNear({ position: { x: stmp.x + 0.5, y: stmp.y + 1, z: stmp.z + 0.5 }, distance: 0.55, verticalTolerance: 1.5, exactY: true, timeoutMs: 6000 });
+          if (api.aborted) return;
+          v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : v0;
+          fY = v0?.position ? Math.floor(v0.position.y) : fY;
+        }
+        if (eyeReach(v0?.position, lp) > 4.5 && lp.y - fY > 4 && typeof api.actions.pillarScaffold === 'function') {
+          const pr = await api.actions.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(lp.y - (fY + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true, clearLeaves: true });
+          if (Array.isArray(pr?.placedPositions) && pr.placedPositions.length > 0) { didSc = true; onS = true; scaff.push(...pr.placedPositions); }
+          if (!api.aborted && (!Array.isArray(pr?.placedPositions) || pr.placedPositions.length === 0) && (pr?.reason === 'ceiling_blocked' || !pr?.ok)) {
+            const cands = [];
+            const seenC = new Set();
+            for (const anchor of [lp, gAnch]) {
+              for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+                const cx = anchor.x + dx, cz = anchor.z + dz;
+                const ck = `${cx},${fY},${cz}`;
+                if (seenC.has(ck)) continue;
+                seenC.add(ck);
+                cands.push({ x: cx + 0.5, y: fY, z: cz + 0.5 });
+              }
+            }
+            for (const spot of cands) {
+              if (api.aborted) return;
+              await clearLeafCell({ x: Math.floor(spot.x), y: fY + 2, z: Math.floor(spot.z) });
+              const mvSpot = await api.actions.moveNear({ position: spot, distance: 0.7, verticalTolerance: 2, timeoutMs: 6000 });
+              if (api.aborted) return;
+              if (!mvSpot || mvSpot.ok === false || (mvSpot.outcome && mvSpot.outcome !== 'success')) continue;
+              const va = (typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null) || v0;
+              const ny = va?.position ? Math.floor(va.position.y) : fY;
+              if (lp.y - ny <= 4) { onS = true; break; }
+              const pr2 = await api.actions.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(lp.y - (ny + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true, clearLeaves: true });
+              if (Array.isArray(pr2?.placedPositions) && pr2.placedPositions.length > 0) { didSc = true; onS = true; scaff.push(...pr2.placedPositions); }
+              if (api.aborted) return;
+              if (pr2?.ok || (pr2?.heightGained ?? 0) > 0) break;
+            }
+          }
+        }
+      }
+      if (!onS && v0?.position && eyeReach(v0.position, lp) > 4.5) await api.actions.moveNear({ position: { x: lp.x + 0.5, y: lp.y > fY + 1 ? fY : lp.y, z: lp.z + 0.5 }, distance: 1.2, verticalTolerance: 2, timeoutMs: 8000 });
+      let dr = await api.actions.dig({ position: lp, blockName: tree.logName ?? (blockName || null), clearOccludingLeaves: true });
+      if (api.aborted) return;
+      if (!(dr && dr.ok !== false && (!dr.outcome || dr.outcome === 'success')) && (dr?.reason === 'footing_protected' || dr?.reason === 'footing_support')) {
+        await stepOffTreePos(lp, minY);
+        if (api.aborted) return;
+        dr = await api.actions.dig({ position: lp, blockName: tree.logName ?? (blockName || null), clearOccludingLeaves: true });
+        if (api.aborted) return;
+      }
+      if (dr && dr.ok !== false && (!dr.outcome || dr.outcome === 'success')) { dugTreeKeys.add(posKey(lp)); positions.push(lp); treeDug += 1; lastBlockName = tree.logName ?? lastBlockName; lastSuccessDigResult = dr; } else { lastFailureReason = dr?.reason || 'dig_failed'; lastFailureDigResult = dr; }
+    };
+    try {
+      for (const lp of mainTreeLogs) {
+        if (api.aborted) break;
+        await digTreeLog(lp);
+      }
+    } finally {
+      if (!api.aborted && (didSc || scaff.length > 0) && typeof api.actions.reclaimScaffolds === 'function') {
+        try {
+          let remRes = await api.actions.reclaimScaffolds({
+            positions: scaff,
+            includeActive: true,
+            onlyOrigin: 'tree',
+            maxDistance: 14,
+          });
+          let rem = Array.isArray(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+          for (let round = 0; round < 3 && !api.aborted && rem.length > 0; round += 1) {
+            let topR = rem[0];
+            for (const q of rem) if (q.y > topR.y) topR = q;
+            const va = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+            if (api.aborted) break;
+            const onRem = Boolean(va?.position && rem.some((p) => computeFootingPositions(va.position).some((c) => posKey(c) === posKey(p))));
+            if (onRem) {
+              await stepOffTreePos(topR, minY);
+            } else if (va?.position && eyeReach(va.position, topR) > 4.5) {
+              await api.actions.moveNear({
+                position: { x: topR.x + 0.5, y: Math.min(minY, topR.y), z: topR.z + 0.5 },
+                distance: 3.0,
+                verticalTolerance: 3,
+                maxDropDown: 5,
+                timeoutMs: 5000,
+              });
+            } else if (round > 0) {
+              break;
+            }
+            if (api.aborted) break;
+            remRes = await api.actions.reclaimScaffolds({
+              positions: rem,
+              includeActive: true,
+              onlyOrigin: 'tree',
+              maxDistance: 14,
+            });
+            const nextRem = Array.isArray(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+            if ((remRes?.reclaimedCount ?? 0) === 0 && !onRem && nextRem.length === rem.length) break;
+            rem = nextRem;
+          }
+        } catch {}
+      }
+    }
+    if (!api.aborted && treeStumps.length > 0) {
+      for (const sp of treeStumps) {
+        if (api.aborted) break;
+        await digTreeLog(sp);
+      }
+    }
+    if (pickUpDrops && treeDug > 0 && !api.aborted && typeof api.sense?.findEntity === 'function') {
+      await collectNearbyItemDrops(api, 9, { waitMs: 350, expectedCount: treeDug });
+    }
+    return treeDug;
+  };
   if (finishTree && requestedCount >= 2 && isLogTarget && typeof api.sense?.scanNaturalTree === 'function') {
     while (positions.length < requestedCount && !api.aborted) {
       const sTree = await readSocialContext(api, Math.max(24, maxDistance)), scanArgs = { maxDistance: Math.min(24, maxDistance), excludePositions: buildExcludeList(null) };
@@ -393,28 +599,7 @@ export async function run(api, params) {
       else if (blockName && !singleIsWoodAlias) scanArgs.species = blockName;
       const tree = await api.sense.scanNaturalTree(scanArgs);
       if (api.aborted || !tree?.found || !Array.isArray(tree.logs) || tree.logs.length === 0) break;
-      const uniq = [], uSeen = new Set();
-      for (const r of tree.logs) { const lp = { x: Math.floor(r.x), y: Math.floor(r.y), z: Math.floor(r.z) }, lk = posKey(lp); if (lk && !uSeen.has(lk)) { uSeen.add(lk); uniq.push(lp); } if (lk) permanentExcludes.set(lk, lp); }
-      const bKeys = new Set((tree.basePositions ?? []).map(posKey).filter(Boolean)), minY = typeof tree.minY === 'number' ? tree.minY : Math.min(...uniq.map((l) => l.y));
-      const ord = bKeys.size > 0 && uniq.length > bKeys.size ? [...uniq.filter((l) => !bKeys.has(posKey(l)) && l.y <= minY + 4).sort((a, b) => a.y - b.y), ...uniq.filter((l) => !bKeys.has(posKey(l)) && l.y > minY + 4).sort((a, b) => b.y - a.y), ...uniq.filter((l) => bKeys.has(posKey(l))).sort((a, b) => a.y - b.y)] : [...uniq].sort((a, b) => a.y - b.y);
-      const scaff = []; let treeDug = 0;
-      try {
-        for (const lp of ord) {
-          if (api.aborted || isPlayerMiningPos(sTree, lp)) continue;
-          let v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
-          if (v0?.position) selfPosCache = v0.position;
-          const fY0 = v0?.position ? Math.floor(v0.position.y) : minY, hD = v0?.position ? Math.hypot(v0.position.x - (lp.x + 0.5), v0.position.z - (lp.z + 0.5)) : Infinity;
-          if (hD > 3.0) { await api.actions.moveNear({ position: { x: lp.x + 0.5, y: lp.y > fY0 ? fY0 : lp.y, z: lp.z + 0.5 }, distance: 1.8, verticalTolerance: 2, timeoutMs: 8000 }); if (api.aborted) break; v0 = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : v0; }
-          const fY = v0?.position ? Math.floor(v0.position.y) : fY0; let onS = false;
-          if (lp.y - fY > 4 && typeof api.actions.pillarScaffold === 'function') { const pr = await api.actions.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(lp.y - (fY + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true }); if (Array.isArray(pr?.placedPositions) && pr.placedPositions.length > 0) { onS = true; scaff.push(...pr.placedPositions); } }
-          if (!onS && hD <= 3.0 && v0?.position && Math.hypot(v0.position.x - (lp.x + 0.5), v0.position.y + 1.62 - (lp.y + 0.5), v0.position.z - (lp.z + 0.5)) > 4.5) await api.actions.moveNear({ position: { x: lp.x + 0.5, y: lp.y > fY + 1 ? fY : lp.y, z: lp.z + 0.5 }, distance: 1.8, verticalTolerance: 2, timeoutMs: 8000 });
-          const dr = await api.actions.dig({ position: lp, blockName: tree.logName ?? (blockName || null) });
-          if (dr && dr.ok !== false && (!dr.outcome || dr.outcome === 'success')) { positions.push(lp); treeDug += 1; lastBlockName = tree.logName ?? lastBlockName; lastSuccessDigResult = dr; } else { lastFailureReason = dr?.reason || 'dig_failed'; lastFailureDigResult = dr; }
-        }
-      } finally { if (!api.aborted && scaff.length > 0 && typeof api.actions.reclaimScaffolds === 'function') { try { await api.actions.reclaimScaffolds({ positions: scaff }); } catch {} } }
-      if (pickUpDrops && treeDug > 0 && !api.aborted && typeof api.sense?.findEntity === 'function') {
-        await collectNearbyItemDrops(api, 9, { waitMs: 350, expectedCount: treeDug });
-      }
+      await fellScannedTree(tree, sTree);
     }
   }
 
@@ -568,6 +753,24 @@ export async function run(api, params) {
       break;
     }
 
+    const foundNameLower = String(found.name ?? '').trim().toLowerCase();
+    const foundIsNaturalLog = !foundNameLower.startsWith('stripped_') && /_(log|stem)$/.test(foundNameLower);
+    if (finishTree && requestedCount >= 2 && isLogTarget && foundIsNaturalLog && typeof api.sense?.scanNaturalTree === 'function') {
+      const logTree = await api.sense.scanNaturalTree({ position: found.position, maxDy: 14 });
+      if (api.aborted) return abortOut(found);
+      if (logTree?.found && logTree.isNatural && Array.isArray(logTree.logs) && logTree.logs.length > 0) {
+        await fellScannedTree(logTree, socialCtx);
+        roamState.hops = 0; sawPlayerMiningYield = false; miningYieldSkips = 0;
+        continue;
+      }
+      if (logTree?.rejectedReason === 'player_building_protected') {
+        lastFailureReason = 'player_building_protected';
+        lastFailedBlock = found;
+        if (foundKey) permanentExcludes.set(foundKey, found.position);
+        continue;
+      }
+    }
+
     const distPre = typeof found.distance === 'number' ? found.distance : Infinity;
     if (
       typeof api.sense?.vitals === 'function' &&
@@ -676,6 +879,23 @@ export async function run(api, params) {
       return { ok: true, reason: 'mined', blockName: lastBlockName, position: found.position, digResult };
     }
     await api.sleep(80);
+  }
+
+  if (isLogTarget && !api.aborted && typeof api.actions?.reclaimScaffolds === 'function') {
+    try {
+      const vEnd = typeof api.sense?.vitals === 'function' ? await api.sense.vitals() : null;
+      if (!api.aborted && (vEnd?.pendingTreeScaffolds ?? 0) > 0) {
+        const rLeft = await api.actions.reclaimScaffolds({ positions: [], includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+        if (!api.aborted && Array.isArray(rLeft?.remainingPositions) && rLeft.remainingPositions.length > 0) {
+          let topL = rLeft.remainingPositions[0];
+          for (const q of rLeft.remainingPositions) if (q.y > topL.y) topL = q;
+          await api.actions.moveNear({ position: { x: topL.x + 0.5, y: topL.y, z: topL.z + 0.5 }, distance: 2.5, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 5000 }).catch(() => {});
+          if (!api.aborted) {
+            await api.actions.reclaimScaffolds({ positions: rLeft.remainingPositions, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+          }
+        }
+      }
+    } catch {}
   }
 
   if (pickUpDrops && positions.length > 0 && !api.aborted) await collectNearbyItemDrops(api, 6);

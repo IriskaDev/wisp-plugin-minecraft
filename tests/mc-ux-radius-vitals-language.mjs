@@ -205,8 +205,8 @@ async function main() {
       idxLen <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
       `PlaybookIndex 长度不得超 ${PLAY_PLAYBOOK_INDEX_MAX_CHARS}，实际=${idxLen}`,
     );
-    assert.equal(idx.topics.length, 6);
-    assert.equal(idx.suggestedSections.length, 4);
+    assert.ok(idx.topics.length >= 7);
+    assert.ok(idx.suggestedSections.length >= 5);
 
     const guardrailsText = idx.guardrails.join('\n');
     assert.ok(!guardrailsText.includes('40 格') && !guardrailsText.includes('40格'));
@@ -2050,6 +2050,164 @@ async function main() {
     assert.equal(fullProp.inventoryFull, true);
     const fullLine = formatProprioceptionViewLine(fullProp);
     assert.ok(fullLine.includes('背包已满'), `满包时本体感知应包含背包已满信号: ${fullLine}`);
+  });
+
+  await test('12. 多人公屏对话对象判断提示词、同世界伙伴清单与同伴发言/视线标注', async () => {
+    const idx = MC_PLAYBOOK_PROVIDER.getIndex('ent_multi');
+    assert.ok(
+      idx.guardrails.some((g) => g.includes('判断是否对你说') && g.includes('stay_silent')),
+      'MC_PLAYBOOK_GUARDRAILS 应提示公屏先判断是否对己说话并允许 stay_silent',
+    );
+    const helpSec = MC_PLAYBOOK_PROVIDER.getSection('ent_multi', 'help_etiquette');
+    assert.ok(
+      helpSec !== null &&
+        helpSec.content.includes('是不是对你说的') &&
+        helpSec.content.includes('插嘴') &&
+        helpSec.content.includes('不做任何回应'),
+      'help_etiquette 应包含先判断对象、再判断插嘴、允许不做回应规则',
+    );
+
+    const bot = createFakeBot('DeepSeekChan', new Vec3(0, 64, 0));
+    const userEnt = {
+      id: 101,
+      type: 'player',
+      username: 'Iriska',
+      position: new Vec3(0, 64, 4),
+      yaw: 0, // looking -Z toward (0,64,0) where DeepSeekChan stands
+      headYaw: 0,
+      pitch: 0,
+    };
+    const peerEnt = {
+      id: 102,
+      type: 'player',
+      username: 'Jiminai',
+      position: new Vec3(3, 64, 4),
+      yaw: 0,
+      headYaw: 0,
+      pitch: 0,
+    };
+    bot.entity.id = 100;
+    bot.entity.username = 'DeepSeekChan';
+    bot.entity.type = 'player';
+    bot.entities = { 100: bot.entity, 101: userEnt, 102: peerEnt };
+    bot.players = {
+      DeepSeekChan: { username: 'DeepSeekChan', entity: bot.entity },
+      Iriska: { username: 'Iriska', entity: userEnt },
+      Jiminai: { username: 'Jiminai', entity: peerEnt },
+    };
+
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'DeepSeekChan', offlineMode: true, viewDistance: 24 },
+      async () => bot,
+    );
+    await conn.connect();
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'mc16-multi-chat-'));
+    const observations = [];
+    const scriptRunner = new WorkerScriptRunner();
+    const scriptStore = new BehaviorScriptStore({
+      dataDir: tmpRoot,
+      builtins: loadBuiltinBehaviors(),
+      validator: scriptRunner,
+      apiReference: BEHAVIOR_API_REFERENCE,
+    });
+    const rt = new CharacterRuntime({
+      entityId: 'ent_ds',
+      username: 'DeepSeekChan',
+      connection: conn,
+      haltBarrier: new PerEntityHaltBarrier('ent_ds'),
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner,
+      scriptStore,
+      defaultViewDistance: 24,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 5000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 250,
+      isUserAccount: (speaker) => speaker === 'Iriska',
+      getWorldCompanions: () => [
+        { entityId: 'ent_jm', username: 'Jiminai', displayName: '吉米奈' },
+      ],
+      onObservation: (o) => observations.push(o),
+      now: () => Date.now(),
+    });
+    try {
+      const sayTool = createMcTools(rt).find((t) => t.name === 'mc_say');
+      assert.ok(sayTool !== undefined && sayTool.description.includes('stay_silent'));
+
+      const view = await rt.renderWorldView();
+      assert.ok(
+        view !== null && view.includes('- 同世界在线伙伴：吉米奈（游戏名 Jiminai）'),
+        `mc-world-view 应列出同世界在线伙伴: ${view}`,
+      );
+
+      // 1) 同伴 Jiminai 在公屏说话应标明「同伴·吉米奈」与 meta.isCompanion
+      bot.emit('chat', 'Jiminai', '好的主人，我马上去砍树');
+      const peerObs = observations.find((o) => o.kind === 'chat' && o.sourceActorId === 'Jiminai');
+      assert.ok(peerObs !== undefined, '应收到同伴公屏聊天观察');
+      assert.ok(
+        peerObs.content.includes('Jiminai（同伴·吉米奈） 说：好的主人，我马上去砍树'),
+        `同伴发言应标注同伴身份，实际: ${peerObs.content}`,
+      );
+      assert.equal(peerObs.meta.isCompanion, true);
+      assert.equal(peerObs.meta.companionDisplayName, '吉米奈');
+
+      // 2) 用户普通聊天不再自动附带视线噪音
+      bot.emit('chat', 'Iriska', '过来帮我拿一下稿子');
+      const selfChatObs = observations.filter((o) => o.kind === 'chat' && o.sourceActorId === 'Iriska').at(-1);
+      assert.ok(selfChatObs !== undefined);
+      assert.equal(
+        selfChatObs.content.includes('视线看向') || selfChatObs.content.includes('正看向'),
+        false,
+        `普通聊天不应自动附带视线提示，实际: ${selfChatObs.content}`,
+      );
+      assert.equal(selfChatObs.meta.playerGaze, undefined);
+
+      // 3) 同伴连续下蹲及周期采样注视均不触发 nonverbal_crouch / nonverbal_gaze 唤醒
+      const obsBeforePeerPoll = observations.length;
+      for (const sneakVal of [true, false, true, false, true]) {
+        peerEnt.sneaking = sneakVal;
+        bot.emit(sneakVal ? 'entityCrouch' : 'entityUncrouch', peerEnt);
+        await rt.pollPerceptionNow();
+      }
+      peerEnt.sneaking = false;
+      const peerNonVerbal = observations
+        .slice(obsBeforePeerPoll)
+        .filter((o) => o.meta?.kind === 'nonverbal_gaze' || o.meta?.kind === 'nonverbal_crouch');
+      assert.equal(peerNonVerbal.length, 0, '同世界同伴施工下蹲或注视不得触发非语言互动唤醒');
+
+      // 4) 按需调用 mc_observe({ scope: 'player_gaze' })（省略 playerName 自动查绑定主人 Iriska）：
+      //    4a) 主人正看向自己 -> targetRelation: 'self', text 含「正看向你」
+      const observeTool = createMcTools(rt).find((t) => t.name === 'mc_observe');
+      assert.ok(observeTool !== undefined);
+      const selfGaze = await observeTool.execute({ scope: 'player_gaze' }, {});
+      assert.equal(selfGaze.ok, true);
+      assert.equal(selfGaze.playerName, 'Iriska');
+      assert.equal(selfGaze.kind, 'entity');
+      assert.equal(selfGaze.targetRelation, 'self');
+      assert.ok(
+        String(selfGaze.text).includes('正看向你'),
+        `按需查询主人看向自己时应标注正看向你，实际: ${selfGaze.text}`,
+      );
+
+      //    4b) 主人转向正看向同伴 Jiminai -> targetRelation: 'companion', text 含「正看向同伴「吉米奈（游戏名 Jiminai）」」
+      userEnt.yaw = -Math.PI / 2; // +X direction toward Jiminai at (3,64,4)
+      userEnt.headYaw = -Math.PI / 2;
+      const peerGaze = await observeTool.execute({ scope: 'player_gaze' }, {});
+      assert.equal(peerGaze.ok, true);
+      assert.equal(peerGaze.playerName, 'Iriska');
+      assert.equal(peerGaze.kind, 'entity');
+      assert.equal(peerGaze.targetRelation, 'companion');
+      assert.ok(
+        String(peerGaze.text).includes('正看向同伴「吉米奈（游戏名 Jiminai）」'),
+        `按需查询主人看向同伴时应标注正看向同伴，实际: ${peerGaze.text}`,
+      );
+    } finally {
+      await rt.dispose();
+      await conn.disconnect();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   console.log(`\nMC16 总结：通过 ${passed} / ${passed + failed}`);

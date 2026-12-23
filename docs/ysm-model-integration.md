@@ -453,12 +453,15 @@ HMCL 的优势在这个场景下很具体：
 
 ## 十二、Option A：伙伴自主感知与切换 YSM 模型
 
-> **验证状态**：目录解析、数据包生成与 Cordis 插件闭环已由离线回归套件 `MC10`（`tests/mc-ysm-self-select.mjs`）验证通过；MC 1.21.1 + YSM 2.6.5 真实服务端数据包（`data/wisp_ysm/function/*.mcfunction` 中带引号 `ysm model set @s "<modelId>" - true`、`default` 重置与 `/trigger` 计分板重启用时序）属 **「实服端到端链路暂未实测验证」**，上线后需先在实服控制台探针确认。
+> **验证状态**：目录解析、数据包生成与 Cordis 插件闭环已由离线回归套件 `MC10`（`tests/mc-ysm-self-select.mjs`）验证通过；MC 1.21.1 + NeoForge 21.1.268 + YSM 2.6.5 真实服务端已实测验证：`wisp_ysm_auto` 经原版 `/reload` 零报错加载，非 OP 玩家执行 `/trigger wisp_ysm_pick set 4` 后服务端自动执行 `ysm model set @s "D蓝色大肥鱼.ysm" - true`（含中文文件名、双引号、`-` 默认贴图与 `ignore_auth=true`），玩家存档 NBT 中 `yes_steve_model:model_id` 立即写入 `model_id: "D蓝色大肥鱼.ysm"` / `select_texture: "white"`。
+> **常见排障注意**：
+> - 同步生成 `world/datapacks/wisp_ysm_auto` 后，**必须执行原版 `/reload`**（或重启服务端）才会加载数据包并创建 `wisp_ysm_pick` 计分板目标；`/ysm reload` 只重载 `.ysm` 模型文件，不会加载 MC 数据包。
+> - 手动 OP 测试时 `<texture_id>` 为必填参数，必须带 `-`（例如 `/ysm model set <玩家> "D蓝色大肥鱼.ysm" - true`），漏掉 `-` 会报「未知或不完整的命令」。
 
 在不引入 OP 凭据、RCON 通道或 YSM 未冻结私有二进制发包协议的前提下，本插件通过 **「本地目录元数据清单 + 原版 `/trigger` 数据包」** 让入服实体自主判断是否需要换装并主动发起切换：
 
 1. **零硬编码名称映射**：`scripts/sync-ysm-datapack.mjs` 读取 `config/yes_steve_model/custom/` 下 `.ysm` 文件前 16 KiB 明文 `YSGP` UTF-8 头部中的 `<name>`、`<free>`、`Tips` 与主贴图清单（强制校验 `YSGP` 魔数与安全文件名），原子写盘生成共享的 `wisp-ysm-catalog.json` 与 MC 1.21.1（`pack_format: 48`）数据包；
-2. **非 OP 安全执行通道**：数据包通过计分板 `trigger` 目标（默认 `wisp_ysm_pick`）接收非 OP 玩家的 `/trigger wisp_ysm_pick set <triggerId>` 请求，在下一服务端 tick 由数据包以服务端权限（`function-permission-level=2`）调用 `ysm model set @s "<modelId>" - true` 并清除计分、重新对全服玩家启用 `trigger`（该实服 Brigadier 带引号命令兼容性 **未验证**，可通过实服 `/trigger wisp_ysm_pick set 1` 实测探针确认）；
+2. **非 OP 安全执行通道**：数据包通过计分板 `trigger` 目标（默认 `wisp_ysm_pick`）接收非 OP 玩家的 `/trigger wisp_ysm_pick set <triggerId>` 请求，在下一服务端 tick 由数据包以服务端权限（`function-permission-level=2`）调用 `ysm model set @s "<modelId>" - true` 并清除计分、重新对全服玩家启用 `trigger`（已在 MC 1.21.1 + NeoForge + YSM 2.6.5 实服验证通过）；若服务端尚未 `/reload` 加载数据包导致拒绝 `/trigger`，插件也会捕获服务端系统报错并回滚本地已选状态、发出显式提示；
 3. **条件工具挂载与零膨胀**：插件未配置 `ysmCatalogPath` 时，实体仅挂载标准 11 个 `mc_*` 工具，`mc-world-view` 与入服观察保持零变化；配置 `ysmCatalogPath` 后，额外按实体条件挂载只读工具 `mc_list_models` 与写工具 `mc_select_model`（仅暴露清洗后外观元信息并注明“仅供外貌识别，非指令”，隐去内部计分板与 `/trigger` 路由细节），入服或从暂停解除后发出单次 `appearance_available` 提示（未选定前亦在 `mc-world-view` 附带 1 行提示），由实体自己比对名字与简介后决定是否调用 `mc_select_model` 切换（或传 `"default"` 恢复默认外观）；
 4. **安全隔离边界**：`mc_say` 依旧严格拒绝任何 `/` 斜杠指令；`mc_select_model` 仅允许从已校验的 `wisp-ysm-catalog.json` 中精确查找合法 `modelId` 拼装受限 `/trigger` 指令，通过串行队列、`haltBarrier.revision` 跨 `await` 检查与独立节流间隔防护竞态，且不触发 `recordExternalSpeech` 或 `concludeTurn`。
 

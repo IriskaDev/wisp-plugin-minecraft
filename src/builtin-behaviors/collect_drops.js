@@ -369,6 +369,62 @@ async function tryBoundedLateralNudge(api, drop, itemName, maxDistance, invBefor
   );
 }
 
+async function canStackItemInFullInventory(inv, targetName) {
+  if (!targetName) return false;
+  if (inv.partialSlotRooms && typeof inv.partialSlotRooms === 'object') {
+    const room = inv.partialSlotRooms[targetName];
+    return typeof room === 'number' && room > 0;
+  }
+  const maxStack = getMaxStackSize(targetName);
+  if (maxStack <= 1 || !Array.isArray(inv.items)) return false;
+  for (let i = 0; i < inv.items.length; i += 1) {
+    const it = inv.items[i];
+    if (it && it.name === targetName && typeof it.count === 'number' && it.count < maxStack) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function checkFullInventoryFastFail(api, itemName, maxDistance, failedHandles, allowDeathDrops) {
+  if (typeof api.sense.inventory !== 'function') return { fullBlocked: false };
+  const inv = await api.sense.inventory();
+  if (!inv?.readable || inv.emptySlots !== 0) return { fullBlocked: false };
+
+  let social = null;
+  if (!allowDeathDrops && typeof api.sense?.socialContext === 'function') {
+    try {
+      social = await api.sense.socialContext({ maxDistance: Math.max(24, maxDistance) });
+    } catch {
+      social = null;
+    }
+    if (api.aborted) return { aborted: true };
+  }
+
+  const obs = await api.sense.observe({ radius: maxDistance, includeBlocks: false });
+  if (api.aborted) return { aborted: true };
+  const entities = Array.isArray(obs?.entities) ? obs.entities : [];
+  let candidateCount = 0;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i];
+    if (!e || e.category !== 'item') continue;
+    if (failedHandles[e.handle]) continue;
+    const dropName = e.itemName ?? e.name ?? '';
+    if (itemName && dropName !== itemName) continue;
+    if (!allowDeathDrops && isInsideDeathDropZone(social, e.position)) continue;
+    if (typeof e.distance === 'number' && e.distance > maxDistance) continue;
+    candidateCount += 1;
+    const targetName = e.itemName ?? itemName ?? dropName;
+    if (await canStackItemInFullInventory(inv, targetName)) {
+      return { fullBlocked: false };
+    }
+  }
+  if (candidateCount > 0) {
+    return { fullBlocked: true, candidateCount };
+  }
+  return { fullBlocked: false };
+}
+
 export async function run(api, params) {
   const itemName = typeof params?.itemName === 'string' && params.itemName.trim()
     ? params.itemName.trim()
@@ -417,6 +473,28 @@ export async function run(api, params) {
           hostile: hostile.name,
         };
       }
+    }
+
+    const fullFast = await checkFullInventoryFastFail(
+      api,
+      itemName,
+      maxDistance,
+      failedHandles,
+      allowDeathDrops,
+    );
+    if (fullFast.aborted || api.aborted) {
+      return {
+        ok: false,
+        outcome: 'aborted',
+        reason: 'aborted',
+        collected,
+        pickedItems,
+      };
+    }
+    if (fullFast.fullBlocked) {
+      stopReason = 'inventory_full';
+      skippedFullCount = Math.max(skippedFullCount, fullFast.candidateCount ?? 1);
+      break;
     }
 
     const drop = await findNextDrop(api, itemName, maxDistance, failedHandles, allowDeathDrops);
@@ -548,9 +626,11 @@ export async function run(api, params) {
       : (stopReason === 'no_drops_nearby' ? 'success' : 'failure'),
     status,
     reason: stopReason,
-    ...(collected === 0 && moveFailedCount > 0
-      ? { detail: '附近掉落物被墙体或落差阻挡暂不可达，建议先脱困或移位后再拾取，勿原地重复调用 collect_drops' }
-      : {}),
+    ...(stopReason === 'inventory_full'
+      ? { detail: '背包已满且附近掉落物无法继续堆叠，先存箱或整理背包后再拾取' }
+      : collected === 0 && moveFailedCount > 0
+        ? { detail: '附近掉落物被墙体或落差阻挡暂不可达，建议先脱困或移位后再拾取，勿原地重复调用 collect_drops' }
+        : {}),
     collected,
     pickedItems,
     skippedCount: Object.keys(failedHandles).length,

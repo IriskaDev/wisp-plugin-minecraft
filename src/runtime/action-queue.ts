@@ -63,6 +63,8 @@ export interface ActionWatchBaseline {
   readonly registeredAtMs: number;
   /** 启动队列时已在附近（<=16 格）的敌对生物初始距离，防逃跑/迎战 0 步秒自断。 */
   readonly initialHostileDistances?: ReadonlyMap<string, number>;
+  /** 启动队列时已在观测范围内的玩家初始距离（key 为小写显示名），防玩家本就在旁或正在远离时 0 秒自断。 */
+  readonly initialPlayerDistances?: ReadonlyMap<string, number>;
   readonly initialHealth?: number | null;
   readonly initialFood?: number | null;
 }
@@ -500,6 +502,7 @@ export function captureWatchBaseline(
     }
   }
   const initialHostileDistances = new Map<string, number>();
+  const initialPlayerDistances = new Map<string, number>();
   if (Array.isArray(snapshot?.observed)) {
     for (const e of snapshot.observed) {
       if (
@@ -509,15 +512,26 @@ export function captureWatchBaseline(
         e.distance <= 16
       ) {
         initialHostileDistances.set(watchEntityKey(e), e.distance);
+      } else if (
+        e.category === 'player' &&
+        typeof e.distance === 'number' &&
+        Number.isFinite(e.distance)
+      ) {
+        const key = e.displayName.trim().toLowerCase();
+        if (key !== '') {
+          const prev = initialPlayerDistances.get(key);
+          initialPlayerDistances.set(key, prev !== undefined ? Math.min(prev, e.distance) : e.distance);
+        }
       }
     }
   }
   return {
     timeOfDay: normalizeTimeMod(extras.timeOfDay),
-    isRaining: extras.isRaining === true || (extras.thunderState ?? 0) > 0,
+    isRaining: extras.isRaining === true,
     itemCounts,
     registeredAtMs: nowMs,
     initialHostileDistances,
+    initialPlayerDistances,
     initialHealth: snapshot?.vitals?.health ?? null,
     initialFood: snapshot?.vitals?.food ?? null,
   };
@@ -578,6 +592,7 @@ export function evaluateTickWatchEvents(
     readonly observed: readonly ObservedEntity[];
     readonly inventory: InventorySummary | null;
     readonly bot: McBotLike | null;
+    readonly companionNames?: ReadonlySet<string>;
     readonly nowMs: number;
   },
 ): ActionWatchTriggerResult | null {
@@ -686,10 +701,26 @@ export function evaluateTickWatchEvents(
         const hit = ctx.observed.find((e) => {
           if (e.category !== 'player') return false;
           if (e.distance !== null && e.distance > maxDist) return false;
+          const pKey = e.displayName.trim().toLowerCase();
           if (nameFilter !== undefined) {
-            return e.displayName.toLowerCase() === nameFilter || e.displayName.toLowerCase().includes(nameFilter);
+            if (!(e.displayName.toLowerCase() === nameFilter || e.displayName.toLowerCase().includes(nameFilter))) {
+              return false;
+            }
+          } else {
+            if (e.isSpectator === true || e.gamemode === 'spectator') return false;
+            if (ctx.companionNames?.has(pKey) === true) return false;
           }
-          if (e.isSpectator === true || e.gamemode === 'spectator') return false;
+          const initDist = baseline.initialPlayerDistances?.get(pKey);
+          if (initDist !== undefined && initDist <= maxDist) {
+            const approachedCloseLater =
+              initDist > 5 &&
+              ctx.nowMs - baseline.registeredAtMs >= 4_000 &&
+              e.distance !== null &&
+              e.distance <= Math.min(5, initDist - 3.5);
+            if (!approachedCloseLater) {
+              return false;
+            }
+          }
           return true;
         });
         if (hit !== undefined) {
@@ -805,12 +836,12 @@ export function evaluateTickWatchEvents(
         break;
       }
       case 'rain': {
-        const rainingNow = ctx.extras.isRaining === true || (ctx.extras.thunderState ?? 0) > 0;
+        const rainingNow = ctx.extras.isRaining === true;
         if (rainingNow && !baseline.isRaining) {
           return {
             kind: 'rain',
             spec,
-            summary: (ctx.extras.thunderState ?? 0) > 0 ? '开始打雷下雨' : '开始下雨',
+            summary: rainingNow && (ctx.extras.thunderState ?? 0) > 0 ? '开始打雷下雨' : '开始下雨',
             detail: '天气转为下雨/雷暴',
             occurredAtMs: ctx.nowMs,
           };
@@ -905,6 +936,8 @@ export function evaluateRealtimeWatchEvent(
         readonly kind: 'player_chat';
         readonly speaker: string;
         readonly text: string;
+        readonly isCompanion?: boolean;
+        readonly isSpectator?: boolean;
         readonly nowMs: number;
       }
     | {
@@ -927,6 +960,8 @@ export function evaluateRealtimeWatchEvent(
         const spLower = event.speaker.toLowerCase();
         const wantLower = spec.playerName.toLowerCase();
         if (spLower !== wantLower && !spLower.includes(wantLower)) continue;
+      } else if (event.isCompanion === true || event.isSpectator === true) {
+        continue;
       }
       const preview = event.text.length > 60 ? `${event.text.slice(0, 60)}…` : event.text;
       return {

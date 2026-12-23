@@ -23,14 +23,19 @@ import {
   DEFAULT_DEATH_RECOVERY,
   DEFAULT_DEATH_RESPAWN_TIMEOUT_MS,
   DEFAULT_EMOTE_MIN_INTERVAL_MS,
+  DEFAULT_BLUEPRINT_REASONING_EFFORT,
+  buildMcEntityConfigSchema,
   configSchema,
   normalizeYsmEntityModels,
+  resolveAppearancePolicyFromEntityConfig,
   resolveEntityAppearancePolicy,
   resolveMcPluginConfig,
+  type McBlueprintReasoningEffort,
   type McDeathRecoveryPolicy,
   type McEntityAppearanceBinding,
   type McEntityAppearanceMap,
   type McEntityAppearanceRule,
+  type McEntityConfigModelOption,
   type McPluginConfig,
   type ResolvedEntityAppearancePolicy,
   type ResolvedEntityAppearanceRule,
@@ -41,9 +46,11 @@ export const name = 'wisp-plugin-minecraft';
 export const inject = ['kernel', 'entities', 'tools', 'prompts', 'play'] as const;
 
 export {
+  buildMcEntityConfigSchema,
   configSchema,
   MC_PLUGIN_CONFIG_SCHEMA,
   normalizeYsmEntityModels,
+  resolveAppearancePolicyFromEntityConfig,
   resolveEntityAppearancePolicy,
   resolveMcPluginConfig,
   DEFAULT_AUTONOMY_RADIUS_BLOCKS,
@@ -54,14 +61,18 @@ export {
   DEFAULT_DEATH_RECOVERY,
   DEFAULT_DEATH_RESPAWN_TIMEOUT_MS,
   DEFAULT_EMOTE_MIN_INTERVAL_MS,
+  DEFAULT_BLUEPRINT_REASONING_EFFORT,
 };
 export type {
+  McBlueprintReasoningEffort,
   McDeathRecoveryPolicy,
   McEntityAppearanceBinding,
   McEntityAppearanceMap,
   McEntityAppearanceRule,
+  McEntityConfigModelOption,
   McPluginConfig,
   McPluginJsonConfig,
+  McVisionConfig,
   ResolvedEntityAppearancePolicy,
   ResolvedEntityAppearanceRule,
   ResolvedMcPluginConfig,
@@ -84,12 +95,14 @@ export {
   MC_TOOL_NAMES,
   MC_APPEARANCE_TOOL_NAMES,
   MC_EMOTE_TOOL_NAMES,
+  MC_VISION_TOOL_NAMES,
   MC_REFLECTION_TOOL_NAMES,
   MC_REFLECTION_SECTION_NAME,
   MC_WORLD_VIEW_CONTEXT_NAME,
   createMcTools,
   createMcAppearanceTools,
   createMcEmoteTools,
+  createMcVisionTools,
   createMcReflectionTools,
   registerMcEntityTools,
   registerMcReflectionTools,
@@ -97,8 +110,11 @@ export {
   type McToolName,
   type McAppearanceToolName,
   type McEmoteToolName,
+  type McVisionToolName,
   type McReflectionToolName,
 } from './tools.js';
+
+export * from './vision/index.js';
 
 export {
   CharacterRuntime,
@@ -194,6 +210,7 @@ export {
 export {
   McConnection,
   MineflayerSession,
+  installScaffoldingPhysicsPatch,
   makeMineflayerFactory,
   resolveMineflayerVersion,
   classifyMcEntity,
@@ -264,6 +281,9 @@ export {
   type DirectionFootingSummary,
   type PitTopologySummary,
   type LocalSpatialGrid,
+  type LocalFenceEnclosureGate,
+  type LocalFenceEnclosureLivestock,
+  type LocalFenceEnclosureSummary,
   type LocalGeometrySnapshot,
   type InspectVisibleBlocksOptions,
   type InspectDisplayEntityHit,
@@ -310,7 +330,10 @@ export {
 } from './primitives/combat-readiness.js';
 
 export {
+  hasItemCustomName,
+  interactEntity,
   isSignBlockName,
+  readEntityTameSitState,
   updateSignBlock,
   useItemOnBlock,
 } from './primitives/interaction.js';
@@ -322,6 +345,20 @@ export {
   type MilestoneTrackerDeps,
   type SilentMilestoneCategory,
 } from './runtime/milestone-tracker.js';
+
+export {
+  BlueprintCoBuildCoordinator,
+  DEFAULT_COBUILD_BUILDER_TTL_MS,
+  DEFAULT_COBUILD_CLAIM_TTL_MS,
+  DEFAULT_COBUILD_MAX_BATCH_CLAIMS,
+  type BlueprintCoBuildCoordinatorOptions,
+  type CoBuildActiveBuilder,
+  type CoBuildCandidateBlock,
+  type CoBuildClaimInput,
+  type CoBuildClaimResult,
+  type CoBuildStatusSnapshot,
+  type TeamScaffoldRecord,
+} from './runtime/blueprint-cobuild.js';
 
 export {
   BlueprintStore,
@@ -392,6 +429,35 @@ export {
   type McBlueprintArchitectHost,
   type McBlueprintToolName,
 } from './runtime/blueprint-architect.js';
+
+export {
+  BlueprintSiteSandbox,
+  parseFootprintHalfSpan,
+  type BlueprintSiteSandboxInit,
+  type SandboxBounds,
+  type SandboxLiveVoxel,
+  type SandboxNeighborBlueprint,
+  type SandboxSlicePlane,
+  type SliceAxis,
+  type SliceOp,
+  type VirtualBotViewOptions,
+} from './runtime/blueprint-sandbox.js';
+
+export {
+  analyzeBlueprintLiveDiff,
+  analyzeBlueprintSymmetry,
+  analyzeBlueprintTerrainFit,
+  applyBlueprintDraftPatch,
+  renderStudioCameraView,
+  type BlueprintPatchInput,
+  type LiveDiffAnalysisResult,
+  type StudioCameraPreset,
+  type StudioCameraRenderResult,
+  type StudioCameraRequest,
+  type SymmetryAnalysisResult,
+  type SymmetryMismatch,
+  type TerrainFitAnalysisResult,
+} from './runtime/blueprint-studio.js';
 
 export * from './sandbox/index.js';
 export * from './combat/index.js';

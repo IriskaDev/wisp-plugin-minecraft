@@ -25,6 +25,7 @@ const {
 } = await importDist('cerebellum/executor/index.js');
 const { DigSafetyEvaluator, ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
 const { buildDefaultExecutorActions } = await importDist('primitives/movement.js');
+const { installScaffoldingPhysicsPatch } = await importDist('index.js');
 
 const minecraftData = require('minecraft-data');
 const prismarineBlock = require('prismarine-block');
@@ -112,6 +113,7 @@ function createPhysicsBot({ position, velocity = new Vec3(0, 0, 0), yaw = 0, blo
   const bot = {
     version: '1.21.1',
     registry: md121,
+    physics,
     entity: {
       position: new Vec3(position.x, position.y, position.z),
       velocity: new Vec3(velocity.x, velocity.y, velocity.z),
@@ -160,7 +162,7 @@ function createPhysicsBot({ position, velocity = new Vec3(0, 0, 0), yaw = 0, blo
     stepTicks(n = 1) {
       for (let i = 0; i < n; i += 1) {
         const st = new PlayerState(bot, { ...controlState });
-        physics.simulatePlayer(st, world);
+        bot.physics.simulatePlayer(st, world);
         st.apply(bot);
       }
     },
@@ -2235,6 +2237,673 @@ await test('带 doorCenter 的台阶门洞 ascend 步按 doorCenter 居中并收
   assert.equal(repB.outcome, 'success');
   assert.equal(yawLookingAtDoor, true, '带 doorCenter 且 blockOps=[] 绝不可被 canLookaheadSkip 跳过');
   assert.ok(tickB >= 2, `禁止越级跳过后必须先后穿过 doorCenter 再完成终点步，tickB=${tickB}`);
+});
+
+await test('真实物理 ⑪：顺齐平梯(y=71..74)与延伸梯(y=71..75)上下二楼（含离梯落稳 & 顺梯回一楼）', async () => {
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+
+  const buildLadderBot = (topLadderY, startPos) =>
+    createPhysicsBot({
+      position: startPos,
+      yaw: -Math.PI / 2,
+      blockResolver: (x, y, z) => {
+        if (y <= 70) return makeBlock121('stone', { x, y, z });
+        if (x === -1 && z === 0 && y >= 71 && y <= topLadderY) {
+          return makeBlock121('stone_bricks', { x, y, z });
+        }
+        if (x === 0 && z === 0 && y >= 71 && y <= topLadderY) {
+          return makeBlock121('ladder', { x, y, z }, { facing: 'east', waterlogged: false });
+        }
+        if (x >= 1 && x <= 3 && z >= -1 && z <= 1 && y === 74) {
+          return makeBlock121('birch_planks', { x, y, z });
+        }
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+
+  // 1) 齐平梯 y=71..74 爬上二楼 (1,75,0)
+  const flushBot = buildLadderBot(74, { x: 0.5, y: 71, z: 0.5 });
+  const flushUpMoves = [
+    makeMove({ kind: 'ascend', from: { x: 0, y: 71, z: 0 }, to: { x: 0, y: 72, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 72, z: 0 }, to: { x: 0, y: 73, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 73, z: 0 }, to: { x: 0, y: 74, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 74, z: 0 }, to: { x: 1, y: 75, z: 0 }, allowOvershoot: false }),
+  ];
+  const flushReport = await executor.execute(
+    flushBot,
+    { status: 'success', totalCost: 30, nodesVisited: 4, elapsedMs: 1, moves: flushUpMoves },
+    { kind: 'exact', x: 1.5, y: 75, z: 0.5 },
+    defaultActions(),
+    { maxReplans: 0, timeoutMs: 8000 },
+  );
+  assert.equal(flushReport.outcome, 'success', `齐平梯爬上二楼应一次成功: ${flushReport.reason ?? ''}`);
+  assert.ok(flushBot.entity.position.y >= 74.95 && flushBot.entity.onGround, `应稳稳站上二楼 (1,75,0)，实际=${flushBot.entity.position}, onGround=${flushBot.entity.onGround}`);
+
+  // 2) 延伸梯 y=71..75 爬上二楼 (1,75,0) 并稳稳下回一楼 (0,71,0)
+  const extBot = buildLadderBot(75, { x: 0.5, y: 71, z: 0.5 });
+  const extUpMoves = [
+    makeMove({ kind: 'ascend', from: { x: 0, y: 71, z: 0 }, to: { x: 0, y: 72, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 72, z: 0 }, to: { x: 0, y: 73, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 73, z: 0 }, to: { x: 0, y: 74, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'ascend', from: { x: 0, y: 74, z: 0 }, to: { x: 0, y: 75, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'traverse', from: { x: 0, y: 75, z: 0 }, to: { x: 1, y: 75, z: 0 }, allowOvershoot: false }),
+  ];
+  const extUpReport = await executor.execute(
+    extBot,
+    { status: 'success', totalCost: 35, nodesVisited: 5, elapsedMs: 1, moves: extUpMoves },
+    { kind: 'exact', x: 1.5, y: 75, z: 0.5 },
+    defaultActions(),
+    { maxReplans: 0, timeoutMs: 8000 },
+  );
+  assert.equal(extUpReport.outcome, 'success', `延伸梯爬上二楼应一次成功: ${extUpReport.reason ?? ''}`);
+  assert.ok(extBot.entity.position.y >= 74.95 && extBot.entity.onGround, `延伸梯顶应站稳二楼 (1,75,0)，实际=${extBot.entity.position}`);
+
+  const extDownMoves = [
+    makeMove({ kind: 'traverse', from: { x: 1, y: 75, z: 0 }, to: { x: 0, y: 75, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 75, z: 0 }, to: { x: 0, y: 74, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 74, z: 0 }, to: { x: 0, y: 73, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 73, z: 0 }, to: { x: 0, y: 72, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 72, z: 0 }, to: { x: 0, y: 71, z: 0 }, allowOvershoot: false }),
+  ];
+  const extDownReport = await executor.execute(
+    extBot,
+    { status: 'success', totalCost: 35, nodesVisited: 5, elapsedMs: 1, moves: extDownMoves },
+    { kind: 'exact', x: 0.5, y: 71, z: 0.5 },
+    defaultActions(),
+    { maxReplans: 0, timeoutMs: 8000 },
+  );
+  assert.equal(extDownReport.outcome, 'success', `顺延伸梯从二楼下回一楼应成功: ${extDownReport.reason ?? ''}`);
+  assert.ok(extBot.entity.position.y <= 71.2 && extBot.entity.onGround, `顺梯下楼应落稳一楼 (0,71,0)，实际=${extBot.entity.position}`);
+});
+
+await test('19. 真实物理 ⑫：穿过关闭/已开栅栏门后自动关闭（有其他玩家在门边时跳过防夹人）', async () => {
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+
+  const makeGateScenario = ({ initialOpen, otherPlayers = {} }) => {
+    const bot = createPhysicsBot({
+      position: { x: 0.5, y: 65, z: 0.5 },
+      yaw: -Math.PI / 2,
+      blockResolver: (x, y, z) => {
+        if (y <= 64) return makeBlock121('grass_block', { x, y, z });
+        if (x === 2 && y === 65 && (z === -1 || z === 1)) return makeBlock121('oak_fence', { x, y, z });
+        if (x === 2 && y === 65 && z === 0) return makeBlock121('oak_fence_gate', { x, y, z }, { facing: 'east', open: initialOpen });
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+    bot.entities = otherPlayers;
+    const doorCalls = [];
+    const moves = [
+      makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 0 }, to: { x: 1, y: 65, z: 0 } }),
+      makeMove({
+        kind: 'traverse',
+        from: { x: 1, y: 65, z: 0 },
+        to: { x: 2, y: 65, z: 0 },
+        allowOvershoot: false,
+        blockOps: initialOpen ? [] : [{ kind: 'open_door', pos: { x: 2, y: 65, z: 0 }, expectedBlockName: 'oak_fence_gate', desiredOpen: true }],
+      }),
+      makeMove({ kind: 'traverse', from: { x: 2, y: 65, z: 0 }, to: { x: 3, y: 65, z: 0 } }),
+    ];
+    const actions = defaultActions({
+      openDoor: async (pos, opts) => {
+        const wantOpen = opts?.desiredOpen !== false;
+        doorCalls.push({ pos: { ...pos }, desiredOpen: wantOpen });
+        bot.setBlock(pos, 'oak_fence_gate', { facing: 'east', open: wantOpen });
+        return { ok: true };
+      },
+    });
+    return { bot, moves, actions, doorCalls };
+  };
+
+  // 19a: 关闭的栅栏门 -> 自动开门穿出后自动关门，doorsOpened 保持为 1
+  const sA = makeGateScenario({ initialOpen: false });
+  const rA = await executor.execute(
+    sA.bot,
+    { status: 'success', totalCost: 20, nodesVisited: 4, elapsedMs: 1, moves: sA.moves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    sA.actions,
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rA.outcome, 'success');
+  assert.equal(rA.doorsOpened, 1, '自动回关栅栏门不应重复计入 doorsOpened');
+  assert.equal(sA.doorCalls.length, 2, `19a 应开一次再关一次，实际=${JSON.stringify(sA.doorCalls)}`);
+  assert.equal(sA.doorCalls[0].desiredOpen, true);
+  assert.equal(sA.doorCalls[1].desiredOpen, false);
+  assert.equal(sA.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, false, '穿出后栅栏门应已恢复关闭');
+
+  // 19b: 原先已打开的栅栏门且无人靠近 -> 穿出后自动关门
+  const sB = makeGateScenario({ initialOpen: true });
+  const rB = await executor.execute(
+    sB.bot,
+    { status: 'success', totalCost: 16, nodesVisited: 4, elapsedMs: 1, moves: sB.moves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    sB.actions,
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rB.outcome, 'success');
+  assert.equal(sB.doorCalls.length, 1, `19b 穿过已打开的栅栏门后应自动关门，实际=${JSON.stringify(sB.doorCalls)}`);
+  assert.equal(sB.doorCalls[0].desiredOpen, false);
+  assert.equal(sB.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, false);
+
+  // 19c: 原先已打开的栅栏门且 2.5 格内有其他玩家 -> 跳过自动关门防夹人
+  const sC = makeGateScenario({
+    initialOpen: true,
+    otherPlayers: {
+      p1: { id: 99, type: 'player', username: 'IriskaDev', position: new Vec3(2.5, 65, 2.2) },
+    },
+  });
+  const rC = await executor.execute(
+    sC.bot,
+    { status: 'success', totalCost: 16, nodesVisited: 4, elapsedMs: 1, moves: sC.moves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    sC.actions,
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rC.outcome, 'success');
+  assert.equal(sC.doorCalls.length, 0, '其他玩家在门边 2.5 格内时应跳过自动关门，避免夹人');
+  assert.equal(sC.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, true);
+});
+
+await test('20. checkTargetShiftReplan 在行进中途无急刹切换新路径，无多余 clearControlStates', async () => {
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+  const bot = createPhysicsBot({
+    position: { x: 0.5, y: 65, z: 0.5 },
+    yaw: -Math.PI / 2,
+    blockResolver: (x, y, z) => (y <= 64 ? makeBlock121('grass_block', { x, y, z }) : makeBlock121('air', { x, y, z })),
+  });
+  let shifted = false;
+  let clearCallsDuringMove = 0;
+  const origClear = bot.clearControlStates;
+  bot.clearControlStates = () => {
+    clearCallsDuringMove += 1;
+    origClear();
+  };
+  const initialMoves = [
+    makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 0 }, to: { x: 1, y: 65, z: 0 } }),
+    makeMove({ kind: 'traverse', from: { x: 1, y: 65, z: 0 }, to: { x: 2, y: 65, z: 0 } }),
+    makeMove({ kind: 'traverse', from: { x: 2, y: 65, z: 0 }, to: { x: 3, y: 65, z: 0 }, allowOvershoot: false }),
+  ];
+  let clearCallsBeforeSwitch = 0;
+  const rep = await executor.execute(
+    bot,
+    { status: 'success', totalCost: 15, nodesVisited: 4, elapsedMs: 1, moves: initialMoves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    defaultActions(),
+    {
+      maxReplans: 0,
+      timeoutMs: 6000,
+      checkTargetShiftReplan: (curPos) => {
+        if (!shifted && curPos.x >= 1.2) {
+          shifted = true;
+          clearCallsBeforeSwitch = clearCallsDuringMove;
+          return {
+            goal: { kind: 'exact', x: 2.5, y: 65, z: 2.5 },
+            plan: {
+              status: 'success',
+              totalCost: 14,
+              nodesVisited: 3,
+              elapsedMs: 1,
+              moves: [
+                makeMove({ kind: 'traverse', from: { x: 1, y: 65, z: 0 }, to: { x: 2, y: 65, z: 0 } }),
+                makeMove({ kind: 'traverse', from: { x: 2, y: 65, z: 0 }, to: { x: 2, y: 65, z: 1 } }),
+                makeMove({ kind: 'traverse', from: { x: 2, y: 65, z: 1 }, to: { x: 2, y: 65, z: 2 }, allowOvershoot: false }),
+              ],
+            },
+          };
+        }
+        return null;
+      },
+    },
+  );
+  assert.equal(rep.outcome, 'success', `热切换新路径应到达新目标: ${rep.reason ?? ''}`);
+  assert.equal(shifted, true);
+  assert.equal(clearCallsBeforeSwitch, 0, 'checkTargetShiftReplan 切换前及切换瞬间不得调用 clearControlStates 急刹');
+  assert.ok(Math.hypot(bot.entity.position.x - 2.5, bot.entity.position.z - 2.5) <= 0.65, `应抵达新终点 (2.5,65,2.5)，实际=${bot.entity.position}`);
+});
+
+await test('21. 竹脚手架(scaffolding)执行器：登顶门槛 >= step.to.y - 0.005、潜行下降开 sneak、站顶不误触 sneak/jump', async () => {
+  const executor = new MovementExecutor({ sliceMs: 20, graceTicks: 60 });
+
+  const makeMockVerticalBot = ({ startPos, blockAt }) => {
+    const controls = Object.fromEntries(ALL_CONTROLS.map((k) => [k, false]));
+    const sneakSnapshots = [];
+    const jumpSnapshots = [];
+    let tickCount = 0;
+    const bot = {
+      entity: {
+        position: new Vec3(startPos.x, startPos.y, startPos.z),
+        velocity: new Vec3(0, 0, 0),
+        yaw: -Math.PI / 2,
+        pitch: 0,
+        onGround: true,
+        isInWater: false,
+      },
+      blockAt,
+      setControlState(name, val) {
+        controls[name] = Boolean(val);
+      },
+      clearControlStates() {
+        for (const k of ALL_CONTROLS) controls[k] = false;
+      },
+      async waitForTicks(n = 1) {
+        for (let i = 0; i < n; i += 1) {
+          tickCount += 1;
+          sneakSnapshots.push({ tick: tickCount, y: bot.entity.position.y, x: bot.entity.position.x, sneak: controls.sneak });
+          jumpSnapshots.push({ tick: tickCount, y: bot.entity.position.y, x: bot.entity.position.x, jump: controls.jump });
+          if (controls.jump) {
+            bot.entity.position = new Vec3(bot.entity.position.x, bot.entity.position.y + 0.03, bot.entity.position.z);
+            bot.entity.onGround = false;
+          } else if (controls.sneak && Math.floor(bot.entity.position.y) >= 65) {
+            const curCell = blockAt(bot.entity.position);
+            const belowCell = blockAt(new Vec3(bot.entity.position.x, bot.entity.position.y - 0.1, bot.entity.position.z));
+            if (curCell?.name === 'scaffolding' || belowCell?.name === 'scaffolding') {
+              bot.entity.position = new Vec3(bot.entity.position.x, Math.max(65, bot.entity.position.y - 0.12), bot.entity.position.z);
+            }
+          }
+          if (controls.forward) {
+            bot.entity.position = new Vec3(bot.entity.position.x + 0.12, bot.entity.position.y, bot.entity.position.z);
+          }
+          if (bot.entity.position.y >= 67.995 && !controls.sneak && !controls.jump) {
+            bot.entity.onGround = true;
+          }
+        }
+      },
+    };
+    return { bot, sneakSnapshots, jumpSnapshots };
+  };
+
+  const scafBlockAt = (pos) => {
+    const x = Math.floor(pos.x);
+    const y = Math.floor(pos.y);
+    const z = Math.floor(pos.z);
+    if (y <= 64) return makeBlock121('stone', { x, y, z });
+    if (x === 0 && z === 0 && y >= 65 && y <= 67) return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false });
+    if (x === 1 && z === 0 && y === 67) return makeBlock121('stone', { x, y, z });
+    return makeBlock121('air', { x, y, z });
+  };
+
+  // 21a. 从脚手架顶部 (0,67,0) 爬上顶面 (0,68,0)：在 y=67.95 时未达门槛不得提前结束，必须跳上 >= 67.995 才算完成
+  {
+    const { bot, sneakSnapshots } = makeMockVerticalBot({ startPos: { x: 0.5, y: 67.93, z: 0.5 }, blockAt: scafBlockAt });
+    const rep = await executor.execute(
+      bot,
+      {
+        status: 'success',
+        totalCost: 8,
+        nodesVisited: 1,
+        elapsedMs: 1,
+        moves: [makeMove({ kind: 'ascend', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 68, z: 0 }, allowOvershoot: false })],
+      },
+      { kind: 'exact', x: 0.5, y: 68, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 4000 },
+    );
+    assert.equal(rep.outcome, 'success');
+    assert.ok(bot.entity.position.y >= 67.995, `离开脚手架顶端必须高于 67.995 顶碰撞面才判成功，实际=${bot.entity.position.y}`);
+    assert.equal(sneakSnapshots.some((s) => s.sneak), false, '爬上脚手架顶端过程不得触发 sneak');
+  }
+
+  // 21b. 垂直沿脚手架 downward 下降必须按住 sneak=true（与梯子 sneak=false 严格区分）
+  {
+    const { bot, sneakSnapshots } = makeMockVerticalBot({ startPos: { x: 0.5, y: 68, z: 0.5 }, blockAt: scafBlockAt });
+    const downMoves = [
+      makeMove({ kind: 'downward', from: { x: 0, y: 68, z: 0 }, to: { x: 0, y: 67, z: 0 }, allowOvershoot: false }),
+      makeMove({ kind: 'downward', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 66, z: 0 }, allowOvershoot: false }),
+      makeMove({ kind: 'downward', from: { x: 0, y: 66, z: 0 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false }),
+    ];
+    const downRep = await executor.execute(
+      bot,
+      { status: 'success', totalCost: 20, nodesVisited: 3, elapsedMs: 1, moves: downMoves },
+      { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 4000 },
+    );
+    assert.equal(downRep.outcome, 'success', `竹脚手架潜行下降应成功: ${downRep.reason ?? ''}`);
+    assert.ok(sneakSnapshots.some((s) => s.sneak === true), '沿竹脚手架 downward 下降时必须持续按住 sneak=true');
+
+    // 对比：普通梯子 downward 保持 sneak=false
+    const ladderOnlyAt = (pos) => {
+      const x = Math.floor(pos.x);
+      const y = Math.floor(pos.y);
+      const z = Math.floor(pos.z);
+      if (y <= 64) return makeBlock121('stone', { x, y, z });
+      if (x === 0 && z === 0 && y >= 65 && y <= 67) return makeBlock121('ladder', { x, y, z }, { facing: 'east', waterlogged: false });
+      return makeBlock121('air', { x, y, z });
+    };
+    const { bot: lBot, sneakSnapshots: lSneak } = makeMockVerticalBot({ startPos: { x: 0.5, y: 67, z: 0.5 }, blockAt: ladderOnlyAt });
+    await lBot.waitForTicks(1);
+    lBot.waitForTicks = async () => {
+      lBot.entity.position = new Vec3(0.5, 65, 0.5);
+      lBot.entity.onGround = true;
+    };
+    const origSetL = lBot.setControlState;
+    const lSneakRecorded = [];
+    lBot.setControlState = (n, v) => {
+      if (n === 'sneak') lSneakRecorded.push(Boolean(v));
+      origSetL(n, v);
+    };
+    await executor.execute(
+      lBot,
+      { status: 'success', totalCost: 8, nodesVisited: 1, elapsedMs: 1, moves: [makeMove({ kind: 'downward', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false })] },
+      { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 2000 },
+    );
+    assert.equal(lSneakRecorded.some((v) => v === true), false, '梯子 downward 下降不得按 sneak');
+  }
+
+  // 21c. 站在竹脚手架顶端 horizontal traverse 走上邻接实心块时（且紧邻深坑），绝不误按 sneak 下沉也绝不误按 jump
+  {
+    const { bot, sneakSnapshots, jumpSnapshots } = makeMockVerticalBot({ startPos: { x: 0.25, y: 68, z: 0.5 }, blockAt: scafBlockAt });
+    const travRep = await executor.execute(
+      bot,
+      {
+        status: 'success',
+        totalCost: 8,
+        nodesVisited: 1,
+        elapsedMs: 1,
+        moves: [makeMove({ kind: 'traverse', from: { x: 0, y: 68, z: 0 }, to: { x: 1, y: 68, z: 0 }, allowOvershoot: false })],
+      },
+      { kind: 'exact', x: 1.5, y: 68, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 4000 },
+    );
+    assert.equal(travRep.outcome, 'success');
+    assert.equal(
+      sneakSnapshots.filter((s) => s.x < 1.3).some((s) => s.sneak),
+      false,
+      '站在脚手架顶或碰撞箱仍压着脚手架边沿走动时不得误按 sneak 下沉',
+    );
+    assert.equal(jumpSnapshots.some((s) => s.jump), false, '站在脚手架实顶面平走离开时不得误按 jump');
+  }
+
+  // 21d. 直接停在脚手架顶面居中微调 (needsFineCenter)，也绝不误按 sneak 下沉
+  {
+    const { bot, sneakSnapshots } = makeMockVerticalBot({ startPos: { x: 0.32, y: 68, z: 0.5 }, blockAt: scafBlockAt });
+    const centerRep = await executor.execute(
+      bot,
+      {
+        status: 'success',
+        totalCost: 6,
+        nodesVisited: 1,
+        elapsedMs: 1,
+        moves: [makeMove({ kind: 'traverse', from: { x: 0, y: 68, z: 0 }, to: { x: 0, y: 68, z: 0 }, allowOvershoot: false })],
+      },
+      { kind: 'exact', x: 0.5, y: 68, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 4000 },
+    );
+    assert.equal(centerRep.outcome, 'success');
+    assert.equal(sneakSnapshots.some((s) => s.sneak), false, '在脚手架顶端居中停步不得触发 sneak 下沉');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 22. 真实 prismarine-physics MC 1.21.1 竹脚手架攀爬、停顶与潜行下降端到端测试
+// ---------------------------------------------------------------------------
+await test('22. 真实 prismarine-physics 1.21.1 + installScaffoldingPhysicsPatch：走入竹脚手架、爬顶、踏屋顶及潜行降落', async () => {
+  const executor = new MovementExecutor({ sliceMs: 50, graceTicks: 60 });
+
+  const scaffoldWorld = (x, y, z) => {
+    if (y <= 64) return makeBlock121('stone', { x, y, z });
+    if (x === 0 && z === 0 && y >= 65 && y <= 67) {
+      return makeBlock121('scaffolding', { x, y, z }, { bottom: false, distance: 0, waterlogged: false });
+    }
+    if (x === 1 && z === 0 && y === 67) {
+      return makeBlock121('stone', { x, y, z });
+    }
+    return makeBlock121('air', { x, y, z });
+  };
+
+  // 22d 对照：确认 1.21.1 原版 scaffolding 的静态 shapes 非空（未打补丁时会被外圈腿柱挡住无法走进柱体）
+  const rawScaff = makeBlock121('scaffolding', { x: 0, y: 65, z: 0 }, { bottom: false, distance: 0, waterlogged: false });
+  assert.ok(Array.isArray(rawScaff.shapes) && rawScaff.shapes.length > 0, 'MC 1.21.1 原版 scaffolding shapes 应非空');
+
+  // 22a: 从地面 (0.5,65,1.5) 走入脚手架柱 -> 攀爬至顶 -> 翻上 y=68 顶面 -> 横踏上 y=68 相邻平台 (1.5,68,0.5)
+  {
+    const bot = createPhysicsBot({
+      position: { x: 0.5, y: 65, z: 1.5 },
+      yaw: 0,
+      blockResolver: scaffoldWorld,
+    });
+    installScaffoldingPhysicsPatch(bot);
+
+    const climbAndStepPlan = {
+      status: 'success',
+      totalCost: 24,
+      nodesVisited: 6,
+      elapsedMs: 1,
+      moves: [
+        makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 1 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 65, z: 0 }, to: { x: 0, y: 66, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 66, z: 0 }, to: { x: 0, y: 67, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 68, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'traverse', from: { x: 0, y: 68, z: 0 }, to: { x: 1, y: 68, z: 0 }, allowOvershoot: false }),
+      ],
+    };
+    const rep = await executor.execute(
+      bot,
+      climbAndStepPlan,
+      { kind: 'exact', x: 1.5, y: 68, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(rep.outcome, 'success', `真实物理攀爬竹脚手架踏上平台应成功，实际: ${JSON.stringify(rep)} pos=${JSON.stringify(bot.entity.position)}`);
+    assert.ok(Math.abs(bot.entity.position.x - 1.5) <= 0.35 && Math.abs(bot.entity.position.y - 68) <= 0.1);
+    assert.equal(bot.entity.onGround, true);
+  }
+
+  // 22b: 直接停在脚手架顶端 (0.5,68,0.5)，松键等待 5 ticks 后不得掉回柱内
+  {
+    const bot = createPhysicsBot({
+      position: { x: 0.5, y: 65, z: 1.5 },
+      yaw: 0,
+      blockResolver: scaffoldWorld,
+    });
+    installScaffoldingPhysicsPatch(bot);
+
+    const climbTopPlan = {
+      status: 'success',
+      totalCost: 20,
+      nodesVisited: 5,
+      elapsedMs: 1,
+      moves: [
+        makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 1 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 65, z: 0 }, to: { x: 0, y: 66, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 66, z: 0 }, to: { x: 0, y: 67, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'ascend', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 68, z: 0 }, allowOvershoot: false }),
+      ],
+    };
+    const topRep = await executor.execute(
+      bot,
+      climbTopPlan,
+      { kind: 'exact', x: 0.5, y: 68, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(topRep.outcome, 'success', `攀爬至竹脚手架顶端应成功，实际: ${JSON.stringify(topRep)} pos=${JSON.stringify(bot.entity.position)}`);
+    await bot.waitForTicks(5);
+    assert.ok(bot.entity.position.y >= 67.999, `站稳脚手架顶端后 5 ticks 不得下沉，实际 y=${bot.entity.position.y}`);
+    assert.equal(bot.entity.onGround, true);
+  }
+
+  // 22c: 从脚手架顶端 (0.5,68,0.5) 潜行向下穿过脚手架直达地面 (0.5,65,0.5)
+  {
+    const bot = createPhysicsBot({
+      position: { x: 0.5, y: 68, z: 0.5 },
+      yaw: 0,
+      blockResolver: scaffoldWorld,
+    });
+    installScaffoldingPhysicsPatch(bot);
+    await bot.waitForTicks(1);
+
+    const descendPlan = {
+      status: 'success',
+      totalCost: 15,
+      nodesVisited: 3,
+      elapsedMs: 1,
+      moves: [
+        makeMove({ kind: 'downward', from: { x: 0, y: 68, z: 0 }, to: { x: 0, y: 67, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'downward', from: { x: 0, y: 67, z: 0 }, to: { x: 0, y: 66, z: 0 }, allowOvershoot: false }),
+        makeMove({ kind: 'downward', from: { x: 0, y: 66, z: 0 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false }),
+      ],
+    };
+    const descRep = await executor.execute(
+      bot,
+      descendPlan,
+      { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(descRep.outcome, 'success', `真实物理潜行降落竹脚手架应成功，实际: ${JSON.stringify(descRep)} pos=${JSON.stringify(bot.entity.position)}`);
+    assert.ok(Math.abs(bot.entity.position.y - 65) <= 0.05 && bot.entity.onGround === true);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 23. 连续平地/缓坡/45°斜直切换丝滑疾跑（无每格脉冲断跑），急弯与深崖安全收速
+// ---------------------------------------------------------------------------
+await test('23. 连续平地/缓坡/45°斜直切换保持丝滑连贯疾跑，无每格脉冲断跑，且急弯与深崖仍安全收速', async () => {
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+
+  // 23a. 8 格平坦草地直跑：中间段 (x ∈ [1.2, 5.5]) 应全程保持 sprint=true，0 次脉冲断跑
+  {
+    const flatBot = createPhysicsBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      yaw: -Math.PI / 2,
+      blockResolver: (_x, y, _z) => makeBlock121(y <= 63 ? 'grass_block' : 'air', { x: _x, y, z: _z }),
+    });
+    const sprintEvents = [];
+    const origSet = flatBot.setControlState.bind(flatBot);
+    flatBot.setControlState = (ctrl, val) => {
+      if (ctrl === 'sprint') {
+        sprintEvents.push({ x: flatBot.entity.position.x, val: Boolean(val) });
+      }
+      origSet(ctrl, val);
+    };
+    const moves = [];
+    for (let x = 0; x < 8; x += 1) {
+      moves.push(makeMove({ kind: 'traverse', from: { x, y: 64, z: 0 }, to: { x: x + 1, y: 64, z: 0 }, allowOvershoot: true }));
+    }
+    const rep = await executor.execute(
+      flatBot,
+      { status: 'success', totalCost: 40, nodesVisited: 8, elapsedMs: 1, moves },
+      { kind: 'near', x: 8.5, y: 64, z: 0.5, tolerance: 0.8 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(rep.outcome, 'success', JSON.stringify(rep));
+    assert.equal(rep.completedMoves, 8);
+    const midEvents = sprintEvents.filter((e) => e.x >= 1.2 && e.x <= 5.5);
+    assert.ok(midEvents.length > 0 && midEvents.every((e) => e.val === true), `平地中段不应脉冲断跑: ${JSON.stringify(midEvents)}`);
+  }
+
+  // 23b. 开阔 1 格缓坡起伏：(0,65,0)->(1,65,0)->(2,64,0) descend->(3,64,0)->(4,65,0) ascend->(5..7,65,0)
+  {
+    const hillBot = createPhysicsBot({
+      position: { x: 0.5, y: 65, z: 0.5 },
+      yaw: -Math.PI / 2,
+      blockResolver: (x, y, _z) => {
+        const floorY = x === 2 || x === 3 ? 63 : 64;
+        return makeBlock121(y <= floorY ? 'grass_block' : 'air', { x, y, z: _z });
+      },
+    });
+    const sprintEvents = [];
+    const origSet = hillBot.setControlState.bind(hillBot);
+    hillBot.setControlState = (ctrl, val) => {
+      if (ctrl === 'sprint') {
+        sprintEvents.push({ x: hillBot.entity.position.x, val: Boolean(val) });
+      }
+      origSet(ctrl, val);
+    };
+    const moves = [
+      makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 0 }, to: { x: 1, y: 65, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'descend', from: { x: 1, y: 65, z: 0 }, to: { x: 2, y: 64, z: 0 }, allowOvershoot: false }),
+      makeMove({ kind: 'traverse', from: { x: 2, y: 64, z: 0 }, to: { x: 3, y: 64, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'ascend', from: { x: 3, y: 64, z: 0 }, to: { x: 4, y: 65, z: 0 }, allowOvershoot: false }),
+      makeMove({ kind: 'traverse', from: { x: 4, y: 65, z: 0 }, to: { x: 5, y: 65, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 5, y: 65, z: 0 }, to: { x: 6, y: 65, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 6, y: 65, z: 0 }, to: { x: 7, y: 65, z: 0 }, allowOvershoot: true }),
+    ];
+    const rep = await executor.execute(
+      hillBot,
+      { status: 'success', totalCost: 42, nodesVisited: 7, elapsedMs: 1, moves },
+      { kind: 'near', x: 7.5, y: 65, z: 0.5, tolerance: 0.8 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(rep.outcome, 'success', JSON.stringify(rep));
+    const slopeEvents = sprintEvents.filter((e) => e.x >= 1.5 && e.x <= 4.5);
+    assert.ok(slopeEvents.length > 0 && slopeEvents.every((e) => e.val === true), `1格开阔缓坡上下应保持连贯疾跑: ${JSON.stringify(slopeEvents)}`);
+  }
+
+  // 23c. 45° 斜直切换：中间过渡不得误松 forward
+  {
+    const diagBot = createPhysicsBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      yaw: -Math.PI / 2,
+      blockResolver: (_x, y, _z) => makeBlock121(y <= 63 ? 'grass_block' : 'air', { x: _x, y, z: _z }),
+    });
+    const forwardEvents = [];
+    const origSet = diagBot.setControlState.bind(diagBot);
+    diagBot.setControlState = (ctrl, val) => {
+      if (ctrl === 'forward') {
+        forwardEvents.push({ x: diagBot.entity.position.x, val: Boolean(val) });
+      }
+      origSet(ctrl, val);
+    };
+    const moves = [
+      makeMove({ kind: 'traverse', from: { x: 0, y: 64, z: 0 }, to: { x: 1, y: 64, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'diagonal', from: { x: 1, y: 64, z: 0 }, to: { x: 2, y: 64, z: 1 }, allowOvershoot: true }),
+      makeMove({ kind: 'diagonal', from: { x: 2, y: 64, z: 1 }, to: { x: 3, y: 64, z: 2 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 3, y: 64, z: 2 }, to: { x: 4, y: 64, z: 2 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 4, y: 64, z: 2 }, to: { x: 5, y: 64, z: 2 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 5, y: 64, z: 2 }, to: { x: 6, y: 64, z: 2 }, allowOvershoot: true }),
+    ];
+    const rep = await executor.execute(
+      diagBot,
+      { status: 'success', totalCost: 36, nodesVisited: 6, elapsedMs: 1, moves },
+      { kind: 'near', x: 6.5, y: 64, z: 2.5, tolerance: 0.8 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(rep.outcome, 'success', JSON.stringify(rep));
+    const midFwd = forwardEvents.filter((e) => e.x >= 0.8 && e.x <= 4.0);
+    assert.ok(midFwd.length > 0 && midFwd.every((e) => e.val === true), `45°斜直切换不应松 forward 急刹: ${JSON.stringify(midFwd)}`);
+  }
+
+  // 23d. 90° 急拐弯：入弯前必须收掉 sprint
+  {
+    const turnBot = createPhysicsBot({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      yaw: -Math.PI / 2,
+      blockResolver: (_x, y, _z) => makeBlock121(y <= 63 ? 'grass_block' : 'air', { x: _x, y, z: _z }),
+    });
+    const sprintAtCorner = [];
+    const origSet = turnBot.setControlState.bind(turnBot);
+    turnBot.setControlState = (ctrl, val) => {
+      if (ctrl === 'sprint' && turnBot.entity.position.x >= 2.2 && turnBot.entity.position.z <= 1.2) {
+        sprintAtCorner.push(Boolean(val));
+      }
+      origSet(ctrl, val);
+    };
+    const moves = [
+      makeMove({ kind: 'traverse', from: { x: 0, y: 64, z: 0 }, to: { x: 1, y: 64, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 1, y: 64, z: 0 }, to: { x: 2, y: 64, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 2, y: 64, z: 0 }, to: { x: 3, y: 64, z: 0 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 3, y: 64, z: 0 }, to: { x: 3, y: 64, z: 1 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 3, y: 64, z: 1 }, to: { x: 3, y: 64, z: 2 }, allowOvershoot: true }),
+      makeMove({ kind: 'traverse', from: { x: 3, y: 64, z: 2 }, to: { x: 3, y: 64, z: 3 }, allowOvershoot: true }),
+    ];
+    const rep = await executor.execute(
+      turnBot,
+      { status: 'success', totalCost: 36, nodesVisited: 6, elapsedMs: 1, moves },
+      { kind: 'near', x: 3.5, y: 64, z: 3.5, tolerance: 0.8 },
+      defaultActions(),
+      { maxReplans: 0, timeoutMs: 8000 },
+    );
+    assert.equal(rep.outcome, 'success', JSON.stringify(rep));
+    assert.ok(sprintAtCorner.includes(false), `90° 急拐弯入弯前应关闭 sprint: ${JSON.stringify(sprintAtCorner)}`);
+  }
 });
 
 console.log(`\n汇总：${totalChecks} 项，失败 ${failedChecks} 项`);

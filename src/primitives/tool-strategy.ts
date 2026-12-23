@@ -778,7 +778,7 @@ function classifySpecialGearCategory(
   return null;
 }
 
-function readItemDurability(
+export function readItemDurability(
   bot: McBotLike | null | undefined,
   item: McInventoryItemView,
   fallbackTier: ToolTier | null,
@@ -1216,11 +1216,10 @@ export function summarizeInventory(bot: McBotLike | null | undefined): Inventory
   };
 }
 
-/** 珍贵/附魔工具濒坏保护判定（剩余耐久 <= 3 停用）。 */
+/** 珍贵/附魔工具濒坏保护判定（仅钻石/下界合金或带附魔工具剩余耐久 <= 3 停用；普通无附魔铁/石/木工具允许自然用完）。 */
 export function isProtectedLowDurabilityTool(tool: InventoryToolEntry): boolean {
   if (tool.remainingDurability === null) return false;
   const precious =
-    tool.tier === 'iron' ||
     tool.tier === 'diamond' ||
     tool.tier === 'netherite' ||
     tool.enchanted;

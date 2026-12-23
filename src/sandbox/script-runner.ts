@@ -614,15 +614,30 @@ export class WorkerScriptRunner {
         .finally(releaseInFlight);
       // 防止 RPC 超时先于 execPromise 结算时产生未捕获拒绝警告
       execPromise.catch(() => {});
+      const effectiveCallTimeoutMs = (() => {
+        if (namespace === 'actions' && method === 'castFishing') {
+          const argObj =
+            parsedArgs !== null && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)
+              ? (parsedArgs as Record<string, unknown>)
+              : null;
+          const rawBudget = argObj?.['timeoutMs'];
+          const castBudgetMs =
+            typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget > 0
+              ? Math.floor(rawBudget)
+              : 46_000;
+          return Math.max(callTimeoutMs, Math.min(68_000, castBudgetMs + 5_000));
+        }
+        return callTimeoutMs;
+      })();
       try {
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
           callTimer = setTimeout(() => {
             const timeoutErr = new Error(
-              `Primitive "${namespace}.${method}" timed out after ${callTimeoutMs}ms`,
+              `Primitive "${namespace}.${method}" timed out after ${effectiveCallTimeoutMs}ms`,
             );
             callController.abort(timeoutErr);
             reject(timeoutErr);
-          }, callTimeoutMs);
+          }, effectiveCallTimeoutMs);
           (callTimer as { unref?: () => void }).unref?.();
           activeCallTimers.add(callTimer);
         });
@@ -747,21 +762,48 @@ export class WorkerScriptRunner {
       }
     });
 
-    if (runTimeoutMs > 0 && Number.isFinite(runTimeoutMs)) {
+    const resetTimeoutOnProgress = options?.resetTimeoutOnProgress === true;
+    const maxWallTimeoutMs =
+      resetTimeoutOnProgress && runTimeoutMs > 0 && Number.isFinite(runTimeoutMs)
+        ? clampFiniteInt(
+            options?.maxWallTimeoutMs,
+            Math.max(runTimeoutMs, 10 * 60_000),
+            runTimeoutMs,
+            MAX_TIMER_MS,
+          )
+        : runTimeoutMs;
+    const armRunTimer = (): void => {
+      if (settled || stopping || !(runTimeoutMs > 0 && Number.isFinite(runTimeoutMs))) return;
+      if (runTimer !== null) {
+        clearTimeout(runTimer);
+        runTimer = null;
+      }
+      const elapsed = Date.now() - startedAt;
+      const delay = resetTimeoutOnProgress
+        ? Math.max(0, Math.min(runTimeoutMs, maxWallTimeoutMs - elapsed))
+        : runTimeoutMs;
+      const labelMs = resetTimeoutOnProgress && delay < runTimeoutMs ? maxWallTimeoutMs : runTimeoutMs;
       runTimer = setTimeout(() => {
         if (settled || stopping) return;
         timedOut = true;
         Atomics.store(abortView, 0, 1);
-        abortActiveCalls(`Behavior timed out after ${runTimeoutMs}ms`);
+        abortActiveCalls(`Behavior timed out after ${labelMs}ms`);
         closeMainPort();
         void terminateWorkerOnce().finally(() => {
           settle({
             status: 'timeout',
-            error: `Behavior timed out after ${runTimeoutMs}ms`,
+            error: `Behavior timed out after ${labelMs}ms`,
           });
         });
-      }, runTimeoutMs);
+      }, delay);
       (runTimer as { unref?: () => void }).unref?.();
+    };
+    const touchProgress = (): void => {
+      if (!resetTimeoutOnProgress || settled || stopping) return;
+      armRunTimer();
+    };
+    if (runTimeoutMs > 0 && Number.isFinite(runTimeoutMs)) {
+      armRunTimer();
     }
 
     const stop = async (
@@ -826,6 +868,7 @@ export class WorkerScriptRunner {
       done,
       stop,
       isRunning: () => !settled,
+      touchProgress,
     };
   }
 }

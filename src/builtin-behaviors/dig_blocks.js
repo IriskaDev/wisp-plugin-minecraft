@@ -73,6 +73,11 @@ export const meta = {
       default: true,
       description: 'stairs_down / tunnel / straight_down / straight_up 掘进途中发现新暴露矿脉时是否立即停步并汇报（默认 true）',
     },
+    stopOnCopper: {
+      type: 'boolean',
+      default: false,
+      description: '掘进遇矿停步（stopOnOre）时是否也将铜矿作为停步目标（默认 false，默认仅在暴露铁/煤/金/钻/红石/青金石/绿宝石等矿脉时停步）',
+    },
   },
 };
 
@@ -93,11 +98,68 @@ const ORE_FAMILIES = [
   ['ancient_debris'],
 ];
 const VALUABLE_STAIRS_ORES = ORE_FAMILIES.flat();
+const DEFAULT_STOP_ORES = ORE_FAMILIES.filter((fam) => !fam.includes('copper_ore')).flat();
 const cleanBlockName = (v) => String(v ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
 const oreFamilyOf = (raw) => {
   const n = cleanBlockName(raw);
   return ORE_FAMILIES.find((fam) => fam.includes(n)) ?? null;
 };
+const STAIR_STEP_FILLERS = [
+  'cobbled_deepslate',
+  'cobblestone',
+  'dirt',
+  'tuff',
+  'stone',
+  'andesite',
+  'diorite',
+  'granite',
+  'netherrack',
+  'sandstone',
+  'oak_planks',
+  'birch_planks',
+  'spruce_planks',
+];
+const WALKABLE_TORCH_NAMES = new Set(['torch', 'wall_torch', 'soul_torch', 'soul_wall_torch']);
+const isPassableStepSupport = (rawName) => {
+  const n = cleanBlockName(rawName);
+  return (
+    n === '' ||
+    n === 'air' ||
+    n === 'cave_air' ||
+    n === 'void_air' ||
+    n === 'water' ||
+    n === 'flowing_water' ||
+    n === 'short_grass' ||
+    n === 'tall_grass' ||
+    n === 'grass' ||
+    n === 'fern' ||
+    n === 'snow' ||
+    n === 'torch' ||
+    n === 'wall_torch' ||
+    n === 'soul_torch' ||
+    n === 'soul_wall_torch'
+  );
+};
+const pickStairStepFiller = async (sense) => {
+  if (!fn(sense, 'inventory')) return 'cobblestone';
+  try {
+    const inv = await sense.inventory();
+    const counts = new Map();
+    for (const it of arr(inv?.items) ? inv.items : []) {
+      const n = cleanBlockName(it?.name);
+      if (n !== '' && typeof it?.count === 'number' && it.count > 0) {
+        counts.set(n, (counts.get(n) ?? 0) + it.count);
+      }
+    }
+    for (const cand of STAIR_STEP_FILLERS) {
+      if ((counts.get(cand) ?? 0) > 0) return cand;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+};
+
 const fl = Math.floor, fin = Number.isFinite, arr = Array.isArray, fn = (o, k) => typeof o?.[k] === 'function';
 const isOk = (r) => Boolean(r) && r.ok !== false && (!r.outcome || r.outcome === 'success');
 const pKey = (p) => `${fl(p.x)},${fl(p.y)},${fl(p.z)}`;
@@ -128,6 +190,8 @@ async function collectNearbyDrops(api, opts = {}) {
   const wMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 180;
   const maxD = Math.max(2, Math.min(16, Number(opts.maxDistance) || 9));
   const maxI = Math.min(16, Math.max(6, fl(Number(opts.expectedCount) || 6)));
+  const allowOpenDoors = opts.allowOpenDoors !== false;
+  const avoidWater = opts.avoidWater === true;
   if (wMs > 0) await api.sleep(wMs);
   let picked = 0;
   const failH = new Set(), triedH = new Set(), seenK = new Set();
@@ -141,7 +205,7 @@ async function collectNearbyDrops(api, opts = {}) {
     const dr = await S.findEntity({ kind: 'item', maxDistance: maxD });
     if (api.aborted) break;
     const drOk = Boolean(dr?.found && dr.position && !skip(dr, pKey(dr.position), sc));
-    if (drOk && (!sp || Math.abs(dr.position.y - sp.y) <= 2 || !fn(S, 'observe'))) {
+    if (drOk && (!sp || Math.abs(dr.position.y - sp.y) <= (avoidWater ? 1.5 : 2) || !fn(S, 'observe'))) {
       drop = dr;
     } else if (fn(S, 'observe')) {
       const obs = await S.observe({ radius: maxD, includeBlocks: false });
@@ -152,15 +216,25 @@ async function collectNearbyDrops(api, opts = {}) {
         const d = typeof e.distance === 'number' ? e.distance : (rp ? d3(rp, e.position) : 0);
         if (d > maxD) continue;
         const dy = rp ? Math.abs(e.position.y - rp.y) : 0;
+        if (avoidWater && dy > 1.5) continue;
         list.push({ e, s: d + (dy > 2 ? 100 + dy * 4 : 0) });
       }
       list.sort((a, b) => a.s - b.s);
-      drop = list.length > 0 ? list[0].e : (drOk ? dr : null);
+      drop = list.length > 0 ? list[0].e : (drOk && (!avoidWater || !sp || Math.abs(dr.position.y - sp.y) <= 1.5) ? dr : null);
     } else if (drOk) drop = dr;
     if (!drop?.position) break;
     const dk = pKey(drop.position);
     let mv = null;
-    try { mv = await A.moveNear({ position: normDrop(drop.position), distance: 0.6, verticalTolerance: 1.5, timeoutMs: 3500 }); } catch { mv = null; }
+    try {
+      mv = await A.moveNear({
+        position: normDrop(drop.position),
+        distance: 0.6,
+        verticalTolerance: 1.5,
+        ...(allowOpenDoors ? {} : { allowOpenDoors: false }),
+        ...(avoidWater ? { requireDryLand: true } : {}),
+        timeoutMs: 3500,
+      });
+    } catch { mv = null; }
     finally { if (!api.aborted && fn(A, 'stopMove')) try { await A.stopMove(); } catch {} }
     if (api.aborted) break;
     if (!isOk(mv)) { if (drop.handle) failH.add(drop.handle); if (dk) seenK.add(dk); continue; }
@@ -209,26 +283,100 @@ async function fellWholeScannedTree(api, tree, seen, excludePositions, st) {
   const bKeys = new Set((tree.basePositions ?? []).map(pKey)), minY = typeof tree.minY === 'number' ? tree.minY : Math.min(...uLogs.map((l) => l.y));
   const v0 = await readV(api), startY = v0?.position ? fl(v0.position.y) : minY;
   const gAnch = (tree.basePositions ?? [])[0] ?? { x: uLogs[0].x, y: startY, z: uLogs[0].z };
-  const byAsc = (a, b) => a.y - b.y || a.x - b.x || a.z - b.z, byDesc = (a, b) => b.y - a.y || a.x - b.x || a.z - b.z;
-  const mid = bKeys.size > 0 && uLogs.length > bKeys.size ? uLogs.filter((l) => !bKeys.has(pKey(l)) && l.y <= minY + 4).sort(byAsc) : null;
-  const ord = mid ? [...mid, ...uLogs.filter((l) => !bKeys.has(pKey(l)) && l.y > minY + 4).sort(byDesc), ...uLogs.filter((l) => bKeys.has(pKey(l))).sort(byAsc)] : [...uLogs].sort(byAsc);
+  const byAsc = (a, b) => a.y - b.y || a.x - b.x || a.z - b.z;
+  const stumps = bKeys.size > 0 && uLogs.length > bKeys.size ? uLogs.filter((l) => bKeys.has(pKey(l))).sort(byAsc) : [];
+  const mainOrd = stumps.length > 0
+    ? [...uLogs.filter((l) => !bKeys.has(pKey(l)) && l.y <= minY + 4).sort(byAsc), ...uLogs.filter((l) => !bKeys.has(pKey(l)) && l.y > minY + 4).sort(byAsc)]
+    : [...uLogs].sort(byAsc);
   const dugSet = new Set(), scaff = []; let didSc = false, treeDug = 0;
 
-  const appH = async (tp, cp, hp = 20) => {
+  const isLeafName = (n) => { const s = typeof n === 'string' ? n.trim().toLowerCase() : ''; return Boolean(s) && (s.endsWith('_leaves') || s === 'azalea' || s === 'flowering_azalea' || s === 'mangrove_roots' || s === 'vine' || s === 'moss_carpet'); };
+  const isStandingOn = (sp, bp) => {
+    if (!sp || !bp) return false;
+    const hw = 0.3 - 1e-6;
+    const x0 = fl(sp.x - hw), x1 = fl(sp.x + hw), z0 = fl(sp.z - hw), z1 = fl(sp.z + hw);
+    const fy = fl(sp.y + 1e-5) - 1;
+    const ys = sp.y - fl(sp.y) > 0.15 ? [fy, fl(sp.y)] : [fy];
+    return ys.includes(bp.y) && bp.x >= x0 && bp.x <= x1 && bp.z >= z0 && bp.z <= z1;
+  };
+  const clearLeafAt = async (bp) => {
+    if (api.aborted || !fn(api.sense, 'inspectBlock')) return false;
+    try {
+      const blk = await api.sense.inspectBlock({ position: bp });
+      if (api.aborted || !blk?.found || !isLeafName(blk.name)) return false;
+      const r = await api.actions.dig({ position: bp, blockName: blk.name, autoEquipTool: false });
+      return isOk(r);
+    } catch { return false; }
+  };
+  const stepOffBlock = async (bp, groundY) => {
+    const isOff = (vp) => {
+      if (!vp) return false;
+      if (isStandingOn(vp, bp)) return false;
+      if (scaff.some((q) => isStandingOn(vp, q))) return false;
+      return true;
+    };
+    const vInit = await readV(api);
+    if (vInit?.position && isOff(vInit.position)) return true;
+    if (fn(api.sense, 'findSafeSpot')) {
+      const sp = await api.sense.findSafeSpot({ around: bp, minRadius: 1.5, maxRadius: 4.0, avoidSelfRadius: 0.9, maxYDelta: 5, requireAirFeet: true });
+      if (api.aborted) return false;
+      if (sp?.found && sp.position) {
+        await api.actions.moveNear({ position: sp.position, distance: 0.4, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 5000 });
+        if (api.aborted) return false;
+        const va = await readV(api);
+        if (isOff(va?.position)) return true;
+      }
+    }
+    const sy = fin(groundY) ? fl(groundY) : bp.y;
+    const dirs = [[2, 0, 0.6], [0, 2, 0.6], [-2, 0, 0.6], [0, -2, 0.6], [1, 1, 0.3], [-1, 1, 0.3], [-1, -1, 0.3], [1, -1, 0.3], [1, 0, 0.15], [0, 1, 0.15], [-1, 0, 0.15], [0, -1, 0.15]];
+    for (const [dx, dz, dist] of dirs) {
+      if (api.aborted) return false;
+      await api.actions.moveNear({ position: { x: bp.x + dx + 0.5, y: sy, z: bp.z + dz + 0.5 }, distance: dist, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 4000 });
+      if (api.aborted) return false;
+      const va = await readV(api);
+      if (isOff(va?.position)) return true;
+    }
+    if (fn(api.sense, 'inspectBlock')) {
+      const vLeaf = await readV(api);
+      const curY = vLeaf?.position ? fl(vLeaf.position.y) : bp.y;
+      for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+        if (api.aborted) return false;
+        const c1 = await clearLeafAt({ x: bp.x + dx, y: curY + 1, z: bp.z + dz });
+        const c2 = await clearLeafAt({ x: bp.x + dx, y: curY + 2, z: bp.z + dz });
+        if (!c1 && !c2) continue;
+        await api.actions.moveNear({ position: { x: bp.x + dx + 0.5, y: sy, z: bp.z + dz + 0.5 }, distance: 0.15, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 4000 });
+        if (api.aborted) return false;
+        const va = await readV(api);
+        if (isOff(va?.position)) return true;
+      }
+    }
+    return false;
+  };
+
+  const appH = async (tp, cp, hp = 20, tight = false) => {
     const cy = cp ? fl(cp.y) : minY;
     const base = { position: { x: tp.x + 0.5, y: tp.y > cy ? cy : tp.y, z: tp.z + 0.5 }, verticalTolerance: 2, allowParkour: true, bypassBlacklist: true, maxDropDown: hp >= 14 ? 4 : 3, timeoutMs: 8000 };
-    let mv = await api.actions.moveNear({ ...base, distance: 1.8 });
+    let mv = await api.actions.moveNear({ ...base, distance: tight ? 1.2 : 1.8 });
     if (api.aborted) return 'aborted';
-    if (!isOk(mv) && isRetry(mv)) { mv = await api.actions.moveNear({ ...base, distance: 2.2, allowPlace: true }); if (api.aborted) return 'aborted'; }
+    if (!isOk(mv) && isRetry(mv)) { mv = await api.actions.moveNear({ ...base, distance: tight ? 1.6 : 2.2 }); if (api.aborted) return 'aborted'; }
     return isOk(mv) ? 'ok' : (mv?.reason || 'move_failed');
   };
   const digLog = async (tp, maxR) => {
     let vn = await readV(api); if (api.aborted) return 'aborted';
-    if ((vn?.position ? Math.hypot(vn.position.x - (tp.x + 0.5), vn.position.z - (tp.z + 0.5)) : Infinity) > 3.0) {
-      const hr = await appH(tp, vn?.position ?? null, typeof vn?.health === 'number' && fin(vn.health) ? vn.health : 20);
-      if (hr === 'aborted') return 'aborted';
-      if (hr !== 'ok') { st.lastReason = hr; st.lastDetail = ''; st.failedPositions.push({ ...tp, reason: hr }); return 'failed'; }
+    if (vn?.position && isStandingOn(vn.position, tp)) {
+      await stepOffBlock(tp, minY);
+      if (api.aborted) return 'aborted';
       vn = (await readV(api)) || vn; if (api.aborted) return 'aborted';
+    }
+    const fY0 = vn?.position ? fl(vn.position.y) : minY;
+    const hNow = vn?.position ? Math.hypot(vn.position.x - (tp.x + 0.5), vn.position.z - (tp.z + 0.5)) : Infinity;
+    const highLog = tp.y - fY0 >= 3;
+    const eD0 = eyeDist(vn, tp);
+    if (eD0 > maxR || (!didSc && highLog && hNow > 1.8 && eD0 > 3.8)) {
+      const hr = await appH(tp, vn?.position ?? null, typeof vn?.health === 'number' && fin(vn.health) ? vn.health : 20, highLog);
+      if (hr === 'aborted') return 'aborted';
+      vn = (await readV(api)) || vn; if (api.aborted) return 'aborted';
+      if (hr !== 'ok' && eyeDist(vn, tp) > 4.6) { st.lastReason = hr; st.lastDetail = ''; st.failedPositions.push({ ...tp, reason: hr }); return 'failed'; }
     }
     const fY = vn?.position ? fl(vn.position.y) : minY, eD = eyeDist(vn, tp);
     let pAnc = false;
@@ -236,38 +384,134 @@ async function fellWholeScannedTree(api, tree, seen, excludePositions, st) {
       if (tp.y - fY > 4) {
         const stmp = uLogs.find((l) => bKeys.has(pKey(l)) && !dugSet.has(pKey(l)));
         if (stmp && vn?.position && fl(vn.position.y) <= stmp.y) {
-          await api.actions.moveNear({ position: { x: stmp.x + 0.5, y: stmp.y + 1, z: stmp.z + 0.5 }, distance: 0.7, verticalTolerance: 1.5, exactY: true, timeoutMs: 6000 });
+          await clearLeafAt({ x: fl(vn.position.x), y: fl(vn.position.y) + 2, z: fl(vn.position.z) });
+          await clearLeafAt({ x: stmp.x, y: stmp.y + 2, z: stmp.z });
+          await clearLeafAt({ x: stmp.x, y: stmp.y + 3, z: stmp.z });
+          if (api.aborted) return 'aborted';
+          await api.actions.moveNear({ position: { x: stmp.x + 0.5, y: stmp.y + 1, z: stmp.z + 0.5 }, distance: 0.55, verticalTolerance: 1.5, exactY: true, timeoutMs: 6000 });
           if (api.aborted) return 'aborted'; vn = (await readV(api)) || vn;
         }
         const cfY = vn?.position ? fl(vn.position.y) : fY;
         if (tp.y - cfY > 4 && fn(api.actions, 'pillarScaffold')) {
-          const pr = await api.actions.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(tp.y - (cfY + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true });
+          const wantScaff = Math.max(1, Math.min(3, Math.ceil(tp.y - (cfY + 4))));
+          const pr = await api.actions.pillarScaffold({ count: wantScaff, maxHeightDelta: 3, allowCheapFromInventory: true, clearLeaves: true });
           if (arr(pr?.placedPositions) && pr.placedPositions.length > 0) { didSc = true; pAnc = true; scaff.push(...pr.placedPositions); }
           if (api.aborted) return 'aborted';
+          if ((!arr(pr?.placedPositions) || pr.placedPositions.length === 0) && (pr?.reason === 'ceiling_blocked' || !pr?.ok)) {
+            const cands = [];
+            const seenC = new Set();
+            const curBaseY = vn?.position ? fl(vn.position.y) : minY;
+            for (const anchor of [tp, gAnch]) {
+              for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+                const cx = anchor.x + dx, cz = anchor.z + dz;
+                const ck = `${cx},${curBaseY},${cz}`;
+                if (seenC.has(ck)) continue;
+                seenC.add(ck);
+                cands.push({ x: cx + 0.5, y: curBaseY, z: cz + 0.5 });
+              }
+            }
+            for (const spot of cands) {
+              if (api.aborted) return 'aborted';
+              await clearLeafAt({ x: fl(spot.x), y: curBaseY + 2, z: fl(spot.z) });
+              const mvSpot = await api.actions.moveNear({ position: spot, distance: 0.7, verticalTolerance: 2, timeoutMs: 6000 });
+              if (api.aborted) return 'aborted';
+              if (!isOk(mvSpot)) continue;
+              const va = (await readV(api)) || vn;
+              const ny = va?.position ? fl(va.position.y) : curBaseY;
+              if (tp.y - ny <= 4) { pAnc = true; break; }
+              const pr2 = await api.actions.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(tp.y - (ny + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true, clearLeaves: true });
+              if (arr(pr2?.placedPositions) && pr2.placedPositions.length > 0) { didSc = true; pAnc = true; scaff.push(...pr2.placedPositions); }
+              if (api.aborted) return 'aborted';
+              if (pr2?.ok || (pr2?.heightGained ?? 0) > 0) break;
+            }
+          }
         }
       }
       if (!pAnc) {
         const vp = (await readV(api)) || vn;
-        if (eyeDist(vp, tp) > maxR) { const hr = await appH(tp, vp?.position ?? null); if (hr === 'aborted') return 'aborted'; if (hr !== 'ok') { st.lastReason = hr; st.lastDetail = ''; st.failedPositions.push({ ...tp, reason: hr }); return 'failed'; } }
+        if (eyeDist(vp, tp) > maxR) {
+          const hr = await appH(tp, vp?.position ?? null, 20, true);
+          if (hr === 'aborted') return 'aborted';
+          const vpAfter = (await readV(api)) || vp;
+          if (hr !== 'ok' && eyeDist(vpAfter, tp) > 4.6) { st.lastReason = hr; st.lastDetail = ''; st.failedPositions.push({ ...tp, reason: hr }); return 'failed'; }
+        }
       }
     }
-    const dr = await api.actions.dig({ position: tp, autoEquipTool: true });
+    let dr = await api.actions.dig({ position: tp, autoEquipTool: true, clearOccludingLeaves: true });
     if (api.aborted) return 'aborted';
+    if (!isOk(dr) && (dr?.reason === 'footing_protected' || dr?.reason === 'footing_support')) {
+      await stepOffBlock(tp, minY);
+      if (api.aborted) return 'aborted';
+      dr = await api.actions.dig({ position: tp, autoEquipTool: true, clearOccludingLeaves: true });
+      if (api.aborted) return 'aborted';
+    }
+    if (!isOk(dr) && !pAnc && (dr?.reason === 'line_of_sight_blocked' || dr?.reason === 'out_of_reach' || String(dr?.reason ?? '').includes('太远'))) {
+      await clearLeafAt({ x: tp.x, y: tp.y - 1, z: tp.z });
+      const vp2 = (await readV(api)) || vn;
+      if (vp2?.position) await appH(tp, vp2.position, 20, true);
+      if (api.aborted) return 'aborted';
+      dr = await api.actions.dig({ position: tp, autoEquipTool: true, clearOccludingLeaves: true });
+      if (api.aborted) return 'aborted';
+    }
     if (isOk(dr)) { dugSet.add(pKey(tp)); treeDug += 1; st.dugCount += 1; return 'ok'; }
     st.lastReason = dr?.reason || 'dig_failed'; st.lastDetail = typeof dr?.detail === 'string' ? dr.detail : ''; st.failedPositions.push({ ...tp, reason: st.lastReason }); return 'failed';
   };
 
-  try { for (const lp of ord) if (api.aborted || (await digLog(lp, 4.5)) === 'aborted') break; }
+  try { for (const lp of mainOrd) if (api.aborted || (await digLog(lp, 4.5)) === 'aborted') break; }
   finally {
-    if (!api.aborted && (didSc || scaff.length > 0) && fn(api.actions, 'reclaimScaffolds')) try { await api.actions.reclaimScaffolds(scaff.length > 0 ? { positions: scaff } : {}); } catch {}
+    if (!api.aborted && (didSc || scaff.length > 0) && fn(api.actions, 'reclaimScaffolds')) {
+      try {
+        let remRes = await api.actions.reclaimScaffolds(
+          scaff.length > 0
+            ? { positions: scaff, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 }
+            : { includeActive: true, onlyOrigin: 'tree', maxDistance: 14 },
+        );
+        let rem = arr(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+        for (let round = 0; round < 3 && !api.aborted && rem.length > 0; round += 1) {
+          let topR = rem[0];
+          for (const q of rem) if (q.y > topR.y) topR = q;
+          const va = await readV(api);
+          if (api.aborted) break;
+          const onRem = Boolean(va?.position && rem.some((p) => isStandingOn(va.position, p)));
+          if (onRem) {
+            await stepOffBlock(topR, minY);
+          } else if (va?.position && eyeDist(va, topR) > 4.5) {
+            await api.actions.moveNear({
+              position: { x: topR.x + 0.5, y: Math.min(minY, topR.y), z: topR.z + 0.5 },
+              distance: 3.0,
+              verticalTolerance: 3,
+              maxDropDown: 5,
+              timeoutMs: 5000,
+            });
+          } else if (round > 0) {
+            break;
+          }
+          if (api.aborted) break;
+          remRes = await api.actions.reclaimScaffolds({
+            positions: rem,
+            includeActive: true,
+            onlyOrigin: 'tree',
+            maxDistance: 14,
+          });
+          const nextRem = arr(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+          if ((remRes?.reclaimedCount ?? 0) === 0 && !onRem && nextRem.length === rem.length) break;
+          rem = nextRem;
+        }
+      } catch {}
+    }
     if (!api.aborted && didSc && fn(api.actions, 'moveNear')) {
       try {
         const ve = await readV(api);
         if (ve?.position && fl(ve.position.y) >= startY + 3) {
           const hp = typeof ve.health === 'number' && fin(ve.health) ? ve.health : 20;
-          await api.actions.moveNear({ position: { x: gAnch.x + 0.5, y: startY, z: gAnch.z + 0.5 }, distance: 2.5, verticalTolerance: 2, allowDig: true, allowPlace: true, maxDropDown: hp >= 16 ? 7 : hp >= 12 ? 5 : 3, bypassBlacklist: true, timeoutMs: 8000 });
+          await api.actions.moveNear({ position: { x: gAnch.x + 0.5, y: startY, z: gAnch.z + 0.5 }, distance: 2.5, verticalTolerance: 2, allowDig: true, maxDropDown: hp >= 16 ? 7 : hp >= 12 ? 5 : 3, bypassBlacklist: true, timeoutMs: 8000 });
         }
       } catch {}
+    }
+  }
+  if (!api.aborted && stumps.length > 0) {
+    for (const sp of stumps) {
+      if (api.aborted || (await digLog(sp, 4.5)) === 'aborted') break;
     }
   }
   if (st.collectDrops && treeDug > 0 && !api.aborted) st.dropsPicked = (st.dropsPicked || 0) + await collectNearbyDrops(api, { waitMs: 380, maxDistance: 9, expectedCount: treeDug });
@@ -377,8 +621,12 @@ export async function run(api, params) {
     const oxy = typeof vn?.oxygenLevel === 'number' && fin(vn.oxygenLevel) ? vn.oxygenLevel : vn?.oxygen;
     return vn?.inWater === true && typeof oxy === 'number' && fin(oxy) && oxy <= 8;
   };
-  const digAir = async (pos) => {
-    const dr = await A.dig({ position: pos, autoEquipTool: true });
+  const digAir = async (pos, opts = null) => {
+    const dr = await A.dig({
+      position: pos,
+      autoEquipTool: true,
+      ...(opts?.allowOccluded ? { allowOccluded: true } : {}),
+    });
     if (api.aborted) return 'aborted';
     if (isOk(dr)) {
       dug += 1;
@@ -471,12 +719,12 @@ export async function run(api, params) {
     }
     return { ok: true, dirVec };
   };
-  const initOreScan = async (wantStop) => {
+  const initOreScan = async (wantStop, stopOreNames) => {
     const preOreKeys = new Set();
     const preOreList = [];
     if (!wantStop) return { preOreKeys, preOreList };
     for (let k = 0; k < 32; k += 1) {
-      const probe = await S.findBlock({ blockNames: VALUABLE_STAIRS_ORES, maxDistance: 5, minDy: -2, maxDy: 4, excludePositions: preOreList });
+      const probe = await S.findBlock({ blockNames: stopOreNames, maxDistance: 5, minDy: -2, maxDy: 4, excludePositions: preOreList });
       if (api.aborted) return null;
       if (!probe?.found || !probe.position) break;
       const op = floorPos(probe.position), okKey = pKey(op);
@@ -485,7 +733,7 @@ export async function run(api, params) {
     }
     return { preOreKeys, preOreList };
   };
-  const probeNewlyExposedOre = async (cx, cy, cz, minYOff, maxYOff, hRad, scan, exposedKeys, exposedOres) => {
+  const probeNewlyExposedOre = async (cx, cy, cz, minYOff, maxYOff, hRad, scan, exposedKeys, exposedOres, stopOreNames) => {
     const stepExcl = [...scan.preOreList];
     const stepSeen = new Set();
     const curV = await readV(api);
@@ -495,7 +743,7 @@ export async function run(api, params) {
     const scanMinDy = Math.min(-2, (cy - selfY) + minYOff);
     const scanDist = Math.max(4, Math.ceil(Math.abs(cy - selfY)) + hRad + 1);
     for (let pTry = 0; pTry < 8; pTry += 1) {
-      const oreProbe = await S.findBlock({ blockNames: VALUABLE_STAIRS_ORES, maxDistance: scanDist, minDy: scanMinDy, maxDy: scanMaxDy, excludePositions: stepExcl });
+      const oreProbe = await S.findBlock({ blockNames: stopOreNames, maxDistance: scanDist, minDy: scanMinDy, maxDy: scanMaxDy, excludePositions: stepExcl });
       if (api.aborted) return 'aborted';
       if (!oreProbe?.found || !oreProbe.position) break;
       const op = floorPos(oreProbe.position), oKey = pKey(op);
@@ -522,15 +770,35 @@ export async function run(api, params) {
     const stepCount = Math.max(1, Math.min((isDown || isTunnel) ? 16 : 10, fl(Number(p.steps ?? p.maxSteps ?? p.length ?? p.maxBlocks ?? p.count ?? ((isDown || isTunnel) ? 6 : 4)) || ((isDown || isTunnel) ? 6 : 4))));
     const wantTorches = (isDown || isTunnel) && p.placeTorches !== false;
     const wantStopOnOre = (isDown || isTunnel) && p.stopOnOre !== false && fn(S, 'findBlock');
+    const stopOreNames = p.stopOnCopper === true ? VALUABLE_STAIRS_ORES : DEFAULT_STOP_ORES;
     const tReq = isTunnel ? stepCount * (dx !== 0 && dz !== 0 ? 4 : 2) : (isDown ? stepCount * 3 : stepCount * 3 + 1);
-    const oreScan = await initOreScan(wantStopOnOre);
+    const oreScan = await initOreScan(wantStopOnOre, stopOreNames);
     if (oreScan === null) return abOut({ totalRequested: tReq });
     const exposedOres = [], exposedKeys = new Set();
     const progKey = isTunnel ? 'stepsAdvanced' : isDown ? 'stepsDescended' : 'stepsClimbed';
     const curProg = () => (isTunnel ? adv : isDown ? dn : up);
     const abSt = () => abOut({ [progKey]: curProg(), totalRequested: tReq });
+    const isWalkableOrdinaryTorchAt = async (pos) => {
+      if (!fn(S, 'inspectBlock')) return false;
+      try {
+        const blk = await S.inspectBlock({ position: pos });
+        if (api.aborted || !blk?.found) return false;
+        return WALKABLE_TORCH_NAMES.has(cleanBlockName(blk.name));
+      } catch {
+        return false;
+      }
+    };
 
-    if (isStairs && (await digAirHandlingGravity({ x: fx, y: fy + 2, z: fz })) === 'aborted') return abOut({ totalRequested: tReq });
+    if (isStairs) {
+      const headPos = { x: fx, y: fy + 2, z: fz };
+      const skipTorch = await isWalkableOrdinaryTorchAt(headPos);
+      if (api.aborted) return abOut({ totalRequested: tReq });
+      if (skipTorch) {
+        clr += 1;
+      } else if ((await digAirHandlingGravity(headPos)) === 'aborted') {
+        return abOut({ totalRequested: tReq });
+      }
+    }
     let moveBlocked = false;
     const slope = isTunnel ? 0 : (isDown ? -1 : 1);
     for (let i = 1; i <= stepCount; i += 1) {
@@ -539,7 +807,7 @@ export async function run(api, params) {
       if ((isDown || isTunnel) && isWaterHaz(vn)) { lRsn = 'water_hazard'; lDetail = ''; break; }
       const [sx, sz, stepY] = [fx + dx * i, fz + dz * i, fy + slope * i];
       if (vn?.position && Math.hypot(vn.position.x - (sx + 0.5), vn.position.y + (isStairs ? 1.2 : 1.62) - (stepY + (isTunnel ? 1.0 : 1.5)), vn.position.z - (sz + 0.5)) > 4.2) {
-        await A.moveNear({ position: { x: fx + dx * (i - 1) + 0.5, y: fy + slope * (i - 1), z: fz + dz * (i - 1) + 0.5 }, distance: 0.9, verticalTolerance: 1.5, ...(isTunnel ? { maxDropDown: 0 } : isDown ? { maxDropDown: 2 } : {}), timeoutMs: 5000 });
+        await A.moveNear({ position: { x: fx + dx * (i - 1) + 0.5, y: fy + slope * (i - 1), z: fz + dz * (i - 1) + 0.5 }, distance: 0.9, verticalTolerance: 1.5, bypassBlacklist: true, ...(isTunnel ? { maxDropDown: 0 } : isDown ? { maxDropDown: 2 } : {}), timeoutMs: 5000 });
         if (api.aborted) return abSt();
       }
       const ys = isTunnel ? [fy + 1, fy] : (isDown ? [stepY + 2, stepY + 1, stepY] : [stepY + 2, stepY + 1, stepY]);
@@ -549,11 +817,72 @@ export async function run(api, params) {
         : [[sx, sz, ys]];
       let blk = false;
       for (const [cx, cz, yList] of cols) {
-        for (const ty of yList) { const r = await digAirHandlingGravity({ x: cx, y: ty, z: cz }); if (r === 'aborted') return abSt(); if (r === 'failed') { blk = true; break; } }
+        const deferredYs = [];
+        for (let yi = 0; yi < yList.length; yi += 1) {
+          const ty = yList[yi];
+          const targetPos = { x: cx, y: ty, z: cz };
+          const skipTorch = await isWalkableOrdinaryTorchAt(targetPos);
+          if (api.aborted) return abSt();
+          if (skipTorch) {
+            clr += 1;
+            continue;
+          }
+          const failLenBefore = fails.length;
+          const r = await digAirHandlingGravity(targetPos);
+          if (r === 'aborted') return abSt();
+          if (r === 'failed') {
+            // 上坡台阶自上而下挖掘时，顶格 stepY+2 在顶棚矿洞里可能被下方 stepY+1 挡住视线；
+            // 暂缓该格，先清掉下方可见格打开视线，再立即回挖该顶格（无遮挡时仍严格保持自上而下顺序）。
+            if (isStairs && lRsn === 'line_of_sight_blocked' && yi < yList.length - 1) {
+              if (fails.length > failLenBefore) fails.length = failLenBefore;
+              lRsn = '';
+              lDetail = '';
+              deferredYs.push(ty);
+              continue;
+            }
+            blk = true;
+            break;
+          }
+        }
+        if (blk) break;
+        for (const ty of deferredYs) {
+          const r = await digAirHandlingGravity({ x: cx, y: ty, z: cz });
+          if (r === 'aborted') return abSt();
+          if (r === 'failed') { blk = true; break; }
+        }
         if (blk) break;
       }
       if (blk) break;
-      const mvArgs = { position: { x: sx + 0.5, y: stepY, z: sz + 0.5 }, verticalTolerance: 1.5, ...(isTunnel ? { maxDropDown: 0 } : isDown ? { maxDropDown: 2 } : {}) };
+      if (isStairs && fn(S, 'inspectBlock') && fn(A, 'place')) {
+        // 前方台阶踏面下方若是空坑/水域，先顺手用背包里的便宜石/土垫实（最多补 2 格深），避免 moveNear(exactY) 踏空卡死。
+        try {
+          const sup1 = await S.inspectBlock({ position: { x: sx, y: stepY - 1, z: sz } });
+          if (api.aborted) return abSt();
+          const needSup1 =
+            sup1?.found === true &&
+            (sup1?.boundingBox === 'empty' || isPassableStepSupport(sup1?.name));
+          if (needSup1) {
+            const filler = await pickStairStepFiller(S);
+            if (api.aborted) return abSt();
+            if (filler !== null) {
+              const sup2 = await S.inspectBlock({ position: { x: sx, y: stepY - 2, z: sz } });
+              if (api.aborted) return abSt();
+              if (
+                sup2?.found === true &&
+                (sup2?.boundingBox === 'empty' || isPassableStepSupport(sup2?.name))
+              ) {
+                await A.place({ itemName: filler, position: { x: sx, y: stepY - 2, z: sz } });
+                if (api.aborted) return abSt();
+              }
+              await A.place({ itemName: filler, position: { x: sx, y: stepY - 1, z: sz } });
+              if (api.aborted) return abSt();
+            }
+          }
+        } catch {
+          /* 垫脚失败不中断，交由后续 moveNear 判定 */
+        }
+      }
+      const mvArgs = { position: { x: sx + 0.5, y: stepY, z: sz + 0.5 }, verticalTolerance: 1.5, bypassBlacklist: true, ...(isTunnel ? { maxDropDown: 0 } : isDown ? { maxDropDown: 2 } : {}) };
       let mv = await A.moveNear({ ...mvArgs, distance: 0.75, exactY: true, timeoutMs: 5000 });
       if (api.aborted) return abSt();
       if (!isOk(mv) && i < stepCount) { mv = await A.moveNear({ ...mvArgs, distance: 1.1, timeoutMs: 4000 }); if (api.aborted) return abSt(); }
@@ -567,13 +896,15 @@ export async function run(api, params) {
         else up += 1;
         if (wantTorches && curProg() % 6 === 0 && fn(A, 'place')) try { if (isOk(await A.place({ itemName: 'torch', position: { x: sx, y: stepY, z: sz } }))) trch += 1; } catch {}
       } else { moveBlocked = true; lRsn = mv?.reason || (isTunnel ? 'tunnel_blocked' : isDown ? 'stairs_down_blocked' : 'stairs_blocked'); lDetail = typeof mv?.detail === 'string' ? mv.detail : ''; break; }
-      if (wantStopOnOre) {
-        const probeState = await probeNewlyExposedOre(sx, stepY, sz, -1, isTunnel ? 2 : 3, 2, oreScan, exposedKeys, exposedOres);
+      if (wantStopOnOre && dug > 0) {
+        const probeState = await probeNewlyExposedOre(sx, stepY, sz, -1, isTunnel ? 2 : 3, 2, oreScan, exposedKeys, exposedOres, stopOreNames);
         if (probeState === 'aborted') return abSt();
         if (probeState === 'hit') break;
       }
     }
-    if ((isDown || isTunnel) && collectDrops && dug > 0 && !api.aborted) drps += await collectNearbyDrops(api);
+    if ((isDown || isTunnel) && collectDrops && dug > 0 && !api.aborted) {
+      drps += await collectNearbyDrops(api, { maxDistance: 5, allowOpenDoors: false, avoidWater: true });
+    }
     const remDrops = dug > 0 && !api.aborted ? await scanRemainingDrops(api) : {};
     const stepProg = curProg();
     const sOk = isTunnel
@@ -601,9 +932,10 @@ export async function run(api, params) {
     const [fx, fy, fz] = [fl(vSt.position.x), fl(vSt.position.y), fl(vSt.position.z)];
     const stepCount = Math.max(1, Math.min(downV ? 16 : 12, fl(Number(p.steps ?? p.maxSteps ?? p.length ?? p.depth ?? p.height ?? p.count ?? (downV ? 6 : 4)) || (downV ? 6 : 4))));
     const wantStopOnOre = p.stopOnOre !== false && fn(S, 'findBlock');
+    const stopOreNames = p.stopOnCopper === true ? VALUABLE_STAIRS_ORES : DEFAULT_STOP_ORES;
     const wantPillar = !downV && p.pillarUp !== false;
     const tReq = stepCount;
-    const oreScan = await initOreScan(wantStopOnOre);
+    const oreScan = await initOreScan(wantStopOnOre, stopOreNames);
     if (oreScan === null) return abOut({ totalRequested: tReq });
     const exposedOres = [], exposedKeys = new Set();
     const progKey = downV ? 'stepsDescended' : 'stepsClimbed';
@@ -655,8 +987,8 @@ export async function run(api, params) {
         if (dr === 'dug' || postY <= expectedY) {
           dn += 1;
         }
-        if (wantStopOnOre) {
-          const probeState = await probeNewlyExposedOre(fx, targetPos.y, fz, -1, 2, 2, oreScan, exposedKeys, exposedOres);
+        if (wantStopOnOre && dug > 0) {
+          const probeState = await probeNewlyExposedOre(fx, targetPos.y, fz, -1, 2, 2, oreScan, exposedKeys, exposedOres, stopOreNames);
           if (probeState === 'aborted') return abV();
           if (probeState === 'hit') break;
         }
@@ -680,8 +1012,8 @@ export async function run(api, params) {
         if (drKind === 'aborted') return abV();
         if (drKind === 'failed') break;
         up += 1;
-        if (wantStopOnOre) {
-          const probeState = await probeNewlyExposedOre(fx, targetPos.y, fz, -1, 1, 2, oreScan, exposedKeys, exposedOres);
+        if (wantStopOnOre && dug > 0) {
+          const probeState = await probeNewlyExposedOre(fx, targetPos.y, fz, -1, 1, 2, oreScan, exposedKeys, exposedOres, stopOreNames);
           if (probeState === 'aborted') return abV();
           if (probeState === 'hit') break;
         }
@@ -700,7 +1032,26 @@ export async function run(api, params) {
         }
       }
     }
-    if (collectDrops && dug > 0 && !api.aborted) drps += await collectNearbyDrops(api);
+    if (!api.aborted && !expPos.length && fn(A, 'reclaimScaffolds')) {
+    try {
+      const vPending = await readV(api);
+      if (!api.aborted && (vPending?.pendingTreeScaffolds ?? 0) > 0) {
+        const rLeft = await A.reclaimScaffolds({ positions: [], includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+        if (!api.aborted && arr(rLeft?.remainingPositions) && rLeft.remainingPositions.length > 0) {
+          let topL = rLeft.remainingPositions[0];
+          for (const q of rLeft.remainingPositions) if (q.y > topL.y) topL = q;
+          if (fn(A, 'moveNear')) {
+            await A.moveNear({ position: { x: topL.x + 0.5, y: topL.y, z: topL.z + 0.5 }, distance: 2.5, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 5000 }).catch(() => {});
+          }
+          if (!api.aborted) {
+            await A.reclaimScaffolds({ positions: rLeft.remainingPositions, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (collectDrops && dug > 0 && !api.aborted) drps += await collectNearbyDrops(api);
     const remDrops = dug > 0 && !api.aborted ? await scanRemainingDrops(api) : {};
     const stepProg = curProg();
     const sOk = !droppedIntoCavity && lRsn === '' && fails.length === 0 && (stepProg > 0 || dug > 0 || clr > 0);
@@ -751,7 +1102,7 @@ export async function run(api, params) {
           continue;
         }
       }
-      const r = await digAir(pos);
+      const r = await digAir(pos, { allowOccluded: true });
       if (r === 'aborted') return abOut({ totalRequested: capped.length });
       if (r === 'dug' || r === 'air') { cleared.push(pos); consecF = 0; }
     }
@@ -849,6 +1200,14 @@ export async function run(api, params) {
           if (++protectedSkips >= 16) break;
           continue;
         }
+        if (finishTree && logChk?.found && logChk?.isNatural && arr(logChk.logs) && logChk.logs.length > 0) {
+          tSt.dugCount = dug; tSt.dropsPicked = drps; tSt.lastReason = lRsn; tSt.lastDetail = lDetail;
+          await fellWholeScannedTree(api, logChk, seen, excl, tSt);
+          dug = tSt.dugCount; drps = tSt.dropsPicked; lRsn = tSt.lastReason; lDetail = tSt.lastDetail;
+          iter += 1;
+          if (api.aborted) break;
+          continue;
+        }
       }
       iter += 1;
       const appY = sf && tp.y > sf.y + 1 ? sf.y : tp.y;
@@ -856,7 +1215,7 @@ export async function run(api, params) {
       const mvB = { position: { x: tp.x + 0.5, y: appY, z: tp.z + 0.5 }, verticalTolerance: 2, allowParkour: true, bypassBlacklist: true, maxDropDown: dCap, timeoutMs: 8000 };
       let mv = await A.moveNear({ ...mvB, distance: 2.2 });
       if (api.aborted) break;
-      if (!isOk(mv) && isRetry(mv)) { mv = await A.moveNear({ ...mvB, distance: 2.6, allowPlace: true }); if (api.aborted) break; }
+      if (!isOk(mv) && isRetry(mv)) { mv = await A.moveNear({ ...mvB, distance: 2.6, ...(isLogT ? {} : { allowPlace: true }) }); if (api.aborted) break; }
       if (!isOk(mv)) { lRsn = mv?.reason || 'move_failed'; lDetail = typeof mv?.detail === 'string' ? mv.detail : ''; fails.push({ ...tp, reason: lRsn }); continue; }
       const dr = await A.dig({ position: tp, autoEquipTool: true });
       if (api.aborted) break;
@@ -867,6 +1226,25 @@ export async function run(api, params) {
         recordDigAdjacentOres(tp, dr, reqOreExcl.size > 0 ? reqOreExcl : null);
       } else { lRsn = dr?.reason || 'dig_failed'; lDetail = typeof dr?.detail === 'string' ? dr.detail : ''; fails.push({ ...tp, reason: lRsn }); }
     }
+  }
+
+  if (!api.aborted && !expPos.length && fn(A, 'reclaimScaffolds')) {
+    try {
+      const vPending = await readV(api);
+      if (!api.aborted && (vPending?.pendingTreeScaffolds ?? 0) > 0) {
+        const rLeft = await A.reclaimScaffolds({ positions: [], includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+        if (!api.aborted && arr(rLeft?.remainingPositions) && rLeft.remainingPositions.length > 0) {
+          let topL = rLeft.remainingPositions[0];
+          for (const q of rLeft.remainingPositions) if (q.y > topL.y) topL = q;
+          if (fn(A, 'moveNear')) {
+            await A.moveNear({ position: { x: topL.x + 0.5, y: topL.y, z: topL.z + 0.5 }, distance: 2.5, verticalTolerance: 3, maxDropDown: 5, timeoutMs: 5000 }).catch(() => {});
+          }
+          if (!api.aborted) {
+            await A.reclaimScaffolds({ positions: rLeft.remainingPositions, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+          }
+        }
+      }
+    } catch {}
   }
 
   if (collectDrops && dug > 0 && !api.aborted) drps += await collectNearbyDrops(api);

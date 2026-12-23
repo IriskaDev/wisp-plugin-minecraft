@@ -185,7 +185,7 @@ export function sampleBlueprintTerrain(input: {
   readonly isProtectedPlayerBlock?: (pos: BlockPos, blockName: string) => boolean;
   readonly inventoryCounts?: ReadonlyMap<string, number>;
 }): BlueprintTerrainSnapshot {
-  const radius = Math.max(4, Math.min(12, Math.floor(input.radius ?? 10)));
+  const radius = Math.max(4, Math.min(24, Math.floor(input.radius ?? 12)));
   const anchor: BlockPos = {
     x: Math.floor(input.anchor.x),
     y: Math.floor(input.anchor.y),

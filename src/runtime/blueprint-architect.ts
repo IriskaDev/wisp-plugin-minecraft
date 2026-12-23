@@ -17,14 +17,30 @@ import type { BlockPos, McBotLike } from '../primitives/world.js';
 import { toVec3 } from '../primitives/world.js';
 import { runBlueprintDraftJs } from '../sandbox/blueprint-draft-runner.js';
 import {
-  MAX_BLUEPRINT_BLOCKS,
   validateBlueprintDraft,
   verifyBlueprintIntegrity,
   isWaterSourceBlock,
   type BlueprintBlockSpec,
   type BlueprintDesignBrief,
+  type BlueprintPlayerTouchRecord,
   type BlueprintSpec,
 } from './blueprint-store.js';
+import type { MinecraftVisionService } from '../vision/vision-service.js';
+import {
+  BlueprintSiteSandbox,
+  type SliceAxis,
+  type SliceOp,
+} from './blueprint-sandbox.js';
+import {
+  analyzeBlueprintLiveDiff,
+  analyzeBlueprintSymmetry,
+  analyzeBlueprintTerrainFit,
+  applyBlueprintDraftPatch,
+  renderStudioCameraView,
+  type BlueprintPatchInput,
+  type StudioCameraPreset,
+} from './blueprint-studio.js';
+import { renderBlueprintQuadPreview } from './blueprint-preview-renderer.js';
 import {
   classifyLiveBlock,
   collectOwnBlueprintBlockKeys,
@@ -40,6 +56,10 @@ export const MAX_CONCURRENT_BLUEPRINT_DESIGNS_PER_ENTITY = 4;
 export const MC_BLUEPRINT_TOOL_NAMES = [
   'mc_blueprint_probe_terrain',
   'mc_blueprint_draft',
+  'mc_blueprint_patch',
+  'mc_blueprint_camera',
+  'mc_blueprint_slice',
+  'mc_blueprint_analyze',
   'mc_blueprint_commit',
 ] as const;
 
@@ -49,6 +69,8 @@ export interface BlueprintDesignRequestInput {
   readonly entityId: string;
   readonly id: string;
   readonly mode: 'design' | 'revise';
+  /** `patch` = 局部增量微调；`renovate` = 原地无污染翻修美化/扩建（不注入旧丑代码，保留地基/核心家具/主人改动） */
+  readonly scope?: 'patch' | 'renovate';
   readonly label?: string;
   readonly anchor: BlockPos;
   readonly footprintHint?: string;
@@ -56,6 +78,8 @@ export interface BlueprintDesignRequestInput {
   readonly prompt: string;
   readonly strictMaterials?: boolean;
   readonly existingSpec?: BlueprintSpec | null;
+  /** `renovate` 模式下必须原位保留的室内家具与主人实景改动方块 */
+  readonly preserveBlocks?: readonly BlueprintBlockSpec[];
 }
 
 export type BlueprintDesignResult =
@@ -102,6 +126,7 @@ export interface McBlueprintArchitectHost {
     readonly ownBlueprints: readonly BlueprintSpec[];
     readonly isSelfPlaced: (pos: BlockPos, blockName?: string | null) => boolean;
     readonly isProtectedPlayerBlock: (pos: BlockPos, blockName: string) => boolean;
+    readonly isPlayerTouched?: (pos: BlockPos) => BlueprintPlayerTouchRecord | null;
   } | null;
   commitDesignedBlueprint(
     entityId: string,
@@ -119,6 +144,10 @@ export interface McBlueprintArchitectHost {
     | { readonly ok: false; readonly error: string }
   >;
   notifyBlueprintDesignFinished(entityId: string, result: BlueprintDesignResult): void;
+  /** 可选读取插件配置的蓝图思考强度（缺省兼容 `'max'`；`'inherit'` 表示跟随伙伴主设置）。 */
+  getBlueprintReasoningEffort?(): 'inherit' | 'none' | 'low' | 'medium' | 'high' | 'max';
+  /** 可选读取共享 RGB-D WebGL2 视觉服务（复用同一套 MC 原版模型/贴图渲染器）。 */
+  getVisionService?(): MinecraftVisionService | null;
 }
 
 export type BlueprintDesignPhase =
@@ -156,6 +185,7 @@ export interface BlueprintCancelResult {
 
 type SubAgentLoopSpec = LoopSpec & {
   readonly loopId?: string;
+  readonly displayName?: string;
   readonly timeoutMs?: number | null;
   readonly streamIdleTimeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -174,8 +204,10 @@ export interface BlueprintArchitectController {
 
 interface ActiveDesignSession {
   readonly sessionId: string;
+  readonly worldKey: string;
   readonly request: BlueprintDesignRequestInput;
   readonly initialTerrain: BlueprintTerrainSnapshot;
+  readonly sandbox: BlueprintSiteSandbox;
   readonly startedAtMs: number;
   readonly abortController: AbortController;
   cancelled: boolean;
@@ -183,6 +215,7 @@ interface ActiveDesignSession {
   phase: BlueprintDesignPhase;
   probeCount: number;
   draftCount: number;
+  validDraftCount: number;
   retryCount: number;
   lastActivityAtMs: number;
   candidateSpec: BlueprintSpec | null;
@@ -196,14 +229,250 @@ interface ActiveDesignSession {
 const PROBE_TERRAIN_PARAMS: JsonSchema = {
   type: 'object',
   properties: {
+    mode: {
+      type: 'string',
+      enum: ['box', 'heightmap', 'section', 'inspect'],
+      description:
+        '探查模式：box=三维分层切片（默认，<=512格）；heightmap=大范围 2D 高程/水深/河床/分类图（最大 40×40）；section=沿 X 或 Z 的竖向纵剖面（最大 40×24）；inspect=查询指定坐标或小区域的精确方块名与全部属性（facing/half/type/axis）。',
+    },
     minX: { type: 'integer', description: '查询盒最小 X 坐标' },
     maxX: { type: 'integer', description: '查询盒最大 X 坐标' },
-    minY: { type: 'integer', description: '查询盒最小 Y 坐标' },
-    maxY: { type: 'integer', description: '查询盒最大 Y 坐标' },
+    minY: { type: 'integer', description: '查询盒最小 Y 坐标（heightmap 模式可省）' },
+    maxY: { type: 'integer', description: '查询盒最大 Y 坐标（heightmap 模式可省）' },
     minZ: { type: 'integer', description: '查询盒最小 Z 坐标' },
     maxZ: { type: 'integer', description: '查询盒最大 Z 坐标' },
+    sectionAxis: {
+      type: 'string',
+      enum: ['x', 'z'],
+      description: 'section 模式剖面固定轴：x=固定 X 看 Z-Y 纵剖面，z=固定 Z 看 X-Y 纵剖面',
+    },
+    sectionValue: { type: 'integer', description: 'section 模式固定轴坐标值' },
+    coords: {
+      type: 'array',
+      maxItems: 48,
+      description: 'inspect 模式要精确查询属性的坐标列表（最多 48 个）',
+      items: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          z: { type: 'integer' },
+        },
+        required: ['x', 'y', 'z'],
+        additionalProperties: false,
+      },
+    },
   },
-  required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'],
+  additionalProperties: false,
+};
+
+const PATCH_BLUEPRINT_PARAMS: JsonSchema = {
+  type: 'object',
+  properties: {
+    set: {
+      type: 'array',
+      maxItems: 256,
+      description: '新增或覆写的方块列表（同坐标自动覆盖旧块并移出 reservedAir）',
+      items: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          z: { type: 'integer' },
+          itemName: { type: 'string', minLength: 1, maxLength: 80 },
+          role: { type: 'string', maxLength: 32 },
+          facing: { type: 'string', enum: ['north', 'south', 'east', 'west', 'up', 'down'] },
+          half: { type: 'string', enum: ['top', 'bottom'] },
+          axis: { type: 'string', enum: ['x', 'y', 'z'] },
+          face: { type: 'string', enum: ['floor', 'wall', 'ceiling'] },
+        },
+        required: ['x', 'y', 'z', 'itemName'],
+        additionalProperties: false,
+      },
+    },
+    remove: {
+      type: 'array',
+      maxItems: 256,
+      description: '从当前草稿删除的坐标列表（clearLive 默认 true，自动加入 terrain_clear 以便拆旧）',
+      items: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          z: { type: 'integer' },
+          clearLive: { type: 'boolean' },
+        },
+        required: ['x', 'y', 'z'],
+        additionalProperties: false,
+      },
+    },
+    replace: {
+      type: 'array',
+      maxItems: 32,
+      description: '局部或全图批量换料（把 fromItem 换成 toItem，可限定 region 盒）',
+      items: {
+        type: 'object',
+        properties: {
+          fromItem: { type: 'string', minLength: 1, maxLength: 80 },
+          toItem: { type: 'string', minLength: 1, maxLength: 80 },
+          region: {
+            type: 'object',
+            properties: {
+              minX: { type: 'integer' },
+              maxX: { type: 'integer' },
+              minY: { type: 'integer' },
+              maxY: { type: 'integer' },
+              minZ: { type: 'integer' },
+              maxZ: { type: 'integer' },
+            },
+            required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'],
+            additionalProperties: false,
+          },
+        },
+        required: ['fromItem', 'toItem'],
+        additionalProperties: false,
+      },
+    },
+    addReservedAir: {
+      type: 'array',
+      maxItems: 256,
+      description: '追加保留空气/待拆格（reason 如 terrain_clear / doorway / interior）',
+      items: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          z: { type: 'integer' },
+          reason: { type: 'string', enum: ['interior', 'doorway', 'window_view', 'roof_clearance', 'terrain_clear'] },
+        },
+        required: ['x', 'y', 'z', 'reason'],
+        additionalProperties: false,
+      },
+    },
+    removeReservedAir: {
+      type: 'array',
+      maxItems: 256,
+      description: '移出不再需要清理的 reservedAir 坐标',
+      items: {
+        type: 'object',
+        properties: {
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          z: { type: 'integer' },
+        },
+        required: ['x', 'y', 'z'],
+        additionalProperties: false,
+      },
+    },
+    label: { type: 'string', maxLength: 80, description: '可选更新标题' },
+    renderView: {
+      type: 'string',
+      enum: ['quad', 'six_views', 'none'],
+      description: '微调通过后是否立即附带真贴图预览（默认 quad）',
+    },
+  },
+  additionalProperties: false,
+};
+
+const CAMERA_BLUEPRINT_PARAMS: JsonSchema = {
+  type: 'object',
+  properties: {
+    view: {
+      type: 'string',
+      enum: ['quad', 'six_views', 'top', 'north', 'south', 'east', 'west', 'iso_se', 'iso_nw', 'iso_ne', 'iso_sw', 'free'],
+      description:
+        '相机视图：six_views=俯/正/背/右/左/东南等轴测六宫格；quad=四宫格；top/north/south/east/west=无畸变正交单视图；iso_*=3/4立体视角；free=自定义 cameraPos + lookAt 自由机位（可飞进室内或桥拱下）。',
+    },
+    includeTerrain: {
+      type: 'boolean',
+      description: '是否同时渲染真实周边地形、水体与邻近旧建筑（默认 true；设 false 仅看建筑本体）',
+    },
+    showDiff: {
+      type: 'boolean',
+      description: '是否高亮改建差异（绿=新增、黄=修改、红=移出旧块，默认 false）',
+    },
+    applySlices: {
+      type: 'boolean',
+      description: '是否应用当前 mc_blueprint_slice 切面透视（默认 true）',
+    },
+    cameraPos: {
+      type: 'object',
+      description: 'free 模式相机世界坐标',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+        z: { type: 'number' },
+      },
+      required: ['x', 'y', 'z'],
+      additionalProperties: false,
+    },
+    lookAt: {
+      type: 'object',
+      description: 'free 模式注视目标世界坐标',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+        z: { type: 'number' },
+      },
+      required: ['x', 'y', 'z'],
+      additionalProperties: false,
+    },
+    fov: {
+      type: 'integer',
+      minimum: 25,
+      maximum: 105,
+      description: 'free 模式垂直视角 FOV（默认 68）',
+    },
+  },
+  required: ['view'],
+  additionalProperties: false,
+};
+
+const SLICE_BLUEPRINT_PARAMS: JsonSchema = {
+  type: 'object',
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['add', 'remove', 'clear', 'list'],
+      description:
+        '无损平面切割操作：add=新增切面隐藏半空间（如 axis="y", op=">", value=72 掀屋顶看室内平面）；remove=按 sliceId 撤回单个切面；clear=一键全部还原；list=查看当前生效切面。',
+    },
+    axis: { type: 'string', enum: ['x', 'y', 'z'], description: 'add 模式切割轴' },
+    op: { type: 'string', enum: ['>', '>=', '<', '<='], description: 'add 模式被隐藏（切掉）的半空间条件' },
+    value: { type: 'integer', description: 'add 模式切面坐标阈值' },
+    sliceId: { type: 'string', maxLength: 40, description: 'remove 模式要撤回的切面 ID' },
+    label: { type: 'string', maxLength: 40, description: '可选切面说明（如 "掀屋顶" / "剖南墙"）' },
+  },
+  required: ['action'],
+  additionalProperties: false,
+};
+
+const ANALYZE_BLUEPRINT_PARAMS: JsonSchema = {
+  type: 'object',
+  properties: {
+    checks: {
+      type: 'array',
+      maxItems: 3,
+      description: '要运行的确定性计算检查项（默认三项全跑）',
+      items: {
+        type: 'string',
+        enum: ['symmetry', 'terrain_fit', 'live_diff'],
+      },
+    },
+    symmetryAxis: {
+      type: 'string',
+      enum: ['x', 'z'],
+      description: 'symmetry 检查的对称轴（沿 X=center 或 Z=center 镜像，默认 x）',
+    },
+    symmetryCenter: {
+      type: 'number',
+      description: '可选对称面坐标（支持奇宽整数如 816 与偶宽半格如 816.5；省略时自动取蓝图包围盒中线）',
+    },
+    ignoreFurnishings: {
+      type: 'boolean',
+      description: 'symmetry 检查是否忽略室内家具与火把（仅校验建筑壳体对称，默认 false）',
+    },
+  },
   additionalProperties: false,
 };
 
@@ -453,9 +722,17 @@ function buildBlueprintRevisionDiff(
 function buildArchitectTaskPrompt(
   req: BlueprintDesignRequestInput,
   terrain: BlueprintTerrainSnapshot,
+  sandbox: BlueprintSiteSandbox,
 ): string {
+  const isRenovate = req.mode === 'revise' && req.scope === 'renovate';
+  const modeDesc =
+    req.mode === 'design'
+      ? 'design（全新设计）'
+      : isRenovate
+        ? 'revise · scope=renovate（无污染原地翻修美化/扩建）'
+        : 'revise · scope=patch（在已有留档上局部微调）';
   const parts: string[] = [
-    `[蓝图规划任务 · 模式=${req.mode === 'revise' ? 'revise（在已有留档上修订）' : 'design（全新设计）'}]`,
+    `[蓝图规划任务 · 模式=${modeDesc}]`,
     `- 蓝图 ID: ${req.id}`,
     ...(req.label ? [`- 指定标题: ${req.label}`] : []),
     `- 锚点坐标: (${req.anchor.x}, ${req.anchor.y}, ${req.anchor.z})`,
@@ -466,22 +743,49 @@ function buildArchitectTaskPrompt(
 
   if (req.mode === 'revise' && req.existingSpec) {
     const ex = req.existingSpec;
-    parts.push(
-      '',
-      '[原留档蓝图快照（供 revise 修订/扩建参考）]',
-      `- 原标题: ${ex.label} (${ex.blocks.length} 格, status=${ex.status})`,
-      `- 原范围: [${ex.bounds.min.x}..${ex.bounds.max.x}, ${ex.bounds.min.y}..${ex.bounds.max.y}, ${ex.bounds.min.z}..${ex.bounds.max.z}]`,
-      '- **revise 增量修订指引**：做局部微调/加装/修补/局部换料时，请直接克隆 `input.existingBlueprint.blocks` 与 `input.existingBlueprint.reservedAir` 做增量修改（或只覆盖局部区域），**严禁重跑依赖 `input.terrain.surfaceAt` 的地基重算逻辑**，以免丢失实景中已建好的坡地支脚或误删主体结构。',
-      ...(ex.designBrief?.prompt ? [`- 原设计 brief: ${ex.designBrief.prompt}`] : []),
-      ...(ex.architectNotes ? [`- 原建筑说明: ${ex.architectNotes}`] : []),
-      ...(ex.asciiPreview ? [`- 原分层切片:\n${ex.asciiPreview}`] : []),
-      ...(ex.generatorCode
-        ? [`- 原生成脚本（可直接在之上改动并传给 mc_blueprint_draft）:\n\`\`\`js\n${ex.generatorCode.slice(0, 8000)}\n\`\`\``]
-        : []),
-    );
+    if (isRenovate) {
+      const floorBlocks = ex.blocks.filter((b) => b.role === 'floor');
+      const floorY = floorBlocks.length > 0 ? floorBlocks[0]!.y : ex.origin.y;
+      const preserve = req.preserveBlocks ?? [];
+      const preserveLines = preserve
+        .slice(0, 48)
+        .map(
+          (p) =>
+            `  (${p.x},${p.y},${p.z}) ${p.itemName} [role=${p.role}${p.facing ? ` facing=${p.facing}` : ''}${p.half ? ` half=${p.half}` : ''}]`,
+        );
+      parts.push(
+        '',
+        '[无污染翻修/扩建边界契约（已刻意隔离旧丑脚本与旧屋顶切片，请从零写出漂亮优雅的新设计）]',
+        `- 原建筑标题: ${ex.label} | 原占地范围: X=[${ex.bounds.min.x}..${ex.bounds.max.x}], Y=[${ex.bounds.min.y}..${ex.bounds.max.y}], Z=[${ex.bounds.min.z}..${ex.bounds.max.z}] | 地板基准 Y=${floorY}`,
+        '- **翻修美化要求**：请**从零编写全新、整洁、对称且有立体纵深的参数化 `generate(input)` 脚本**！彻底重做外墙立面、挑檐斜坡屋顶、门廊窗框及本次要求的扩建侧翼（如厨房/储藏翼），**不要沿用旧版的平平台、圆石窗框或错乱双排楼梯**。',
+        `- **必须原位保留的核心家具与主人改动（共 ${preserve.length} 格，也已作为 \`input.preserveBlocks\` 传入脚本）**：请直接遍历 \`input.preserveBlocks\` 原样保留坐标、材质与朝向，并在其上方留出室内通行空间，其余墙体/屋顶/外饰均可放手翻新升级！`,
+        ...(preserveLines.length > 0 ? preserveLines : ['  (无额外锁定项，只需保持原地板/地基位置稳固)']),
+      );
+    } else {
+      parts.push(
+        '',
+        '[原留档蓝图快照（供 patch 局部修订参考）]',
+        `- 原标题: ${ex.label} (${ex.blocks.length} 格, status=${ex.status})`,
+        `- 原范围: [${ex.bounds.min.x}..${ex.bounds.max.x}, ${ex.bounds.min.y}..${ex.bounds.max.y}, ${ex.bounds.min.z}..${ex.bounds.max.z}]`,
+        '- **patch 增量修订指引**：做局部微调/加装/修补/局部换料时，请直接克隆 `input.existingBlueprint.blocks` 与 `input.existingBlueprint.reservedAir` 做增量修改（或只覆盖局部区域），**严禁重跑依赖 `input.terrain.surfaceAt` 的地基重算逻辑**，以免丢失实景中已建好的坡地支脚或误删主体结构。',
+        ...(ex.designBrief?.prompt ? [`- 原设计 brief: ${ex.designBrief.prompt}`] : []),
+        ...(ex.architectNotes ? [`- 原建筑说明: ${ex.architectNotes}`] : []),
+        ...(ex.asciiPreview ? [`- 原分层切片:\n${ex.asciiPreview}`] : []),
+        ...(ex.generatorCode
+          ? [`- 原生成脚本（可直接在之上改动并传给 mc_blueprint_draft）:\n\`\`\`js\n${ex.generatorCode.slice(0, 8000)}\n\`\`\``]
+          : []),
+      );
+    }
   }
 
-  parts.push('', terrain.renderedPrompt);
+  parts.push(
+    '',
+    `[虚拟创造沙盘范围与邻近建筑上下文]`,
+    `- 沙盘已自动打包周边实景范围: X=[${sandbox.bounds.minX}..${sandbox.bounds.maxX}], Y=[${sandbox.bounds.minY}..${sandbox.bounds.maxY}], Z=[${sandbox.bounds.minZ}..${sandbox.bounds.maxZ}]（已载入 ${sandbox.loadedColumnCount} 列，实景非空气方块 ${sandbox.liveVoxels.size} 格）`,
+    `- ${sandbox.formatNeighborSummary()}`,
+    '',
+    terrain.renderedPrompt,
+  );
   return parts.join('\n');
 }
 
@@ -523,12 +827,23 @@ export function registerMcBlueprintArchitect(
   };
 
   const probeTerrainTool = defineTool<
-    { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number },
+    {
+      mode?: 'box' | 'heightmap' | 'section' | 'inspect';
+      minX?: number;
+      maxX?: number;
+      minY?: number;
+      maxY?: number;
+      minZ?: number;
+      maxZ?: number;
+      sectionAxis?: 'x' | 'z';
+      sectionValue?: number;
+      coords?: readonly { readonly x: number; readonly y: number; readonly z: number }[];
+    },
     Json
   >({
     name: 'mc_blueprint_probe_terrain',
     description:
-      '只读探查指定三维包围盒（每次最多 512 格）内的实景方块与产权分类：明确区分自然可挖平地形 editable_terrain、己方建筑 own_structure 与唯一禁碰玩家建筑 protected_player_block，以及静态真水源(waterSource=true)与流动水。',
+      '只读探查周边实景地形与旧建筑：支持 box（三维分层切片，<=512格）、heightmap（大范围 2D 高程/水深/河床图，最大 40×40）、section（竖向纵剖面，最大 40×24）与 inspect（精确查询坐标方块名及 facing/half/type/axis 全部属性）。',
     mode: 'read',
     loops: [MC_BLUEPRINT_LOOP_KIND],
     parameters: PROBE_TERRAIN_PARAMS,
@@ -547,6 +862,251 @@ export function registerMcBlueprintArchitect(
       if (!rtCtx || !rtCtx.bot || typeof rtCtx.bot.blockAt !== 'function') {
         return asJsonValue({ ok: false, reason: 'blueprint_session_or_bot_unavailable' });
       }
+      const mode = args.mode ?? 'box';
+      const ownKeys = collectOwnBlueprintBlockKeys(rtCtx.ownBlueprints);
+      const readPropsSafe = (blk: unknown): Record<string, string> => {
+        if (!blk || typeof blk !== 'object') return {};
+        try {
+          const gp = Reflect.get(blk as object, 'getProperties');
+          const raw =
+            typeof gp === 'function'
+              ? (gp as () => Record<string, unknown>).call(blk)
+              : (Reflect.get(blk as object, 'properties') as Record<string, unknown> | undefined);
+          if (!raw || typeof raw !== 'object') return {};
+          const out: Record<string, string> = {};
+          for (const [k, v] of Object.entries(raw)) {
+            if (v !== undefined && v !== null) out[k] = String(v);
+          }
+          return out;
+        } catch {
+          return {};
+        }
+      };
+
+      if (mode === 'heightmap') {
+        const x0 = Math.floor(Math.min(args.minX ?? session.sandbox.bounds.minX, args.maxX ?? session.sandbox.bounds.maxX));
+        const x1 = Math.floor(Math.max(args.minX ?? session.sandbox.bounds.minX, args.maxX ?? session.sandbox.bounds.maxX));
+        const z0 = Math.floor(Math.min(args.minZ ?? session.sandbox.bounds.minZ, args.maxZ ?? session.sandbox.bounds.maxZ));
+        const z1 = Math.floor(Math.max(args.minZ ?? session.sandbox.bounds.minZ, args.maxZ ?? session.sandbox.bounds.maxZ));
+        const cols = (x1 - x0 + 1) * (z1 - z0 + 1);
+        if (cols > 1600) {
+          return asJsonValue({
+            ok: false,
+            reason: 'probe_heightmap_too_large',
+            detail: `heightmap 面积 ${cols} 列超过 1600 (40×40) 上限，请缩小范围`,
+          });
+        }
+        const ay = session.request.anchor.y;
+        const heightRows: string[] = [];
+        const bedRows: string[] = [];
+        const matRows: string[] = [];
+        let waterColumns = 0;
+        let maxWaterDepth = 0;
+        for (let z = z0; z <= z1; z += 1) {
+          const hCells: string[] = [];
+          const bCells: string[] = [];
+          let mRow = '';
+          for (let x = x0; x <= x1; x += 1) {
+            const k2 = `${x},${z}`;
+            const surf = session.sandbox.surfaceYMap.get(k2);
+            const wTop = session.sandbox.waterSurfaceMap.get(k2);
+            const bed = session.sandbox.riverbedMap.get(k2);
+            if (surf === undefined) {
+              hCells.push(' ?');
+              bCells.push(' ?');
+              mRow += '?';
+              continue;
+            }
+            const rel = surf - ay;
+            const relStr = rel >= 0 ? `+${rel}` : `${rel}`;
+            hCells.push(relStr.length <= 2 ? relStr.padStart(2, ' ') : rel > 9 ? '+^' : '-v');
+            if (wTop !== undefined && bed !== undefined) {
+              waterColumns += 1;
+              const depth = Math.max(0, wTop - bed);
+              if (depth > maxWaterDepth) maxWaterDepth = depth;
+              bCells.push(`w${Math.min(9, depth)}`);
+              mRow += '~';
+            } else {
+              const bedRel = (bed ?? surf) - ay;
+              const bStr = bedRel >= 0 ? `+${bedRel}` : `${bedRel}`;
+              bCells.push(bStr.length <= 2 ? bStr.padStart(2, ' ') : bedRel > 9 ? '+^' : '-v');
+              const topVoxel = session.sandbox.liveVoxels.get(`${x},${surf},${z}`);
+              if (!topVoxel) mRow += '.';
+              else if (topVoxel.category === 'protected_player_block') mRow += 'P';
+              else if (topVoxel.category === 'own_structure') mRow += 'B';
+              else mRow += probeLayerGlyph(topVoxel.name, topVoxel.category, topVoxel.waterSource);
+            }
+          }
+          heightRows.push(`z=${String(z).padStart(4, ' ')} | ${hCells.join(' ')}`);
+          bedRows.push(`z=${String(z).padStart(4, ' ')} | ${bCells.join(' ')}`);
+          matRows.push(`z=${String(z).padStart(4, ' ')} | ${mRow}`);
+        }
+        return asJsonValue({
+          ok: true,
+          mode: 'heightmap',
+          range: { minX: x0, maxX: x1, minZ: z0, maxZ: z1 },
+          anchorY: ay,
+          waterColumns,
+          maxWaterDepth,
+          surfaceRelMatrix: heightRows,
+          waterDepthOrBedMatrix: bedRows,
+          materialMatrix: matRows,
+          legend: 'wN=水深N格(河床=水面-N), ~水, B己方建筑, P玩家禁区, g草土, s石砂, t树, ?未加载或超沙盘范围',
+        });
+      }
+
+      if (mode === 'section') {
+        const axis = args.sectionAxis ?? 'z';
+        const fixedVal = Math.floor(args.sectionValue ?? (axis === 'z' ? session.request.anchor.z : session.request.anchor.x));
+        const h0 = Math.floor(
+          axis === 'z'
+            ? Math.min(args.minX ?? session.request.anchor.x - 16, args.maxX ?? session.request.anchor.x + 16)
+            : Math.min(args.minZ ?? session.request.anchor.z - 16, args.maxZ ?? session.request.anchor.z + 16),
+        );
+        const h1 = Math.floor(
+          axis === 'z'
+            ? Math.max(args.minX ?? session.request.anchor.x - 16, args.maxX ?? session.request.anchor.x + 16)
+            : Math.max(args.minZ ?? session.request.anchor.z - 16, args.maxZ ?? session.request.anchor.z + 16),
+        );
+        const y0 = Math.floor(Math.min(args.minY ?? session.request.anchor.y - 6, args.maxY ?? session.request.anchor.y + 12));
+        const y1 = Math.floor(Math.max(args.minY ?? session.request.anchor.y - 6, args.maxY ?? session.request.anchor.y + 12));
+        const spanH = h1 - h0 + 1;
+        const spanY = y1 - y0 + 1;
+        if (spanH > 40 || spanY > 24) {
+          return asJsonValue({
+            ok: false,
+            reason: 'probe_section_too_large',
+            detail: `纵剖面尺寸 ${spanH}×${spanY} 超过 40×24 上限，请缩小跨度`,
+          });
+        }
+        const rows: string[] = [];
+        for (let y = y1; y >= y0; y -= 1) {
+          let line = '';
+          for (let h = h0; h <= h1; h += 1) {
+            const p = axis === 'z' ? { x: h, y, z: fixedVal } : { x: fixedVal, y, z: h };
+            const blk = rtCtx.bot.blockAt(toVec3(rtCtx.bot, p));
+            if (!blk) {
+              line += '?';
+              continue;
+            }
+            const name = normalizeMcBlockName(blk.name);
+            if (name === 'air' || name === 'cave_air' || name === 'void_air') {
+              line += '.';
+              continue;
+            }
+            const cat = classifyLiveBlock(p, blk, {
+              isSelfPlaced: rtCtx.isSelfPlaced,
+              ownBlueprintKeys: ownKeys,
+              isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
+            });
+            const ws = name === 'water' || name === 'flowing_water' ? isWaterSourceBlock(blk) : undefined;
+            line += probeLayerGlyph(name, cat, ws);
+          }
+          rows.push(`y=${String(y).padStart(3, ' ')} | ${line}`);
+        }
+        return asJsonValue({
+          ok: true,
+          mode: 'section',
+          fixed: `${axis}=${fixedVal}`,
+          horizontalAxis: axis === 'z' ? 'x' : 'z',
+          horizontalRange: [h0, h1],
+          yRange: [y0, y1],
+          rows,
+          legend: '.空气 ?未加载 P玩家禁区 B己方建筑 ~静水 ≈流水 g草土 s石砂 L原木 w木板楼梯 f墙栅栏 D门 T火把',
+        });
+      }
+
+      if (mode === 'inspect') {
+        const targets: BlockPos[] = [];
+        if (Array.isArray(args.coords) && args.coords.length > 0) {
+          for (const c of args.coords.slice(0, 48)) {
+            targets.push({ x: Math.floor(c.x), y: Math.floor(c.y), z: Math.floor(c.z) });
+          }
+        } else if (
+          args.minX !== undefined &&
+          args.maxX !== undefined &&
+          args.minY !== undefined &&
+          args.maxY !== undefined &&
+          args.minZ !== undefined &&
+          args.maxZ !== undefined
+        ) {
+          const x0 = Math.floor(Math.min(args.minX, args.maxX));
+          const x1 = Math.floor(Math.max(args.minX, args.maxX));
+          const y0 = Math.floor(Math.min(args.minY, args.maxY));
+          const y1 = Math.floor(Math.max(args.minY, args.maxY));
+          const z0 = Math.floor(Math.min(args.minZ, args.maxZ));
+          const z1 = Math.floor(Math.max(args.minZ, args.maxZ));
+          const vol = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+          if (vol > 64) {
+            return asJsonValue({
+              ok: false,
+              reason: 'inspect_box_too_large',
+              detail: `inspect 盒体积 ${vol} 超过 64 格上限，请传 coords 列表或缩小区域`,
+            });
+          }
+          for (let y = y0; y <= y1; y += 1) {
+            for (let z = z0; z <= z1; z += 1) {
+              for (let x = x0; x <= x1; x += 1) {
+                targets.push({ x, y, z });
+              }
+            }
+          }
+        } else {
+          return asJsonValue({
+            ok: false,
+            reason: 'missing_inspect_targets',
+            detail: 'inspect 模式请提供 coords 坐标列表或 minX..maxZ 小范围包围盒',
+          });
+        }
+
+        const draftMap = new Map<string, BlueprintBlockSpec>();
+        for (const b of session.candidateSpec?.blocks ?? []) {
+          draftMap.set(`${b.x},${b.y},${b.z}`, b);
+        }
+
+        const items = targets.map((p) => {
+          const blk = rtCtx.bot!.blockAt(toVec3(rtCtx.bot!, p));
+          const draftHit = draftMap.get(`${p.x},${p.y},${p.z}`);
+          if (!blk) {
+            return { x: p.x, y: p.y, z: p.z, live: null, ...(draftHit ? { draft: draftHit } : {}) };
+          }
+          const name = normalizeMcBlockName(blk.name);
+          const cat = classifyLiveBlock(p, blk, {
+            isSelfPlaced: rtCtx.isSelfPlaced,
+            ownBlueprintKeys: ownKeys,
+            isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
+          });
+          const properties = readPropsSafe(blk);
+          return {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            live: {
+              name,
+              category: cat,
+              ...(Object.keys(properties).length > 0 ? { properties } : {}),
+            },
+            ...(draftHit ? { draft: draftHit } : {}),
+          };
+        });
+        return asJsonValue({ ok: true, mode: 'inspect', count: items.length, blocks: items });
+      }
+
+      // Default legacy/standard `box` mode (100% backwards compatible)
+      if (
+        args.minX === undefined ||
+        args.maxX === undefined ||
+        args.minY === undefined ||
+        args.maxY === undefined ||
+        args.minZ === undefined ||
+        args.maxZ === undefined
+      ) {
+        return asJsonValue({
+          ok: false,
+          reason: 'missing_box_bounds',
+          detail: 'box 模式必须提供 minX, maxX, minY, maxY, minZ, maxZ',
+        });
+      }
       const x0 = Math.floor(Math.min(args.minX, args.maxX));
       const x1 = Math.floor(Math.max(args.minX, args.maxX));
       const y0 = Math.floor(Math.min(args.minY, args.maxY));
@@ -558,11 +1118,9 @@ export function registerMcBlueprintArchitect(
         return asJsonValue({
           ok: false,
           reason: 'probe_box_too_large',
-          detail: `探查体积 ${vol} 格超过 512 格上限，请缩小包围盒后分次探查`,
+          detail: `探查体积 ${vol} 格超过 512 格上限，请缩小包围盒，或改用 mode:"heightmap" / mode:"section" 大范围查看`,
         });
       }
-
-      const ownKeys = collectOwnBlueprintBlockKeys(rtCtx.ownBlueprints);
 
       const notableEditableBlocks: unknown[] = [];
       const ownBlocks: unknown[] = [];
@@ -598,7 +1156,15 @@ export function registerMcBlueprintArchitect(
             const waterSource =
               name === 'water' || name === 'flowing_water' ? isWaterSourceBlock(blk) : undefined;
             rowChars += probeLayerGlyph(name, cat, waterSource);
-            const entry = { x, y, z, name, ...(waterSource !== undefined ? { waterSource } : {}) };
+            const props = readPropsSafe(blk);
+            const entry = {
+              x,
+              y,
+              z,
+              name,
+              ...(waterSource !== undefined ? { waterSource } : {}),
+              ...(Object.keys(props).length > 0 && cat !== 'editable_terrain' ? { properties: props } : {}),
+            };
             if (cat === 'protected_player_block') {
               protectedBlocks.push(entry);
             } else if (cat === 'own_structure') {
@@ -621,6 +1187,7 @@ export function registerMcBlueprintArchitect(
 
       return asJsonValue({
         ok: true,
+        mode: 'box',
         volume: vol,
         unloadedCount,
         note: 'editable_terrain 均为自然地形（g草土 s石砂 t树叶 L原木 w木板/楼梯半砖 f栅栏 D门 T火把 ~真静态水 ≈流水 o其它），完全可用 reservedAir(reason="terrain_clear") 挖平修整，或用 foundation 填高顺坡建屋',
@@ -661,45 +1228,67 @@ export function registerMcBlueprintArchitect(
         return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
       }
 
-      const freshTerrain = sampleBlueprintTerrain({
-        bot: rtCtx.bot,
-        anchor: session.request.anchor,
-        radius: 10,
-        ownBlueprints: rtCtx.ownBlueprints,
-        isSelfPlaced: rtCtx.isSelfPlaced,
-        isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
-        inventoryCounts: rtCtx.inventoryCounts,
-      });
-
+      const workerTerrain = session.sandbox.toWorkerTerrainInput();
+      const isRenovate = session.request.mode === 'revise' && session.request.scope === 'renovate';
+      const preserveBlocks = session.request.preserveBlocks ?? [];
       const workerInput: Record<string, unknown> = {
         anchor: session.request.anchor,
         footprintHint: session.request.footprintHint ?? null,
         prompt: session.request.prompt,
-        terrain: freshTerrain.workerTerrain,
+        scope: session.request.scope ?? (session.request.mode === 'revise' ? 'patch' : 'design'),
+        terrain: workerTerrain,
+        neighborBlueprints: session.sandbox.neighborBlueprints,
         inventory: Object.fromEntries(rtCtx.inventoryCounts),
+        preserveBlocks: preserveBlocks.map((b) => ({
+          x: b.x,
+          y: b.y,
+          z: b.z,
+          role: b.role,
+          itemName: b.itemName,
+          ...(b.facing ? { facing: b.facing } : {}),
+          ...(b.half ? { half: b.half } : {}),
+          ...(b.axis ? { axis: b.axis } : {}),
+          ...(b.face ? { face: b.face } : {}),
+        })),
         existingBlueprint: session.request.existingSpec
           ? {
               id: session.request.existingSpec.id,
               label: session.request.existingSpec.label,
               origin: session.request.existingSpec.origin,
               bounds: session.request.existingSpec.bounds,
-              blocks: session.request.existingSpec.blocks.map((b) => ({
-                x: b.x,
-                y: b.y,
-                z: b.z,
-                role: b.role,
-                itemName: b.itemName,
-                ...(b.facing ? { facing: b.facing } : {}),
-                ...(b.half ? { half: b.half } : {}),
-                ...(b.acceptGroup ? { acceptGroup: b.acceptGroup } : {}),
-              })),
-              reservedAir: session.request.existingSpec.reservedAir.map((a) => ({
-                x: a.x,
-                y: a.y,
-                z: a.z,
-                reason: a.reason,
-              })),
-              generatorCode: session.request.existingSpec.generatorCode ?? null,
+              blocks: isRenovate
+                ? preserveBlocks.map((b) => ({
+                    x: b.x,
+                    y: b.y,
+                    z: b.z,
+                    role: b.role,
+                    itemName: b.itemName,
+                    ...(b.facing ? { facing: b.facing } : {}),
+                    ...(b.half ? { half: b.half } : {}),
+                    ...(b.axis ? { axis: b.axis } : {}),
+                    ...(b.face ? { face: b.face } : {}),
+                  }))
+                : session.request.existingSpec.blocks.map((b) => ({
+                    x: b.x,
+                    y: b.y,
+                    z: b.z,
+                    role: b.role,
+                    itemName: b.itemName,
+                    ...(b.facing ? { facing: b.facing } : {}),
+                    ...(b.half ? { half: b.half } : {}),
+                    ...(b.axis ? { axis: b.axis } : {}),
+                    ...(b.face ? { face: b.face } : {}),
+                    ...(b.acceptGroup ? { acceptGroup: b.acceptGroup } : {}),
+                  })),
+              reservedAir: isRenovate
+                ? []
+                : session.request.existingSpec.reservedAir.map((a) => ({
+                    x: a.x,
+                    y: a.y,
+                    z: a.z,
+                    reason: a.reason,
+                  })),
+              generatorCode: isRenovate ? null : (session.request.existingSpec.generatorCode ?? null),
               designBrief: session.request.existingSpec.designBrief ?? null,
             }
           : null,
@@ -708,7 +1297,7 @@ export function registerMcBlueprintArchitect(
       const jsRes = await runBlueprintDraftJs({
         code: args.code,
         input: workerInput,
-        timeoutMs: 2500,
+        signal: session.abortController.signal,
       });
       if (session.cancelled || session.abortController.signal.aborted) {
         return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
@@ -795,18 +1384,110 @@ export function registerMcBlueprintArchitect(
       session.candidateShortfall = val.materialShortfall;
       session.candidateWarnings = val.warnings;
       session.lastDraftErrors = [];
+      session.validDraftCount += 1;
+      session.sandbox.setDraft(val.spec);
 
-      const report = verifyBlueprintIntegrity(rtCtx.bot, val.spec, rtCtx.inventoryCounts);
+      const report = verifyBlueprintIntegrity(rtCtx.bot, val.spec, rtCtx.inventoryCounts, undefined, {
+        isSelfPlaced: rtCtx.isSelfPlaced,
+        ...(rtCtx.isPlayerTouched ? { isPlayerTouched: rtCtx.isPlayerTouched } : {}),
+      });
       const draftWarnings = [...val.warnings];
       if (report.summary.state !== 'unloaded' && report.missingSupport.length > 0) {
         draftWarnings.push(
           `当前实测有 ${report.missingSupport.length} 处蓝图下方或水坑池底/池壁为空气或非实心（将在施工时尝试先垫底；若属悬空/跨沟请考虑补 foundation 地基或调整选址）`,
         );
       }
-      const revisionDiff =
-        session.request.mode === 'revise' && session.request.existingSpec
-          ? buildBlueprintRevisionDiff(session.request.existingSpec.blocks, val.spec.blocks)
-          : undefined;
+
+      // 优先用共享 WebGL2 原版模型/贴图渲染器在真实周边地形沙盘里拍四宫格预览；不可用时退回离线纯色渲染
+      let elevationAscii: string | undefined;
+      try {
+        elevationAscii = renderBlueprintQuadPreview(val.spec).elevationAscii;
+      } catch {
+        elevationAscii = undefined;
+      }
+
+      let previewAttached = false;
+      let previewSource: string | undefined;
+      try {
+        const studioShot = await renderStudioCameraView(
+          session.sandbox,
+          host.getVisionService?.(),
+          {
+            view: 'quad',
+            includeTerrain: true,
+            showDiff: session.request.mode === 'revise',
+            applySlices: true,
+            entityId: exec.entityId,
+          },
+          session.abortController.signal,
+        );
+        exec.attachImages?.([
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            base64: studioShot.pngBase64,
+            altText: studioShot.altText,
+          },
+        ]);
+        previewAttached = true;
+        previewSource = studioShot.source;
+      } catch {
+        try {
+          const fallback = renderBlueprintQuadPreview(val.spec);
+          exec.attachImages?.([
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              base64: fallback.pngBase64,
+              altText: fallback.altText,
+            },
+          ]);
+          previewAttached = true;
+          previewSource = 'fallback-flat';
+        } catch {
+          previewAttached = false;
+        }
+      }
+
+      let revisionDiff: ReturnType<typeof buildBlueprintRevisionDiff> | undefined;
+      if (session.request.mode === 'revise' && session.request.existingSpec) {
+        const rawDiff = buildBlueprintRevisionDiff(session.request.existingSpec.blocks, val.spec.blocks);
+        if (isRenovate) {
+          // renovate 允许推翻重做旧屋顶/外立面，不弹 >10% 恐吓警告，仅校验必须保留的核心家具/主人改动格是否丢失
+          const nextMap = new Map<string, BlueprintBlockSpec>();
+          for (const nb of val.spec.blocks) nextMap.set(`${nb.x},${nb.y},${nb.z}`, nb);
+          const droppedPreserve = preserveBlocks.filter((p) => {
+            const hit = nextMap.get(`${p.x},${p.y},${p.z}`);
+            return !hit || normalizeMcBlockName(hit.itemName) !== normalizeMcBlockName(p.itemName);
+          });
+          revisionDiff = {
+            prevTotal: rawDiff.prevTotal,
+            nextTotal: rawDiff.nextTotal,
+            addedCount: rawDiff.addedCount,
+            removedCount: rawDiff.removedCount,
+            materialChangedCount: rawDiff.materialChangedCount,
+            sampleRemoved: rawDiff.sampleRemoved,
+            sampleChanged: rawDiff.sampleChanged,
+            ...(droppedPreserve.length > 0
+              ? {
+                  warning: `注意：本次 renovate 丢失了 ${droppedPreserve.length} 处要求原位保留的家具或主人改动（如 ${droppedPreserve
+                    .slice(0, 4)
+                    .map((p) => `(${p.x},${p.y},${p.z}:${p.itemName})`)
+                    .join(', ')}），请补回后再提交！`,
+                }
+              : {}),
+          };
+        } else {
+          revisionDiff = rawDiff;
+        }
+      }
+
+      const visualCritiqueHint =
+        previewAttached
+          ? session.validDraftCount === 1
+            ? '【工作室自审】已附上含真实周边地形/旧建筑的 MC 真贴图四宫格预览！建议：1) 用 mc_blueprint_analyze 跑 symmetry / terrain_fit / live_diff 校验对称性、柱脚落地与遗留旧块；2) 用 mc_blueprint_camera(view="six_views") 查全向立面，或用 mc_blueprint_slice 切开屋顶/外墙看室内布局再 clear 还原；3) 局部小瑕疵可直接用 mc_blueprint_patch 精修，满意后再 mc_blueprint_commit。'
+            : '请核对新附上的真贴图沙盘预览确认瑕疵已修好；需要多角度或剖切检查可调 mc_blueprint_camera / mc_blueprint_slice，满意即可调 mc_blueprint_commit 提交。'
+          : '请审视 asciiPreview 与 elevationAscii，并用 mc_blueprint_analyze 核对对称与贴合地形后提交。';
 
       return asJsonValue({
         ok: true,
@@ -817,13 +1498,343 @@ export function registerMcBlueprintArchitect(
         materialShortfall: report.summary.state !== 'unloaded' ? report.materialShortfall : val.materialShortfall,
         warnings: draftWarnings,
         ...(revisionDiff ? { revisionDiff } : {}),
+        preview3dAttached: previewAttached,
+        ...(previewSource ? { previewSource } : {}),
+        ...(elevationAscii ? { elevationAscii } : {}),
         asciiPreview: val.asciiPreview,
         logs: jsRes.logs,
-        nextHint:
-          revisionDiff?.warning
-            ? `${revisionDiff.warning} 核对无误后再调 mc_blueprint_commit 提交留档。`
-            : '请肉眼审视 asciiPreview 检查对称性、屋顶挑檐、门窗门廊或农田闭合度；满意即可调 mc_blueprint_commit 提交留档。',
+        nextHint: revisionDiff?.warning ? `${revisionDiff.warning} ${visualCritiqueHint}` : visualCritiqueHint,
       });
+    },
+  });
+
+  const patchBlueprintTool = defineTool<
+    BlueprintPatchInput & { readonly renderView?: 'quad' | 'six_views' | 'none' },
+    Json
+  >({
+    name: 'mc_blueprint_patch',
+    description:
+      '对当前已通过质检的草稿做局部增量精修（直接 set 新增/覆写、remove 删格、replace 局部换料、增删 reservedAir），无需重写整段 JS 脚本；通过后自动同步虚拟沙盘并可附带最新真贴图预览。',
+    mode: 'write',
+    loops: [MC_BLUEPRINT_LOOP_KIND],
+    parameters: PATCH_BLUEPRINT_PARAMS,
+    async execute(args, exec) {
+      const session = resolveSession(exec);
+      if (!session) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+      if (session.cancelled || session.abortController.signal.aborted) {
+        return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
+      }
+      if (!session.candidateSpec) {
+        return asJsonValue({
+          ok: false,
+          reason: 'no_valid_draft',
+          detail: '尚无草稿可微调，请先调用 mc_blueprint_draft 生成初稿',
+        });
+      }
+      const rtCtx = host.getEntityBlueprintRuntimeContext(exec.entityId);
+      if (!rtCtx) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+
+      session.phase = 'drafting';
+      session.lastActivityAtMs = Date.now();
+      const patched = applyBlueprintDraftPatch(session.candidateSpec, args);
+      const isProtFn = (pos: BlockPos, actualName: string): boolean => {
+        if (rtCtx.isSelfPlaced(pos, actualName)) return false;
+        return rtCtx.isProtectedPlayerBlock(pos, actualName);
+      };
+
+      const val = validateBlueprintDraft({
+        id: session.request.id,
+        worldKey: rtCtx.worldKey,
+        label: patched.label,
+        origin: session.request.anchor,
+        blocks: patched.blocks,
+        reservedAir: patched.reservedAir,
+        strictMaterials: session.request.strictMaterials ?? false,
+        bot: rtCtx.bot,
+        inventoryCounts: rtCtx.inventoryCounts,
+        isProtectedBlock: isProtFn,
+        ...(session.candidateSpec.designBrief ? { designBrief: session.candidateSpec.designBrief } : {}),
+        ...(session.candidateSpec.architectNotes ? { architectNotes: session.candidateSpec.architectNotes } : {}),
+        ...(session.candidateSpec.generatorCode ? { generatorCode: session.candidateSpec.generatorCode } : {}),
+      });
+
+      if (!val.ok) {
+        session.lastDraftErrors = val.errors;
+        return asJsonValue({
+          ok: false,
+          phase: 'patch_validation',
+          stats: patched.stats,
+          errors: val.errors,
+          warnings: val.warnings,
+        });
+      }
+
+      session.candidateSpec = val.spec;
+      session.candidateMaterials = val.requiredMaterials;
+      session.candidateShortfall = val.materialShortfall;
+      session.candidateWarnings = val.warnings;
+      session.lastDraftErrors = [];
+      session.sandbox.setDraft(val.spec);
+
+      const renderView = args.renderView ?? 'quad';
+      let previewAttached = false;
+      if (renderView !== 'none') {
+        try {
+          const shot = await renderStudioCameraView(
+            session.sandbox,
+            host.getVisionService?.(),
+            {
+              view: renderView,
+              includeTerrain: true,
+              showDiff: session.request.mode === 'revise',
+              applySlices: true,
+              entityId: exec.entityId,
+            },
+            session.abortController.signal,
+          );
+          exec.attachImages?.([
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              base64: shot.pngBase64,
+              altText: shot.altText,
+            },
+          ]);
+          previewAttached = true;
+        } catch {
+          previewAttached = false;
+        }
+      }
+
+      return asJsonValue({
+        ok: true,
+        stats: patched.stats,
+        totalBlocks: val.spec.blocks.length,
+        reservedAirCount: val.spec.reservedAir.length,
+        bounds: val.spec.bounds,
+        warnings: val.warnings,
+        preview3dAttached: previewAttached,
+      });
+    },
+  });
+
+  const cameraBlueprintTool = defineTool<
+    {
+      view: StudioCameraPreset;
+      includeTerrain?: boolean;
+      showDiff?: boolean;
+      applySlices?: boolean;
+      cameraPos?: { x: number; y: number; z: number };
+      lookAt?: { x: number; y: number; z: number };
+      fov?: number;
+    },
+    Json
+  >({
+    name: 'mc_blueprint_camera',
+    description:
+      '在建筑师虚拟创造沙盘中用 MC 真贴图 WebGL2 引擎多角度拍照查看设计成果（可带真实周边地形与邻近旧建筑）：支持 six_views 六视图、quad 四宫格、top/north/south/east/west 正交单视图、iso_* 立体视角与 free 任意坐标机位；自动应用当前 mc_blueprint_slice 剖切状态。',
+    mode: 'read',
+    loops: [MC_BLUEPRINT_LOOP_KIND],
+    parameters: CAMERA_BLUEPRINT_PARAMS,
+    async execute(args, exec) {
+      const session = resolveSession(exec);
+      if (!session) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+      if (session.cancelled || session.abortController.signal.aborted) {
+        return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
+      }
+      session.lastActivityAtMs = Date.now();
+
+      try {
+        const shot = await renderStudioCameraView(
+          session.sandbox,
+          host.getVisionService?.(),
+          {
+            view: args.view,
+            ...(args.includeTerrain !== undefined ? { includeTerrain: args.includeTerrain } : {}),
+            ...(args.showDiff !== undefined ? { showDiff: args.showDiff } : {}),
+            ...(args.applySlices !== undefined ? { applySlices: args.applySlices } : {}),
+            ...(args.cameraPos !== undefined ? { cameraPos: args.cameraPos } : {}),
+            ...(args.lookAt !== undefined ? { lookAt: args.lookAt } : {}),
+            ...(args.fov !== undefined ? { fov: args.fov } : {}),
+            entityId: exec.entityId,
+          },
+          session.abortController.signal,
+        );
+        exec.attachImages?.([
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            base64: shot.pngBase64,
+            altText: shot.altText,
+          },
+        ]);
+        return asJsonValue({
+          ok: true,
+          view: shot.view,
+          width: shot.width,
+          height: shot.height,
+          source: shot.source,
+          renderMs: shot.renderMs,
+          panels: shot.panels,
+          activeSlices: shot.activeSlices,
+          hasDraft: session.candidateSpec !== null,
+          subjectBounds: session.sandbox.getSubjectBounds(),
+        });
+      } catch (err) {
+        return asJsonValue({
+          ok: false,
+          reason: 'camera_render_failed',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  });
+
+  const sliceBlueprintTool = defineTool<
+    {
+      action: 'add' | 'remove' | 'clear' | 'list';
+      axis?: SliceAxis;
+      op?: SliceOp;
+      value?: number;
+      sliceId?: string;
+      label?: string;
+    },
+    Json
+  >({
+    name: 'mc_blueprint_slice',
+    description:
+      '虚拟创造沙盘无损平面切割工具：按 X/Y/Z 轴正交平面叠加切割隐藏外墙或屋顶以便透视查看室内布局（不修改任何蓝图方块），支持多切面叠加、按 sliceId 撤销单个切面或 action="clear" 一键零损耗全部还原。',
+    mode: 'read',
+    loops: [MC_BLUEPRINT_LOOP_KIND],
+    parameters: SLICE_BLUEPRINT_PARAMS,
+    async execute(args, exec) {
+      const session = resolveSession(exec);
+      if (!session) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+      if (session.cancelled || session.abortController.signal.aborted) {
+        return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
+      }
+      session.lastActivityAtMs = Date.now();
+
+      if (args.action === 'add') {
+        if (!args.axis || !args.op || typeof args.value !== 'number' || !Number.isFinite(args.value)) {
+          return asJsonValue({
+            ok: false,
+            reason: 'invalid_slice_args',
+            detail: 'add 操作必须提供 axis("x"|"y"|"z")、op(">"|">="|"<"|"<=") 与整数 value',
+          });
+        }
+        const added = session.sandbox.addSlice({
+          axis: args.axis,
+          op: args.op,
+          value: args.value,
+          ...(args.label ? { label: args.label } : {}),
+        });
+        return asJsonValue({
+          ok: true,
+          action: 'add',
+          added,
+          activeSlices: session.sandbox.listSlices(),
+          hint: '切面已生效（原蓝图方块零改动），请调 mc_blueprint_camera(view="top"|"iso_se"|"free") 查看剖切后的内部视图；看完调 action="clear" 即可瞬间还原。',
+        });
+      }
+
+      if (args.action === 'remove') {
+        if (!args.sliceId) {
+          return asJsonValue({ ok: false, reason: 'missing_slice_id', detail: 'remove 操作需要 sliceId' });
+        }
+        const removed = session.sandbox.removeSlice(args.sliceId);
+        return asJsonValue({
+          ok: removed,
+          action: 'remove',
+          sliceId: args.sliceId,
+          activeSlices: session.sandbox.listSlices(),
+        });
+      }
+
+      if (args.action === 'clear') {
+        const clearedCount = session.sandbox.clearSlices();
+        return asJsonValue({
+          ok: true,
+          action: 'clear',
+          clearedCount,
+          activeSlices: [],
+          hint: '已一键无损还原全部切面。',
+        });
+      }
+
+      return asJsonValue({
+        ok: true,
+        action: 'list',
+        activeSlices: session.sandbox.listSlices(),
+      });
+    },
+  });
+
+  const analyzeBlueprintTool = defineTool<
+    {
+      checks?: readonly ('symmetry' | 'terrain_fit' | 'live_diff')[];
+      symmetryAxis?: 'x' | 'z';
+      symmetryCenter?: number;
+      ignoreFurnishings?: boolean;
+    },
+    Json
+  >({
+    name: 'mc_blueprint_analyze',
+    description:
+      '确定性几何与结构计算检查器：脚本化校验对称性（symmetry，支持奇/偶宽对称面与镜像朝向 facing/half/axis 校验）、地形贴合体检（terrain_fit，查悬空柱脚/埋门/净空/玩家禁区）以及与旧蓝图/周边旧建筑的实景差异（live_diff，查遗留未拆旧块与邻居碰撞）。',
+    mode: 'read',
+    loops: [MC_BLUEPRINT_LOOP_KIND],
+    parameters: ANALYZE_BLUEPRINT_PARAMS,
+    async execute(args, exec) {
+      const session = resolveSession(exec);
+      if (!session) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+      if (session.cancelled || session.abortController.signal.aborted) {
+        return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
+      }
+      if (!session.candidateSpec) {
+        return asJsonValue({
+          ok: false,
+          reason: 'no_valid_draft',
+          detail: '尚无已通过质检的草稿可供分析，请先调用 mc_blueprint_draft',
+        });
+      }
+      session.lastActivityAtMs = Date.now();
+      const checks =
+        Array.isArray(args.checks) && args.checks.length > 0
+          ? args.checks
+          : (['symmetry', 'terrain_fit', 'live_diff'] as const);
+
+      const out: Record<string, unknown> = {
+        ok: true,
+        bounds: session.candidateSpec.bounds,
+        totalBlocks: session.candidateSpec.blocks.length,
+      };
+      if (checks.includes('symmetry')) {
+        out['symmetry'] = analyzeBlueprintSymmetry(session.candidateSpec, {
+          axis: args.symmetryAxis ?? 'x',
+          ...(typeof args.symmetryCenter === 'number' && Number.isFinite(args.symmetryCenter)
+            ? { center: args.symmetryCenter }
+            : {}),
+          ...(args.ignoreFurnishings === true ? { ignoreFurnishings: true } : {}),
+        });
+      }
+      if (checks.includes('terrain_fit')) {
+        out['terrainFit'] = analyzeBlueprintTerrainFit(session.candidateSpec, session.sandbox);
+      }
+      if (checks.includes('live_diff')) {
+        out['liveDiff'] = analyzeBlueprintLiveDiff(session.candidateSpec, session.sandbox);
+      }
+      return asJsonValue(out);
     },
   });
 
@@ -887,7 +1898,10 @@ export function registerMcBlueprintArchitect(
 
       const rtCtx = host.getEntityBlueprintRuntimeContext(exec.entityId);
       const report = rtCtx
-        ? verifyBlueprintIntegrity(rtCtx.bot, saved.spec, rtCtx.inventoryCounts)
+        ? verifyBlueprintIntegrity(rtCtx.bot, saved.spec, rtCtx.inventoryCounts, undefined, {
+            isSelfPlaced: rtCtx.isSelfPlaced,
+            ...(rtCtx.isPlayerTouched ? { isPlayerTouched: rtCtx.isPlayerTouched } : {}),
+          })
         : null;
       const reqMats =
         report && report.summary.state !== 'unloaded'
@@ -901,6 +1915,13 @@ export function registerMcBlueprintArchitect(
       session.phase = 'completed';
       session.lastActivityAtMs = Date.now();
       const overlapList = saved.overlappingBlueprints ?? [];
+      const finalWarnings = [...session.candidateWarnings];
+      const liveDiff = analyzeBlueprintLiveDiff(saved.spec, session.sandbox);
+      if (liveDiff.orphanedOldBlocksCount > 0) {
+        finalWarnings.push(
+          `注意：本次改建有 ${liveDiff.orphanedOldBlocksCount} 格原建筑实景方块不在新蓝图内也未标入 terrain_clear，施工后可能残留需手动清理`,
+        );
+      }
       session.committedResult = {
         ok: true,
         mode: session.request.mode,
@@ -912,9 +1933,17 @@ export function registerMcBlueprintArchitect(
         materialShortfall: shortfall,
         architectNotes: notes,
         asciiPreview: saved.spec.asciiPreview ?? '',
-        warnings: session.candidateWarnings,
+        warnings: finalWarnings,
         ...(overlapList.length > 0 ? { overlappingBlueprints: overlapList } : {}),
       };
+
+      const commitWarnings =
+        overlapList.length > 0
+          ? [
+              ...finalWarnings,
+              `注意：新蓝图与既有蓝图 ${overlapList.map((o) => `「${o.label}」(${o.id}/${o.status})`).join('、')} 包围盒重叠，施工或清理前请确认是否先拆除旧结构`,
+            ]
+          : finalWarnings;
 
       return asJsonValue({
         ok: true,
@@ -922,15 +1951,8 @@ export function registerMcBlueprintArchitect(
         label: saved.spec.label,
         totalBlocks: saved.spec.blocks.length,
         materialShortfall: shortfall,
-        ...(overlapList.length > 0
-          ? {
-              overlappingBlueprints: overlapList,
-              warnings: [
-                ...session.candidateWarnings,
-                `注意：新蓝图与既有蓝图 ${overlapList.map((o) => `「${o.label}」(${o.id}/${o.status})`).join('、')} 包围盒重叠，施工或清理前请确认是否先拆除旧结构`,
-              ],
-            }
-          : {}),
+        ...(overlapList.length > 0 ? { overlappingBlueprints: overlapList } : {}),
+        ...(commitWarnings.length > 0 ? { warnings: commitWarnings } : {}),
       });
     },
   });
@@ -938,6 +1960,10 @@ export function registerMcBlueprintArchitect(
   if (typeof (ctx.tools as { register?: unknown } | undefined)?.register === 'function') {
     disposers.push(ctx.tools.register(probeTerrainTool));
     disposers.push(ctx.tools.register(draftBlueprintTool));
+    disposers.push(ctx.tools.register(patchBlueprintTool));
+    disposers.push(ctx.tools.register(cameraBlueprintTool));
+    disposers.push(ctx.tools.register(sliceBlueprintTool));
+    disposers.push(ctx.tools.register(analyzeBlueprintTool));
     disposers.push(ctx.tools.register(commitBlueprintTool));
   }
 
@@ -962,12 +1988,12 @@ export function registerMcBlueprintArchitect(
         order: 62,
         loops: [MC_BLUEPRINT_LOOP_KIND],
         text: [
-          '[Minecraft 蓝图规划设计准则（非模板 · 参数化出图 · 留档可修）]',
-          '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `protected_player_blocks`。',
-          '- **建筑风格建议 & 显式 role/朝向标注**：通常建议优先设计有层次与门窗比例的建筑；若主人或角色明确需要极简平顶/混合木料结构也可按需设计。每个方块请显式标明 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），尤其是屋顶务必标 `role: "roof"` 以便闭合净空巡检；原木/柱体务必标 `axis: "y"`（竖柱）或 `"x" | "z"`（屋脊/横梁）；人字坡/挑檐楼梯与半砖按坡向与倒正置标 `facing` + `half`（垂悬灯笼标 `half: "top"`）；门/窗框/床/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（拉杆/按钮/砂轮标 `face: "floor"|"wall"|"ceiling"`），室内床头与功能块正面务必朝向室内通道且不贴实墙堵死。',
-          `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；规模控制在 <= ${MAX_BLUEPRINT_BLOCKS} 格以内并兼顾当前背包材料余量。`,
-          '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示（可按需补全水源/`fence_gate` 或保持开放式布局）；耕地正上方留空勿盖方格。',
-          '- **工作流**：先读实测快照，最多 1–2 次 `mc_blueprint_probe_terrain` 看清现状后立即写清晰对称的 JS 函数 `function generate(input) { ... return { label, blocks, reservedAir }; }` 调 `mc_blueprint_draft`（避免冗长重复推演）→ 认真查看返回的 `errors` 与 `asciiPreview` 逐层切片图，若结构不对称、有错位或质检报错立即改代码重测 → 全绿且满意后调 `mc_blueprint_commit` 写明 `architectNotes` 提交留档。',
+          '[Minecraft 蓝图规划设计准则（非模板 · 参数化出图 · 3D 视觉自审 · 留档可修）]',
+          '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `protected_player_blocks`（静态玩家建筑/箱炉床）。**玩家本人（活体实体）站在选址或蓝图空地/室内绝不是冲突，严禁因此偏移锚点或另找地方建房**；施工时若玩家恰好踩在某个待放方块格上，系统会自动跳过那一格继续建完其余部分。',
+          '- **MC 立体建筑构造语法（决定房子好不好看的 5 条铁律）**：\n  1) **立体纵深（告别纸片方盒子）**：四角（及长墙中段）用原木柱 `*_log`（`axis: "y"`）做外框，优先让墙体与柱框有清晰框架层次或门口带 1–2 格小门廊雨棚；屋檐四边外挑 1 格并在山墙挑檐下配倒扣装饰楼梯（`half: "top"`），让建筑轮廓立刻有立体感。\n  2) **真斜坡屋顶数学铁律**：Minecraft 楼梯 `facing` 指向**高背/上坡方向**——西坡必须 `facing: "east"`，东坡必须 `facing: "west"`，北坡必须 `facing: "south"`，南坡必须 `facing: "north"`！从外挑 1 格的檐口楼梯起，**每向屋脊内收 1 格必须同步抬高 1 格（`y + 1`）**，严禁在同一层并排铺两列楼梯（搓衣板）、严禁留 2 格宽平顶平台、严禁用实心木板层层堆成方块蛋糕！顶部屋脊用半砖 `*_slab`（`half: "bottom"`）或脊梁压顶，山墙两端内侧用木板填满完整三角形不漏风。\n  3) **克制三色板与干净立面**：一套建筑最多选 3 种主色调——底座深石（圆石/石砖 1 圈勒脚）+ 墙面浅色单一主木（如白桦/橡木板）+ 屋顶深色对比木楼梯（如云杉/深色橡木，或清晰明暗对比）；**窗洞直接开在木板墙上，可在窗下加倒扣半砖窗台或活板门百叶装饰，严禁在木板墙的窗洞周围乱糊一圈突兀圆石**；红砖仅成组用于修长烟囱或规整门柱。\n  4) **扩建顺接与无污染翻修**：加建厨房/储藏翼时，必须继承主屋三色板并做成低一层的顺接偏坡顶或 L 型十字坡顶，绝不在主屋旁边硬扣一个违和的方盒子；进入 `scope=renovate` 时放手重做整套外墙与屋顶美学，同时务必遍历保留 `input.preserveBlocks` 里的核心家具和主人改动格。\n  5) **严禁缺省 itemName 与显式属性**：每个方块必须显式写明 `itemName`（系统不再静默回退 `oak_planks`）与 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），原木立柱标 `axis: "y"`，门/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（功能块正面朝向室内通道）。**床（`*_bed`）朝向铁律**：Minecraft 中床的坐标是**床尾（`part=foot`）**，`facing` 指向**床头/枕头方向**（`head = pos + dir(facing)`）！床放房间中央时朝向自由不受限；**靠墙摆床时**必须把床坐标放在离墙 1 格的床尾位，并让 `facing` **指向墙体**（例如靠东墙 `x=867` 时床放 `x=865, facing="east"`，枕头自然落在 `x=866` 紧贴东墙、床尾朝向室内），避免把床尾贴在整面墙上而让枕头悬空朝向屋子中间。',
+          `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；建筑规模不设硬上限，按实际需求与材料余量自由规划（从小木屋到大型宫殿均可）。`,
+          '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示；耕地正上方留空勿盖方格。',
+          '- **建筑师虚拟创造沙盘工作室（7 工具协同工作流，告别盲算！）**：\n  1) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  2) **对称与柱脚用 `input.kit` 直接算，不再人脑数格**：脚本内自带 `input.kit.mirrorX(blocks, cx)` / `mirrorZ(blocks, cz)`（自动镜像并翻转 `facing`）、`input.kit.columnToGround(x, yTop, z, item)`（桥墩/柱脚自动顺地形插到河床实土）、`input.kit.fillBox(...)` 与 `input.kit.diffAgainstExisting(blocks)`（改建自动生成待拆 `terrain_clear`）。\n  3) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；你还可以随时调 `mc_blueprint_camera(view="six_views"|"top"|"north"|"south"|"east"|"west"|"iso_*"|"free", includeTerrain, showDiff)` 多角度审图，并配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀掉屋顶或剖开外墙透视检查室内家具/楼梯布局，看完一键 `clear` 零损耗还原。\n  4) **确定性计算体检 + 局部微调**：设计对称建筑或跨河/改建结构时，务必调用 `mc_blueprint_analyze` 脚本化核对 `symmetry`（坐标/材质/朝向是否 100% 对称）、`terrain_fit`（柱脚是否落地、门窗是否被土埋、净空是否足够）与 `live_diff`（改建是否残留未清旧块）；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改再重拍，真正达到精装作品水准后再调 `mc_blueprint_commit` 留档。',
         ].join('\n'),
       }),
     );
@@ -980,27 +2006,12 @@ export function registerMcBlueprintArchitect(
 
       const offPreLlm = scope.ctx.on('step/pre-llm', (stepState: StepPreLlmState) => {
         if (stepState.loopKind !== MC_BLUEPRINT_LOOP_KIND) return stepState;
-        const ceiling = stepState.scope.config.model.params.reasoningEffort;
-        // 仅尊重模型显式禁思考 'none'；design 拉满到 'max'，revise 收束到 'medium' 减少小改动开销
-        if (ceiling !== 'none') {
-          const rawMeta = stepState.trigger?.meta;
-          const metaObj =
-            rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
-              ? (rawMeta as Record<string, unknown>)
-              : null;
-          const sessionFromMeta =
-            typeof metaObj?.['blueprintSessionId'] === 'string'
-              ? sessionsById.get(metaObj['blueprintSessionId'])
-              : undefined;
-          const mode =
-            metaObj?.['mode'] === 'revise' || sessionFromMeta?.request.mode === 'revise'
-              ? 'revise'
-              : 'design';
-          if (mode === 'revise') {
-            stepState.reasoningEffort = ceiling === 'low' ? 'low' : 'medium';
-          } else {
-            stepState.reasoningEffort = 'max';
-          }
+        const base = stepState.scope.config.model.params.reasoningEffort ?? null;
+        const configured = host.getBlueprintReasoningEffort?.() ?? 'max';
+        if (configured === 'inherit') {
+          stepState.reasoningEffort = base;
+        } else if (base !== 'none' || configured === 'none') {
+          stepState.reasoningEffort = configured;
         }
         return stepState;
       });
@@ -1023,7 +2034,12 @@ export function registerMcBlueprintArchitect(
     disposers.push(offAttach);
   }
 
-  const launchDesign = (req: BlueprintDesignRequestInput, initialTerrain: BlueprintTerrainSnapshot): void => {
+  const launchDesign = (
+    req: BlueprintDesignRequestInput,
+    worldKey: string,
+    initialTerrain: BlueprintTerrainSnapshot,
+    sandbox: BlueprintSiteSandbox,
+  ): void => {
     const entityId = req.entityId;
     const scope = ctx.entities.get(entityId);
     if (!scope || unloaded || detachedEntities.has(entityId)) return;
@@ -1032,8 +2048,10 @@ export function registerMcBlueprintArchitect(
     const startedAtMs = Date.now();
     const session: ActiveDesignSession = {
       sessionId: `${entityId}:${req.id}:${sessionSeq}`,
+      worldKey,
       request: req,
       initialTerrain,
+      sandbox,
       startedAtMs,
       abortController: new AbortController(),
       cancelled: false,
@@ -1041,6 +2059,7 @@ export function registerMcBlueprintArchitect(
       phase: 'queued',
       probeCount: 0,
       draftCount: 0,
+      validDraftCount: 0,
       retryCount: 0,
       lastActivityAtMs: startedAtMs,
       candidateSpec: null,
@@ -1061,10 +2080,11 @@ export function registerMcBlueprintArchitect(
     const loopSpec: SubAgentLoopSpec = {
       loopId: `mc-blueprint:${req.id}:${sessionSeq}`,
       loopKind: MC_BLUEPRINT_LOOP_KIND,
+      displayName: '蓝图设计',
       commitMode: 'side-effect-only',
       lane: 'background',
       defaultTaskType: 'external',
-      maxStepsPerTurn: 16,
+      maxStepsPerTurn: 24,
       includePersona: false,
       includeRecentChat: false,
       timeoutMs: null,
@@ -1098,7 +2118,7 @@ export function registerMcBlueprintArchitect(
 
     const task = (async () => {
       try {
-        const promptContent = buildArchitectTaskPrompt(req, initialTerrain);
+        const promptContent = buildArchitectTaskPrompt(req, initialTerrain, sandbox);
         let outcome: Awaited<ReturnType<typeof scope.loops.runOnce>> | null = null;
         for (;;) {
           if (isCancelledOrStopping() || !ctx.kernel.gate.running) return;
@@ -1123,7 +2143,10 @@ export function registerMcBlueprintArchitect(
               session.retryCount += 1;
               session.phase = 'waiting_retry';
               session.lastActivityAtMs = Date.now();
-              await sleepDelay(1200 + Math.floor(Math.random() * 800), session.abortController.signal);
+              const backoffMs =
+                Math.min(15_000, Math.round(2_000 * Math.pow(1.6, Math.min(6, session.retryCount - 1)))) +
+                Math.floor(Math.random() * 1_000);
+              await sleepDelay(backoffMs, session.abortController.signal);
               continue;
             }
             outcome = cand;
@@ -1134,7 +2157,10 @@ export function registerMcBlueprintArchitect(
               session.retryCount += 1;
               session.phase = 'waiting_retry';
               session.lastActivityAtMs = Date.now();
-              await sleepDelay(1200 + Math.floor(Math.random() * 800), session.abortController.signal);
+              const backoffMs =
+                Math.min(15_000, Math.round(2_000 * Math.pow(1.6, Math.min(6, session.retryCount - 1)))) +
+                Math.floor(Math.random() * 1_000);
+              await sleepDelay(backoffMs, session.abortController.signal);
               continue;
             }
             throw err;
@@ -1253,16 +2279,43 @@ export function registerMcBlueprintArchitect(
           detail: '实体当前未绑定 Minecraft 运行时上下文',
         };
       }
+      // 同世界共享蓝图防撞：若队友已在起草/修订同一蓝图 ID，禁止第二位伙伴重复开同一份图纸
+      for (const active of sessionsById.values()) {
+        if (
+          !active.cancelled &&
+          active.worldKey === rtCtx.worldKey &&
+          active.request.id === req.id &&
+          active.request.entityId !== req.entityId
+        ) {
+          return {
+            ok: false,
+            accepted: false,
+            status: 'busy',
+            id: req.id,
+            detail: `队友正在起草/修订共享蓝图 "${req.id}"（当前阶段: ${active.phase}），无需重复起草同一份图纸，请先等对方出图或沟通分工`,
+          };
+        }
+      }
       const initialTerrain = sampleBlueprintTerrain({
         bot: rtCtx.bot,
         anchor: req.anchor,
-        radius: 10,
+        radius: 12,
         ownBlueprints: rtCtx.ownBlueprints,
         isSelfPlaced: rtCtx.isSelfPlaced,
         isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
         inventoryCounts: rtCtx.inventoryCounts,
       });
-      launchDesign(req, initialTerrain);
+      const sandbox = new BlueprintSiteSandbox({
+        bot: rtCtx.bot,
+        anchor: req.anchor,
+        ...(req.footprintHint ? { footprintHint: req.footprintHint } : {}),
+        ...(req.existingSpec !== undefined ? { existingSpec: req.existingSpec } : {}),
+        ownBlueprints: rtCtx.ownBlueprints,
+        currentBlueprintId: req.id,
+        isSelfPlaced: rtCtx.isSelfPlaced,
+        isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
+      });
+      launchDesign(req, rtCtx.worldKey, initialTerrain, sandbox);
       return {
         ok: true,
         accepted: true,

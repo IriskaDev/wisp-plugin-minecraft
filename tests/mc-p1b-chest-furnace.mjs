@@ -6,7 +6,7 @@
  *       而 dig 同位置仍返回 protected_player_structure，每次操作发出含中文物品名/数量/容器类型/坐标的 ActionLog 与叙事；
  *   (c) store_or_fetch_chest（inspect / store / fetch、批量存箱保护工具武器护甲食物、部分转移、箱满、缺货与非法数量）；
  *   (d) smelt_item（inspect / 装料+安全燃料白名单、严拒工具/护甲/食物/贵重物品、炉型校验、取已有或新烧成品、中途 halt/abort 关炉）；
- *   (e) PlaybookIndex <= 1200 码点（6 topics / 4 suggestedSections）、23 内置脚本合规与 11 工具基线不变。
+ *   (e) PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS（>= 7 topics / >= 5 suggestedSections）、23 内置脚本合规与 11 工具基线不变。
  */
 
 import assert from 'node:assert/strict';
@@ -82,6 +82,7 @@ const {
   inspectFurnace,
   loadFurnace,
   takeFurnaceOutput,
+  takeFurnaceFuel,
   isSafeFurnaceFuelName,
   pickBestSafeFuel,
 } = await importDist('primitives/container.js');
@@ -1923,20 +1924,29 @@ export async function run(api) {
         const fRef = sim.furnaceStates.get('2,64,2');
         fRef.slots[0] = null;
         fRef.slots[2] = null;
+        const closeCountBeforeLog = sim.closeEvents.length;
         const tStartLog = Date.now();
-        setTimeout(() => {
-          fRef.slots[0] = null;
-          fRef.slots[2] = null;
-          fRef.fuel = 1000;
-        }, 80);
-        const logOutcome = await runAndWait('smelt_item', {
-          position: { x: 2, y: 64, z: 2 },
-          inputItem: 'oak_log',
-          count: 2,
-          fuelItem: 'coal',
-          maxWaitMs: 8000,
-          pollSliceMs: 120,
-        });
+        const drainTimer = setInterval(() => {
+          if (sim.closeEvents.length > closeCountBeforeLog && fRef.slots[0]?.name === 'oak_log') {
+            fRef.slots[0] = null;
+            fRef.slots[2] = null;
+            fRef.fuel = 1000;
+            clearInterval(drainTimer);
+          }
+        }, 15);
+        let logOutcome;
+        try {
+          logOutcome = await runAndWait('smelt_item', {
+            position: { x: 2, y: 64, z: 2 },
+            inputItem: 'oak_log',
+            count: 2,
+            fuelItem: 'coal',
+            maxWaitMs: 8000,
+            pollSliceMs: 120,
+          });
+        } finally {
+          clearInterval(drainTimer);
+        }
         const elapsedMs = Date.now() - tStartLog;
         assert.equal(logOutcome.outputItem, 'charcoal', 'oak_log 必须映射为 charcoal');
         assert.ok(elapsedMs < 3000, `炉内无待烧原料且无成品时即使 burning=true 也应早退，实际 ${elapsedMs}ms`);
@@ -3206,7 +3216,7 @@ export async function run(api) {
   });
 
   // ---- (e) PlaybookIndex budget, >= 23 Builtins, 11-Tool baseline & BEHAVIOR_API_REFERENCE ----
-  await test('(e) PlaybookIndex <= 1200 码点（6 topics / 4 suggestedSections）、内置脚本与 11 工具基线全部合规', () => {
+  await test('(e) PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS（>= 7 topics / >= 5 suggestedSections）、内置脚本与 11 工具基线全部合规', () => {
     assert.equal(BUILTIN_MODE_NAMES.length, 0);
     assert.ok(BUILTIN_TASK_NAMES.length >= 15);
     assert.ok(BUILTIN_BEHAVIOR_NAMES.length >= 23);
@@ -3234,8 +3244,8 @@ export async function run(api) {
       codepoints <= PLAY_PLAYBOOK_INDEX_MAX_CHARS,
       `PlaybookIndex 码点 ${codepoints} 超过预算 ${PLAY_PLAYBOOK_INDEX_MAX_CHARS}`,
     );
-    assert.equal(idx.topics.length, 6);
-    assert.equal(idx.suggestedSections.length, 4);
+    assert.ok(idx.topics.length >= 7);
+    assert.ok(idx.suggestedSections.length >= 5);
     for (const t of idx.topics) {
       const sec = MC_PLAYBOOK_PROVIDER.getSection('ent_p1b', t.sectionId);
       assert.ok(sec !== null && [...sec.content].length <= PLAY_PLAYBOOK_SECTION_MAX_CHARS);
@@ -3287,6 +3297,393 @@ export async function run(api) {
     );
     assert.equal(rFurnLava.outcome, 'success', JSON.stringify(rFurnLava));
     assert.equal(rFurnLava.output.loadedInput?.itemName, 'raw_iron');
+  });
+
+  await test('多人共居共享箱免误拦（仅禁拆、不禁开）+ 中文物品名存取与缺物实况回报', async () => {
+    const { McSupervisor } = await importDist('runtime/supervisor.js');
+    const { resolveMcReadableItemId, formatMcOutcomeReason } = await importDist('perception/narrative.js');
+    const { useChestContainer } = await importDist('primitives/container.js');
+
+    assert.equal(resolveMcReadableItemId('白桦木板'), 'birch_planks');
+    assert.equal(resolveMcReadableItemId('去皮白桦原木'), 'stripped_birch_log');
+    assert.equal(resolveMcReadableItemId('烤马铃薯'), 'baked_potato');
+    assert.equal(resolveMcReadableItemId('白色床'), 'white_bed');
+    assert.equal(resolveMcReadableItemId('铁头盔'), 'iron_helmet');
+
+    const sim = makeSim1211ContainerWorld({
+      serverDelayMs: 5,
+      setupBlocks(putBlock) {
+        putBlock(2, 64, 0, 'chest');
+        putBlock(2, 65, 0, 'air');
+        putBlock(3, 64, 0, 'torch');
+        putBlock(2, 63, 0, 'birch_planks');
+      },
+      chestSlots: {
+        '2,64,0': [
+          { name: 'birch_planks', count: 12 },
+          { name: 'lapis_lazuli', count: 51 },
+          ...new Array(25).fill(null),
+        ],
+      },
+      initialBag: [],
+    });
+    const adapted = adaptMineflayerBot(sim.bot);
+    const sup = new McSupervisor();
+
+    // 1. 邻近火把/木板的非自放共享箱（在显式 ProtectedZone 之外）允许打开存取，但挖掘拆毁仍受硬保护
+    const openGuard = sup.checkBelongingAccessAllowed({
+      position: { x: 2, y: 64, z: 0 },
+      blockName: 'chest',
+      bot: adapted,
+      kind: 'container',
+      ignoreDanger: false,
+    });
+    assert.equal(openGuard.ok, true, `共享基地箱子应默认允许打开: ${JSON.stringify(openGuard)}`);
+    const digGuard = sup.checkDigAllowed({
+      position: { x: 2, y: 64, z: 0 },
+      blockName: 'chest',
+      anchor: null,
+      bot: adapted,
+    });
+    assert.equal(digGuard.ok, false, '非自放箱子挖掘拆毁仍必须硬拦截');
+    assert.equal(digGuard.reason, 'protected_player_structure');
+
+    // 2. 用中文名「白桦木板」直接从箱子取出成功
+    const { ctx } = makeAliveCtx(8000);
+    const rFetchCn = await useChestContainer(adapted)(
+      { position: { x: 2, y: 64, z: 0 }, action: 'withdraw', itemName: '白桦木板', count: 4 },
+      ctx,
+    );
+    assert.equal(rFetchCn.outcome, 'success', JSON.stringify(rFetchCn));
+    assert.equal(rFetchCn.output.totalCount, 4);
+    assert.equal(rFetchCn.output.itemName, 'birch_planks');
+
+    // 3. 箱内无所求物品时返回可读 detail 列出箱内实际存货，不再吞成「动作遇阻未能完成」
+    const rMiss = await useChestContainer(adapted)(
+      { position: { x: 2, y: 64, z: 0 }, action: 'withdraw', itemName: '钻石', count: 1 },
+      ctx,
+    );
+    assert.equal(rMiss.outcome, 'failure');
+    assert.equal(rMiss.reason, 'item_not_in_chest');
+    const missDetail = String(rMiss.output?.detail ?? '');
+    assert.ok(missDetail.includes('箱子已打开') && missDetail.includes('青金石'), `缺物应明确回报箱内实况: ${missDetail}`);
+    const formatted = formatMcOutcomeReason(rMiss.reason, missDetail);
+    assert.ok(formatted && formatted.includes('箱子已打开'), `formatMcOutcomeReason 应保留实况详情: ${formatted}`);
+  });
+
+  // ---- (n) 熔炉 lit 方块燃烧状态、missing_fuel 误报修复与 take_fuel 单取燃料模式 ----
+  await test('(n) 熔炉 lit=true 燃烧识别、炉内有煤不误报 missing_fuel、smelt_item(take_fuel) 与 narrative', async () => {
+    const sim = makeSim1211ContainerWorld({
+      serverDelayMs: 2,
+      setupBlocks(_putBlock, blocks) {
+        const furn = blocks.get('2,64,2');
+        furn.getProperties = () => ({ lit: true, facing: 'north' });
+      },
+      furnaceStates: {
+        '2,64,2': {
+          input: { name: 'potato', count: 12 },
+          fuel: { name: 'coal', count: 6 },
+          output: { name: 'baked_potato', count: 2 },
+          fuelProp: 0,
+          totalFuelProp: 0,
+        },
+      },
+      initialBag: [
+        { name: 'potato', count: 4 },
+      ],
+    });
+    const adapted = adaptMineflayerBot(sim.bot);
+    const { ctx } = makeAliveCtx(8000);
+    const tr = new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } });
+    const nowTs = Date.now();
+
+    // 1. 即使 window fuel 属性为 0/null，方块 lit=true 也必须判为 burning=true
+    const origOpenFurnace = sim.bot.openFurnace.bind(sim.bot);
+    sim.bot.openFurnace = async (blk) => {
+      const w = await origOpenFurnace(blk);
+      w.fuel = null;
+      w.fuelSeconds = null;
+      return w;
+    };
+    const insp = await useFurnace(adapted)({ position: { x: 2, y: 64, z: 2 }, action: 'inspect' }, ctx);
+    assert.equal(insp.outcome, 'success', JSON.stringify(insp));
+    assert.equal(insp.output.furnace.burning, true, '方块 lit=true 时 furnace.burning 必须为 true');
+    const inspNar = tr.recordActivityOutcome({
+      entityId: 'ent_p1b_lit_take_fuel',
+      behaviorName: 'smelt_item',
+      state: 'succeeded',
+      output: { ...insp.output, status: 'inspected', mode: 'inspect' },
+      nowMs: nowTs,
+      occurredAt: new Date(nowTs).toISOString(),
+    });
+    assert.ok(inspNar !== null && inspNar.text.includes('（燃烧中）'), `lit=true 应播报燃烧中: ${inspNar?.text}`);
+    assert.ok(!inspNar.text.includes('已熄火'), inspNar.text);
+
+    // 2. 背包无煤但炉内已有煤时，指定 fuelItem:'coal' 不得误报 missing_fuel
+    const loadMore = await useFurnace(adapted)(
+      {
+        position: { x: 2, y: 64, z: 2 },
+        action: 'load',
+        inputItem: 'potato',
+        inputCount: 2,
+        fuelItem: 'coal',
+        collectExistingOutputFirst: false,
+      },
+      ctx,
+    );
+    assert.equal(loadMore.outcome, 'success', `炉内已有煤时不得误报 missing_fuel: ${JSON.stringify(loadMore)}`);
+    assert.deepEqual(loadMore.output.loadedInput, { itemName: 'potato', count: 2 });
+
+    // 3. 刚装好煤和原料但快照 burning=false / fuel=null 时，不应冲突提示“燃料已耗尽停火”
+    const postLoadNar = tr.recordActivityOutcome({
+      entityId: 'ent_p1b_lit_take_fuel',
+      behaviorName: 'smelt_item',
+      state: 'succeeded',
+      output: {
+        status: 'smelting',
+        position: { x: 2, y: 64, z: 2 },
+        containerType: 'furnace',
+        inputItem: 'potato',
+        outputItem: 'baked_potato',
+        fuelItem: 'coal',
+        smeltedCount: 0,
+        loadedInputCount: 2,
+        loadedFuelCount: 1,
+        furnace: { input: { itemName: 'potato', count: 2 }, fuel: null, output: null, burning: false },
+      },
+      nowMs: nowTs + 10,
+      occurredAt: new Date(nowTs + 10).toISOString(),
+    });
+    assert.ok(postLoadNar !== null && !postLoadNar.text.includes('燃料已耗尽停火'), postLoadNar?.text);
+
+    // 4. smelt_item({ mode: 'take_fuel' }) + takeFurnaceFuel：只取燃料槽，不动原料和成品
+    const tmpDir = mkdtempSync(join(tmpdir(), 'wisp-mc-take-fuel-'));
+    try {
+      const scriptRunner = new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 });
+      const scriptStore = new BehaviorScriptStore({
+        dataDir: tmpDir,
+        builtins: loadBuiltinBehaviors(),
+        validator: scriptRunner,
+        apiReference: BEHAVIOR_API_REFERENCE,
+      });
+      const rt = new CharacterRuntime({
+        entityId: 'ent_p1b_take_fuel',
+        username: 'BlueWhaleChan',
+        connection: await makeConnectedRuntimeConn(sim.bot),
+        haltBarrier: new PerEntityHaltBarrier('ent_p1b_take_fuel'),
+        reflexChannels: new McReflexChannels(),
+        narrative: new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } }),
+        scriptRunner,
+        scriptStore,
+        defaultViewDistance: 24,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 12_000,
+        defaultMode: null,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 250,
+        onObservation: () => {},
+        now: () => Date.now(),
+      });
+      const runBehavior = async (name, params) => {
+        const s = await rt.runBehavior(name, params);
+        assert.equal(s.ok, true, JSON.stringify(s));
+        await waitFor(
+          () => rt.getStatus().activeBehavior === null && rt.getStatus().recentOutcomes.some((o) => o.runId === s.runId),
+          4000,
+          15,
+        );
+        return rt.getStatus().recentOutcomes.find((o) => o.runId === s.runId).output;
+      };
+
+      try {
+        const tfOut = await runBehavior('smelt_item', { position: { x: 2, y: 64, z: 2 }, mode: 'take_fuel' });
+        assert.equal(tfOut.ok, true, JSON.stringify(tfOut));
+        assert.equal(tfOut.status, 'taken_fuel');
+        assert.equal(tfOut.mode, 'take_fuel');
+        assert.equal(tfOut.tookCount, 6);
+        assert.deepEqual(tfOut.takenFuel, { itemName: 'coal', count: 6 });
+
+        const fState = sim.furnaceStates.get('2,64,2');
+        assert.equal(fState.slots[1], null, '燃料槽必须已清空');
+        assert.equal(fState.slots[0]?.name, 'potato', 'take_fuel 不得取走原料');
+        assert.equal(fState.slots[0]?.count, 14, 'take_fuel 应完整保留 14 个马铃薯');
+        assert.equal(fState.slots[2]?.name, 'baked_potato', 'take_fuel 不得取走成品');
+        assert.equal(fState.slots[2]?.count, 2, 'take_fuel 应完整保留 2 个烤马铃薯');
+
+        const coalInBag = sim.bot.inventory.items().filter((i) => i.name === 'coal').reduce((s, i) => s + i.count, 0);
+        assert.equal(coalInBag, 6, '取出的 6 块煤炭应进入背包');
+
+        const tfNar = tr.recordActivityOutcome({
+          entityId: 'ent_p1b_lit_take_fuel',
+          behaviorName: 'smelt_item',
+          state: 'succeeded',
+          output: tfOut,
+          nowMs: nowTs + 20,
+          occurredAt: new Date(nowTs + 20).toISOString(),
+        });
+        assert.ok(tfNar !== null && tfNar.text.includes('燃料槽取回') && tfNar.text.includes('煤炭×6'), tfNar?.text);
+
+        // 燃料槽已空时再调一次 takeFurnaceFuel -> empty_fuel
+        const emptyTf = await takeFurnaceFuel(adapted)({ position: { x: 2, y: 64, z: 2 } }, ctx);
+        assert.equal(emptyTf.outcome, 'success', JSON.stringify(emptyTf));
+        assert.equal(emptyTf.output.tookCount, 0);
+        const emptyTfBehavior = await runBehavior('smelt_item', { position: { x: 2, y: 64, z: 2 }, mode: 'take_fuel' });
+        assert.equal(emptyTfBehavior.status, 'empty_fuel');
+        const emptyTfNar = tr.recordActivityOutcome({
+          entityId: 'ent_p1b_lit_take_fuel',
+          behaviorName: 'smelt_item',
+          state: 'succeeded',
+          output: emptyTfBehavior,
+          nowMs: nowTs + 30,
+          occurredAt: new Date(nowTs + 30).toISOString(),
+        });
+        assert.ok(emptyTfNar !== null && emptyTfNar.text.includes('燃料槽目前是空的'), emptyTfNar?.text);
+
+        // 满包失败时 narrative 应提示燃料槽
+        const fullFailNar = tr.recordActivityOutcome({
+          entityId: 'ent_p1b_lit_take_fuel',
+          behaviorName: 'smelt_item',
+          state: 'failed',
+          output: { ok: false, outcome: 'failure', reason: 'inventory_full', mode: 'take_fuel', containerType: 'furnace' },
+          nowMs: nowTs + 40,
+          occurredAt: new Date(nowTs + 40).toISOString(),
+        });
+        assert.ok(fullFailNar !== null && fullFailNar.text.includes('燃料槽'), fullFailNar?.text);
+      } finally {
+        await rt.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- (k) smelt_item 默认装料即走 & 显式等待批量一次收成品 ----
+  await test('(k) smelt_item 默认 maxWaitMs=0 装料即走后台烧炼，显式等待时不逐个偷掏成品', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mc-p1b-smelt-bg-'));
+    try {
+      const sim = makeSim1211ContainerWorld({
+        serverDelayMs: 6,
+        furnaceStates: {
+          '2,64,2': { burning: false },
+        },
+        initialBag: [
+          { name: 'potato', count: 10 },
+          { name: 'coal', count: 8 },
+        ],
+      });
+      const actionLogs = [];
+      const scriptRunner = new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 });
+      const scriptStore = new BehaviorScriptStore({
+        dataDir: tmpDir,
+        builtins: loadBuiltinBehaviors(),
+        validator: scriptRunner,
+        apiReference: BEHAVIOR_API_REFERENCE,
+      });
+      const rt = new CharacterRuntime({
+        entityId: 'ent_p1b_smelt_bg',
+        username: 'Xike',
+        connection: await makeConnectedRuntimeConn(sim.bot),
+        haltBarrier: new PerEntityHaltBarrier('ent_p1b_smelt_bg'),
+        reflexChannels: new McReflexChannels(),
+        narrative: new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } }),
+        scriptRunner,
+        scriptStore,
+        defaultViewDistance: 24,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 12_000,
+        defaultMode: null,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 250,
+        onActionRecord: (entry) => actionLogs.push(entry),
+        now: () => Date.now(),
+      });
+
+      const runBehavior = async (name, params, timeoutMs = 6000) => {
+        const startRes = await rt.runBehavior(name, params);
+        assert.equal(startRes.ok, true, JSON.stringify(startRes));
+        await waitFor(
+          () =>
+            rt.getStatus().activeBehavior === null &&
+            rt.getStatus().recentOutcomes.some((o) => o.runId === startRes.runId),
+          timeoutMs,
+          15,
+        );
+        return rt.getStatus().recentOutcomes.find((o) => o.runId === startRes.runId).output;
+      };
+
+      try {
+        // 1. 不传 maxWaitMs：默认 0，装好点火立刻返回（< 1000ms）
+        const t0 = Date.now();
+        const bgOut = await runBehavior('smelt_item', {
+          mode: 'smelt',
+          position: { x: 2, y: 64, z: 2 },
+          inputItem: 'potato',
+          count: 8,
+          fuelItem: 'coal',
+        });
+        const elapsedBg = Date.now() - t0;
+        assert.equal(bgOut.ok, true, JSON.stringify(bgOut));
+        assert.equal(bgOut.status, 'smelting', JSON.stringify(bgOut));
+        assert.equal(bgOut.smeltedCount, 0);
+        assert.equal(bgOut.loadedInputCount, 8);
+        assert.equal(bgOut.stillSmelting, true);
+        assert.ok(elapsedBg < 1000, `默认装料即走应 <1000ms 返回，实际 ${elapsedBg}ms`);
+
+        const tr = new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } });
+        const bgNar = tr.recordActivityOutcome({
+          entityId: 'ent_p1b_smelt_bg',
+          behaviorName: 'smelt_item',
+          state: 'succeeded',
+          output: bgOut,
+          nowMs: Date.now(),
+          occurredAt: new Date().toISOString(),
+        });
+        assert.ok(bgNar && bgNar.text.includes('后台自动烧炼') && bgNar.text.includes('take_output'), bgNar?.text);
+
+        // 2. 显式等待 count=2：80ms 出第 1 个，280ms 出第 2 个，必须等齐再一次取走（仅 1 次 take_output ActionLog）
+        const fState = sim.furnaceStates.get('2,64,2');
+        fState.slots[0] = null;
+        fState.slots[1] = null;
+        fState.slots[2] = null;
+        fState.fuel = 0;
+        const logsBeforeBatch = actionLogs.length;
+        const timer1 = setTimeout(() => {
+          sim.completeOneFurnaceSmelt('2,64,2', 'baked_potato', 1);
+        }, 80);
+        const timer2 = setTimeout(() => {
+          sim.completeOneFurnaceSmelt('2,64,2', 'baked_potato', 1);
+        }, 280);
+        let batchOut;
+        try {
+          batchOut = await runBehavior('smelt_item', {
+            mode: 'smelt',
+            position: { x: 2, y: 64, z: 2 },
+            inputItem: 'potato',
+            count: 2,
+            fuelItem: 'coal',
+            maxWaitMs: 4000,
+            pollSliceMs: 120,
+          });
+        } finally {
+          clearTimeout(timer1);
+          clearTimeout(timer2);
+        }
+        assert.equal(batchOut.ok, true, JSON.stringify(batchOut));
+        assert.equal(batchOut.smeltedCount, 2, JSON.stringify(batchOut));
+        assert.equal(batchOut.outputItem, 'baked_potato');
+        const takeLogs = actionLogs
+          .slice(logsBeforeBatch)
+          .filter((l) => String(l.summary ?? '').includes('取出成品'));
+        assert.equal(takeLogs.length, 1, `应仅在烤齐后一次取出成品，实际: ${JSON.stringify(takeLogs.map((x) => x.summary))}`);
+        assert.ok(String(takeLogs[0].summary).includes('×2'), takeLogs[0].summary);
+      } finally {
+        await rt.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 } finally {
   // no top-level teardown

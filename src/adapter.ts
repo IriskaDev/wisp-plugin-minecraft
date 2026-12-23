@@ -33,11 +33,14 @@ import type {
   PlayWorldNoteQueryFilter,
 } from '@wisp/play-api';
 import {
+  buildMcEntityConfigSchema,
+  resolveAppearancePolicyFromEntityConfig,
   resolveEntityAppearancePolicy,
   resolveMcPluginConfig,
   type McPluginConfig,
   type ResolvedMcPluginConfig,
 } from './config-schema.js';
+import { YsmCatalogCache } from './appearance/ysm-catalog.js';
 import {
   McConnection,
   makeMineflayerFactory,
@@ -58,8 +61,11 @@ import {
   type CharacterActionRecordInput,
   type CharacterLiveStateSnapshot,
   type CharacterObservationEvent,
+  type WorldCompanionSummary,
 } from './runtime/character-runtime.js';
 import { HaltBarrierRegistry } from './runtime/halt-barrier.js';
+import { BlueprintStore } from './runtime/blueprint-store.js';
+import { BlueprintCoBuildCoordinator } from './runtime/blueprint-cobuild.js';
 import {
   BEHAVIOR_IDENTIFIER_RE,
   BehaviorScriptStore,
@@ -98,6 +104,7 @@ import type {
   McBlueprintArchitectHost,
 } from './runtime/blueprint-architect.js';
 import type { BlueprintSpec } from './runtime/blueprint-store.js';
+import { MinecraftVisionService } from './vision/index.js';
 
 /** 共享服务器地址 Schema（绝不含 `writeOnly` 字段）。 */
 export const MC_ADDRESS_SCHEMA: JsonSchema = {
@@ -171,6 +178,8 @@ const COMPILED_IDENTITY_SCHEMA = (() => {
 interface ActiveEntityBinding {
   readonly entityId: string;
   readonly bodyId: string;
+  readonly username: string;
+  readonly displayName: string;
   readonly runtime: CharacterRuntime;
   readonly disposeTools: () => void;
   readonly disposeScopeEffect: (() => Promise<void> | void) | null;
@@ -225,8 +234,22 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     return { ok: true };
   }
 
+  /**
+   * 按实体返回当前动态游玩插件配置 Schema（供桌面端「游玩 → 游玩插件配置」按伙伴渲染表单）。
+   *
+   * 已配置并加载出有效 YSM 模型清单时，动态提供默认外观下拉与允许切换衣柜勾选框；
+   * 未配置 YSM 清单或清单不可用时返回 `null`。
+   */
+  async getEntityConfigSchema(_entityId: string): Promise<JsonSchema | null> {
+    if (this.#ysmCatalogCache === null) return null;
+    const loaded = await this.#ysmCatalogCache.load();
+    if (!loaded.ok) return null;
+    return buildMcEntityConfigSchema(loaded.catalog.models);
+  }
+
   readonly #ctx: Context;
   readonly #config: ResolvedMcPluginConfig;
+  readonly #ysmCatalogCache: YsmCatalogCache | null;
   readonly #dataDir: string;
   readonly #botFactory: BotFactory;
   readonly #haltBarriers = new HaltBarrierRegistry();
@@ -234,6 +257,9 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
   readonly #narrative = new McNarrativeTracker();
   readonly #scriptRunner: WorkerScriptRunner;
   readonly #scriptStore: BehaviorScriptStore;
+  readonly #blueprintStore: BlueprintStore;
+  readonly #blueprintCoBuild: BlueprintCoBuildCoordinator;
+  readonly #visionService: MinecraftVisionService | null;
   readonly #bindings = new Map<string, ActiveEntityBinding>();
   readonly #teardownPromises = new Map<string, Promise<void>>();
   readonly #bodyLostListeners = new Set<BodyLostListener>();
@@ -249,8 +275,13 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
   constructor(ctx: Context, rawConfig?: McPluginConfig) {
     this.#ctx = ctx;
     this.#config = resolveMcPluginConfig(rawConfig);
+    this.#ysmCatalogCache =
+      this.#config.ysmCatalogPath !== null
+        ? new YsmCatalogCache(this.#config.ysmCatalogPath)
+        : null;
     this.playbook = createMcPlaybookProvider({
       getRegistry: (entityId) => this.#bindings.get(entityId)?.runtime.getRegistryView() ?? null,
+      getServerVersion: (entityId) => this.#bindings.get(entityId)?.runtime.getServerVersion() ?? null,
     });
     this.#botFactory =
       this.#config.botFactory ??
@@ -269,6 +300,19 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
       dataDir,
       validator: this.#scriptRunner,
     });
+    this.#blueprintStore = new BlueprintStore({
+      dataDir,
+      sharedByWorld: true,
+    });
+    this.#blueprintCoBuild = new BlueprintCoBuildCoordinator({
+      now: this.#config.now,
+    });
+    this.#visionService = this.#config.vision.enabled
+      ? new MinecraftVisionService({
+          config: this.#config.vision,
+          dataDir,
+        })
+      : null;
 
     // 同步当前内核门控急停初态并订阅实时阶段变更（halting / halted / faulted / stopping 立即同步急停）
     const gate = this.#ctx.kernel?.gate;
@@ -303,7 +347,7 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
   /** 将指定实体绑定进入目标 Minecraft 世界并挂载全部核心 `mc_*` 工具（及可选 YSM 外观工具）。 */
   async join(
     scope: EntityScope,
-    input: { readonly address: Json; readonly identity: Json },
+    input: { readonly address: Json; readonly identity: Json; readonly entityConfig?: Json },
   ): Promise<JoinBodyResult> {
     const addrDiags = validateValue(COMPILED_ADDRESS_SCHEMA, input.address);
     if (addrDiags.length > 0) {
@@ -413,11 +457,13 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     const displayNameRaw = (scope as { readonly config?: { readonly displayName?: unknown } }).config
       ?.displayName;
     const displayName = typeof displayNameRaw === 'string' ? displayNameRaw.trim() : '';
-    const appearancePolicy = resolveEntityAppearancePolicy(this.#config.ysmEntityModels, {
-      entityId: scope.entityId,
-      displayName,
-      username,
-    });
+    const appearancePolicy =
+      resolveAppearancePolicyFromEntityConfig(input.entityConfig) ??
+      resolveEntityAppearancePolicy(this.#config.ysmEntityModels, {
+        entityId: scope.entityId,
+        displayName,
+        username,
+      });
 
     let lostDuringInit: { readonly kind: 'lost' | 'died'; readonly detail: string } | null = null;
     const runtime = new CharacterRuntime({
@@ -432,6 +478,11 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
       narrative: this.#narrative,
       scriptRunner: this.#scriptRunner,
       scriptStore: this.#scriptStore,
+      blueprintStore: this.#blueprintStore,
+      blueprintCoBuild: this.#blueprintCoBuild,
+      onWorldBlueprintsChanged: (worldKey) => {
+        this.#notifyWorldBlueprintsChanged(worldKey, scope.entityId);
+      },
       defaultViewDistance: this.#config.defaultViewDistance,
       speechMinIntervalMs: this.#config.speechMinIntervalMs,
       behaviorTimeoutMs: this.#config.behaviorTimeoutMs,
@@ -465,6 +516,7 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
       ...(this.#config.cerebellumBackend !== undefined
         ? { cerebellumBackend: this.#config.cerebellumBackend }
         : {}),
+      ...(this.#visionService !== null ? { visionService: this.#visionService } : {}),
       onRequestBlueprintDesign: (req) => {
         if (!this.#blueprintArchitect) {
           return {
@@ -478,9 +530,13 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
         return this.#blueprintArchitect.dispatchDesign(req);
       },
       getActiveBlueprintDesignId: () => this.#blueprintArchitect?.getActiveDesignId(scope.entityId) ?? null,
-      getActiveBlueprintDesignIds: () => this.#blueprintArchitect?.getActiveDesignIds(scope.entityId) ?? [],
-      getBlueprintDesignStatus: (id) =>
-        this.#blueprintArchitect?.getDesignStatus(scope.entityId, id) ?? [],
+      getActiveBlueprintDesignIds: () => {
+        const statuses = this.#getWorldBlueprintDesignStatuses(scope.entityId);
+        return statuses.length > 0
+          ? statuses.map((s) => s.id)
+          : (this.#blueprintArchitect?.getActiveDesignIds(scope.entityId) ?? []);
+      },
+      getBlueprintDesignStatus: (id) => this.#getWorldBlueprintDesignStatuses(scope.entityId, id),
       cancelBlueprintDesign: (id, reason) =>
         this.#blueprintArchitect?.cancelDesign(scope.entityId, id, reason) ?? {
           ok: false,
@@ -494,6 +550,7 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
           return false;
         }
       },
+      getWorldCompanions: () => this.#listOtherWorldCompanions(scope.entityId),
       worldNotes: this.#createWorldNotesBridge(scope.entityId, bodyId),
       recordSighting: (speaker) => {
         try {
@@ -579,6 +636,8 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     this.#bindings.set(scope.entityId, {
       entityId: scope.entityId,
       bodyId,
+      username,
+      displayName,
       runtime,
       disposeTools,
       disposeScopeEffect,
@@ -697,6 +756,26 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     return this.#blueprintArchitect;
   }
 
+  /** 获取插件级同世界共享蓝图库实例（供测试或诊断读取）。 */
+  getBlueprintStore(): BlueprintStore {
+    return this.#blueprintStore;
+  }
+
+  /** 获取插件级多伙伴协同施工协调器实例（供测试或诊断读取）。 */
+  getBlueprintCoBuildCoordinator(): BlueprintCoBuildCoordinator {
+    return this.#blueprintCoBuild;
+  }
+
+  /** 读取插件配置中的蓝图设计思考强度（供建筑设计后台循环透明消费）。 */
+  getBlueprintReasoningEffort() {
+    return this.#config.blueprintReasoningEffort;
+  }
+
+  /** 读取共享 RGB-D WebGL2 视觉引擎（供建筑师虚拟创造沙盘渲染真贴图多视角与剖面图）。 */
+  getVisionService() {
+    return this.#visionService;
+  }
+
   getEntityBlueprintRuntimeContext(entityId: string) {
     const binding = this.#bindings.get(entityId);
     if (!binding) return null;
@@ -736,7 +815,60 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     this.#pausedEntities.clear();
     this.#bodyLostListeners.clear();
     this.#haltBarriers.clear();
+    this.#ysmCatalogCache?.clear();
     this.#narrative.clearAll();
+    this.#blueprintCoBuild.clearAll();
+    if (this.#visionService !== null) {
+      await this.#visionService.dispose().catch(() => {});
+    }
+  }
+
+  #notifyWorldBlueprintsChanged(worldKey: string, sourceEntityId: string): void {
+    if (!worldKey) return;
+    for (const [eid, binding] of this.#bindings.entries()) {
+      if (eid === sourceEntityId) continue;
+      if (binding.runtime.currentWorldKey() !== worldKey) continue;
+      void binding.runtime.refreshSharedBlueprints(worldKey).catch(() => {});
+    }
+  }
+
+  #getWorldBlueprintDesignStatuses(selfEntityId: string, id?: string) {
+    if (!this.#blueprintArchitect) return [];
+    const selfBinding = this.#bindings.get(selfEntityId);
+    const selfWorldKey = selfBinding?.runtime.currentWorldKey() ?? '';
+    const merged = [...this.#blueprintArchitect.getDesignStatus(selfEntityId, id)];
+    const seen = new Set(merged.map((s) => `${s.id}:${s.phase}`));
+    if (selfWorldKey !== '') {
+      for (const [eid, binding] of this.#bindings.entries()) {
+        if (eid === selfEntityId) continue;
+        if (binding.runtime.currentWorldKey() !== selfWorldKey) continue;
+        for (const st of this.#blueprintArchitect.getDesignStatus(eid, id)) {
+          const key = `${st.id}:${st.phase}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(st);
+        }
+      }
+    }
+    return merged;
+  }
+
+  #listOtherWorldCompanions(selfEntityId: string): readonly WorldCompanionSummary[] {
+    const selfBinding = this.#bindings.get(selfEntityId);
+    const selfWorldKey = selfBinding?.runtime.currentWorldKey() ?? '';
+    if (selfWorldKey === '') return [];
+    const out: WorldCompanionSummary[] = [];
+    for (const [eid, binding] of this.#bindings.entries()) {
+      if (eid === selfEntityId) continue;
+      if (!binding.runtime.isLive()) continue;
+      if (binding.runtime.currentWorldKey() !== selfWorldKey) continue;
+      out.push({
+        entityId: binding.entityId,
+        username: binding.username,
+        displayName: binding.displayName,
+      });
+    }
+    return out;
   }
 
   #isKernelHalted(): boolean {
@@ -1271,6 +1403,7 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     }
     // 先移除索引，确保幂等与重入安全（disposeScopeEffect 回调再次进入将立即返回）
     this.#bindings.delete(entityId);
+    this.#blueprintCoBuild.unregisterCompanion(entityId);
 
     // 0. 同步按 bodyId 精准清理内核内存中的实时状态槽（避免误删已重连的新身体状态）
     this.#clearLiveState(entityId, binding.bodyId);

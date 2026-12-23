@@ -446,9 +446,28 @@ export function isWaterColumnClearToAir(
 
 /** 实体眼部水平窒息碰撞半宽（MC 1.21.1 `Entity.isInWall()` = 0.6 * 0.8 / 2 = 0.24 格，扣 1e-6 防贴切误报）。 */
 const PLAYER_EYE_AABB_HALF_WIDTH = 0.24;
+const PLAYER_SLEEPING_EYE_AABB_HALF_WIDTH = 0.08;
 const PLAYER_EYE_AABB_EPS = 1e-6;
 
-/** 探测角色眼部水平 AABB（真实眼高 `floor(y+1.62)` 中心格 + `±0.24` 格角点）命中的首个窒息实心方块。 */
+function isBotSleepingPose(
+  bot: McBotLike,
+  selfPos: { readonly x: number; readonly y: number; readonly z: number },
+): boolean {
+  if (readBooleanProp(bot, 'isSleeping') === true) return true;
+  const pose = readProp(bot.entity, 'pose');
+  if (pose === 2 || pose === 'SLEEPING' || pose === 'sleeping') return true;
+  const fy = Math.floor(selfPos.y);
+  const fracY = selfPos.y - fy;
+  if (fracY >= 0.55 && fracY <= 0.85) {
+    const feetBlk = safeBlockAt(bot, { x: Math.floor(selfPos.x), y: fy, z: Math.floor(selfPos.z) });
+    if (feetBlk !== null && normalizeMcBlockName(feetBlk.name).endsWith('_bed')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 探测角色眼部水平 AABB（站立眼高 `floor(y+1.62)` / 躺床睡眠眼高 `floor(y+0.2)` 中心格 + 水平角点）命中的首个窒息实心方块。 */
 export function findSuffocatingHeadBlock(
   bot: McBotLike,
   selfPos: { readonly x: number; readonly y: number; readonly z: number },
@@ -456,8 +475,9 @@ export function findSuffocatingHeadBlock(
   const fx = Math.floor(selfPos.x);
   const fy = Math.floor(selfPos.y);
   const fz = Math.floor(selfPos.z);
-  const eyeY = Math.floor(selfPos.y + 1.62);
-  const probeYs = eyeY === fy + 1 ? [eyeY] : [eyeY, fy + 1];
+  const sleeping = isBotSleepingPose(bot, selfPos);
+  const eyeY = sleeping ? Math.floor(selfPos.y + 0.2) : Math.floor(selfPos.y + 1.62);
+  const probeYs = sleeping || eyeY === fy + 1 ? [eyeY] : [eyeY, fy + 1];
 
   for (const py of probeYs) {
     const primaryPos: BlockPos = { x: fx, y: py, z: fz };
@@ -467,7 +487,8 @@ export function findSuffocatingHeadBlock(
     }
   }
 
-  const effectiveHalf = PLAYER_EYE_AABB_HALF_WIDTH - PLAYER_EYE_AABB_EPS;
+  const effectiveHalf =
+    (sleeping ? PLAYER_SLEEPING_EYE_AABB_HALF_WIDTH : PLAYER_EYE_AABB_HALF_WIDTH) - PLAYER_EYE_AABB_EPS;
   const minX = Math.floor(selfPos.x - effectiveHalf);
   const maxX = Math.floor(selfPos.x + effectiveHalf);
   const minZ = Math.floor(selfPos.z - effectiveHalf);

@@ -3599,6 +3599,194 @@ export async function run(api, p) {
         await conn.disconnect();
       }
     });
+
+    await test('11. 带实心树叶树冠砍树全净回归：gather/dig_blocks/mine_visible_block 零浮空树顶、零残留树桩与 pillarScaffold 清叶守石', async () => {
+      const addLeafCanopy = (blocks, cx, cz, yMin, yMax, leafName, radius = 2) => {
+        for (let y = yMin; y <= yMax; y += 1) {
+          const r = y >= yMax - 1 ? 1 : radius;
+          for (let dx = -r; dx <= r; dx += 1) {
+            for (let dz = -r; dz <= r; dz += 1) {
+              const k = keyOf(cx + dx, y, cz + dz);
+              if (!blocks.has(k)) {
+                blocks.set(k, makeBlock(leafName, cx + dx, y, cz + dz));
+              }
+            }
+          }
+        }
+      };
+
+      const runScene = async (tag, setupFn, items, behaviorName, params, checkFn) => {
+        const blocks = buildFlatWorldMap(-20, 20, -20, 20, 63);
+        setupFn(blocks);
+        const bot = makeWave3Bot({
+          username: `LeafTree_${tag}`,
+          position: { x: 0.5, y: 64, z: 0.5 },
+          blocks,
+          items,
+        });
+        const conn = new McConnection(
+          { host: '127.0.0.1', port: 25565, username: `LeafTree_${tag}`, offlineMode: true, viewDistance: 24 },
+          async () => bot,
+        );
+        await conn.connect();
+        const rt = makeTestRuntime(`ent_leaftree_${tag}`, `LeafTree_${tag}`, conn, runner, makeStore(`leaftree-${tag}`), {
+          autonomyRadiusBlocks: 40,
+        });
+        try {
+          const out = await runBehaviorAndWait(rt, behaviorName, params, 15_000);
+          await checkFn(out, bot, rt);
+        } finally {
+          await rt.dispose();
+          await conn.disconnect();
+        }
+      };
+
+      // 11a. gather + targetCount=4 (<6) 砍带低矮密叶冠的 7 格高白桦树（64..70）：默认整棵砍完、零浮空顶、零残留树桩
+      await runScene(
+        'gather_leafy_birch',
+        (b) => {
+          for (let y = 64; y <= 70; y += 1) b.set(keyOf(5, y, 0), makeBlock('birch_log', 5, y, 0));
+          addLeafCanopy(b, 5, 0, 66, 71, 'birch_leaves', 2);
+        },
+        [{ name: 'iron_axe', count: 1 }, { name: 'dirt', count: 8 }],
+        'gather',
+        { blockName: 'birch_log', targetCount: 4, maxDistance: 12, autoUpgradeTools: false, autoCollectDrops: false },
+        (out, bot) => {
+          assert.equal(out.output?.ok, true, JSON.stringify(out));
+          assert.equal(out.output?.gathered, 7, `targetCount=4 默认 finishTree:true 也应砍完全部 7 根白桦: ${JSON.stringify(out)}`);
+          for (let y = 64; y <= 70; y += 1) {
+            assert.equal(bot.blockAt(makeVec(5, y, 0))?.name, 'air', `白桦树干 (5,${y},0) 不得残留树顶或树桩`);
+          }
+          const logDigYs = bot._calls.dig.filter((d) => d.name === 'birch_log').map((d) => d.y);
+          assert.equal(logDigYs[logDigYs.length - 1], 64, `应先用树桩垫脚再最后挖掉树桩 y=64: ${JSON.stringify(logDigYs)}`);
+        },
+      );
+
+      // 11b. gather 砍带四周头顶树叶的 8 格高云杉（64..71）：全砍且脚手架零残留
+      await runScene(
+        'gather_leafy_spruce',
+        (b) => {
+          for (let y = 64; y <= 71; y += 1) b.set(keyOf(5, y, 0), makeBlock('spruce_log', 5, y, 0));
+          addLeafCanopy(b, 5, 0, 66, 72, 'spruce_leaves', 2);
+        },
+        [{ name: 'iron_axe', count: 1 }, { name: 'dirt', count: 16 }],
+        'gather',
+        { blockName: 'spruce_log', targetCount: 8, maxDistance: 12, autoUpgradeTools: false, autoCollectDrops: false },
+        (out, bot) => {
+          assert.equal(out.output?.ok, true, JSON.stringify(out));
+          assert.equal(out.output?.gathered, 8, `8 格密叶云杉必须全砍完: ${JSON.stringify(out)}`);
+          for (let y = 64; y <= 71; y += 1) {
+            assert.equal(bot.blockAt(makeVec(5, y, 0))?.name, 'air', `云杉 (5,${y},0) 不得残留浮空树顶或树桩`);
+          }
+          for (const p of bot._calls.placeBlock) {
+            assert.equal(bot.blockAt(makeVec(p.x, p.y, p.z))?.name, 'air', `脚手架 (${p.x},${p.y},${p.z}) 必须全部拆收`);
+          }
+        },
+      );
+
+      // 11c. pillarScaffold(clearLeaves:true) 破头顶树叶不报 ceiling_blocked、遇实心石仍硬拒；dig(clearOccludingLeaves:true) 穿透树叶砍树干
+      {
+        const blocks = buildFlatWorldMap(-10, 10, -10, 10, 63);
+        blocks.set(keyOf(0, 66, 0), makeBlock('spruce_leaves', 0, 66, 0));
+        blocks.set(keyOf(0, 67, 0), makeBlock('spruce_leaves', 0, 67, 0));
+        // 树叶完全包裹的侧枝原木 (2,67,0) + 对角线低枝叶 (1,66,0) 真实阻断眼位视线
+        blocks.set(keyOf(2, 67, 0), makeBlock('oak_log', 2, 67, 0));
+        blocks.set(keyOf(1, 66, 0), makeBlock('oak_leaves', 1, 66, 0));
+        for (const [ox, oy, oz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+          blocks.set(keyOf(2 + ox, 67 + oy, 0 + oz), makeBlock('oak_leaves', 2 + ox, 67 + oy, 0 + oz));
+        }
+        const bot = makeWave3Bot({
+          username: 'LeafTree_clear_probe',
+          position: { x: 0.5, y: 64, z: 0.5 },
+          blocks,
+          items: [{ name: 'dirt', count: 8 }, { name: 'iron_axe', count: 1 }, { name: 'iron_pickaxe', count: 1 }],
+        });
+        const conn = new McConnection(
+          { host: '127.0.0.1', port: 25565, username: 'LeafTree_clear_probe', offlineMode: true, viewDistance: 24 },
+          async () => bot,
+        );
+        await conn.connect();
+        const store = makeStore('leaftree-clear-probe');
+        const rt = makeTestRuntime('ent_leaftree_clear_probe', 'LeafTree_clear_probe', conn, runner, store, {
+          autonomyRadiusBlocks: 24,
+        });
+        try {
+          assert.equal((await rt.replaceBehavior('leaf_clear_probe', `
+            export const meta = { name: 'leaf_clear_probe', description: 'test', params: { op: { type: 'string' } } };
+            export async function run(api, p) {
+              if (p.op === 'pillar') return await api.actions.pillarScaffold({ count: 2, maxHeightDelta: 3, clearLeaves: true });
+              if (p.op === 'dig_leaf_occluded') return await api.actions.dig({ position: { x: 2, y: 67, z: 0 }, blockName: 'oak_log', clearOccludingLeaves: true });
+              if (p.op === 'pillar_stone') return await api.actions.pillarScaffold({ count: 1, maxHeightDelta: 3, clearLeaves: true });
+              return { ok: false };
+            }
+          `)).ok, true);
+          const digOccRes = await runBehaviorAndWait(rt, 'leaf_clear_probe', { op: 'dig_leaf_occluded' }, 8_000);
+          assert.equal(digOccRes.output?.ok, true, `dig(clearOccludingLeaves:true) 应清掉挡视线树叶后砍下包裹原木: ${JSON.stringify(digOccRes)}`);
+          assert.equal(bot.blockAt(makeVec(2, 67, 0))?.name, 'air', '被树叶包裹的原木 (2,67,0) 应成功砍掉');
+          assert.ok(bot._calls.dig.some((d) => d.name === 'oak_leaves'), '应先自动破除遮挡视线的 oak_leaves');
+
+          const pillarLeafRes = await runBehaviorAndWait(rt, 'leaf_clear_probe', { op: 'pillar' }, 8_000);
+          assert.equal(pillarLeafRes.output?.ok, true, `pillarScaffold(clearLeaves:true) 应清理头顶树叶并成功垫高: ${JSON.stringify(pillarLeafRes)}`);
+          assert.equal(pillarLeafRes.output?.heightGained, 2);
+          assert.equal(bot.blockAt(makeVec(0, 66, 0))?.name, 'air');
+          assert.equal(bot.blockAt(makeVec(0, 67, 0))?.name, 'air');
+
+          // 头顶替换为实心 stone：即使 clearLeaves:true 也必须报 ceiling_blocked 且不破石
+          blocks.set(keyOf(0, 68, 0), makeBlock('stone', 0, 68, 0));
+          const stoneRes = await runBehaviorAndWait(rt, 'leaf_clear_probe', { op: 'pillar_stone' }, 8_000);
+          assert.equal(stoneRes.output?.ok, false);
+          assert.equal(stoneRes.output?.reason, 'ceiling_blocked', `头顶为实心 stone 时即使 clearLeaves:true 也必须报 ceiling_blocked: ${JSON.stringify(stoneRes)}`);
+          assert.equal(bot.blockAt(makeVec(0, 68, 0))?.name, 'stone', '不得破坏头顶实心石头');
+        } finally {
+          await rt.dispose();
+          await conn.disconnect();
+        }
+      }
+
+      // 11d. dig_blocks 砍带密叶树冠的 7 格高橡木（64..70）：高处自底向上砍防自遮挡、下树桩后挖光树桩
+      await runScene(
+        'dig_blocks_leafy_oak',
+        (b) => {
+          for (let y = 64; y <= 70; y += 1) b.set(keyOf(5, y, 0), makeBlock('oak_log', 5, y, 0));
+          addLeafCanopy(b, 5, 0, 66, 71, 'oak_leaves', 2);
+        },
+        [{ name: 'iron_axe', count: 1 }, { name: 'dirt', count: 8 }],
+        'dig_blocks',
+        { blockName: 'oak_log', count: 3, collectDrops: false },
+        (out, bot) => {
+          assert.equal(out.output?.ok, true, JSON.stringify(out));
+          assert.equal(out.output?.dugCount, 7, `dig_blocks 应砍完全部 7 根密叶橡木: ${JSON.stringify(out)}`);
+          for (let y = 64; y <= 70; y += 1) {
+            assert.equal(bot.blockAt(makeVec(5, y, 0))?.name, 'air', `dig_blocks 橡木 (5,${y},0) 不得残留`);
+          }
+          const logDigYs = bot._calls.dig.filter((d) => d.name === 'oak_log').map((d) => d.y);
+          assert.ok(logDigYs.indexOf(69) < logDigYs.indexOf(70), `高处树干应自底向上先砍 y=69 再砍 y=70: ${JSON.stringify(logDigYs)}`);
+          assert.equal(logDigYs[logDigYs.length - 1], 64, `树桩 y=64 必须最后安全踩下后砍完: ${JSON.stringify(logDigYs)}`);
+        },
+      );
+
+      // 11e. mine_visible_block 砍带密叶树冠的 8 格高白桦（64..71，需踏桩并搭脚手架）：先拆收脚手架再踩下挖净树桩，全树与脚手架零残留
+      await runScene(
+        'mine_visible_leafy_birch',
+        (b) => {
+          for (let y = 64; y <= 71; y += 1) b.set(keyOf(5, y, 0), makeBlock('birch_log', 5, y, 0));
+          addLeafCanopy(b, 5, 0, 66, 72, 'birch_leaves', 2);
+        },
+        [{ name: 'iron_axe', count: 1 }, { name: 'dirt', count: 8 }],
+        'mine_visible_block',
+        { blockName: 'birch_log', count: 3, pickUpDrops: false },
+        (out, bot) => {
+          assert.equal(out.output?.ok, true, JSON.stringify(out));
+          assert.equal(out.output?.minedCount, 8, `mine_visible_block 应砍完全部 8 根密叶白桦: ${JSON.stringify(out)}`);
+          for (let y = 64; y <= 71; y += 1) {
+            assert.equal(bot.blockAt(makeVec(5, y, 0))?.name, 'air', `mine_visible_block 白桦 (5,${y},0) 不得残留`);
+          }
+          for (const p of bot._calls.placeBlock) {
+            assert.equal(bot.blockAt(makeVec(p.x, p.y, p.z))?.name, 'air', `mine_visible_block 脚手架 (${p.x},${p.y},${p.z}) 必须全部拆收`);
+          }
+        },
+      );
+    });
   } finally {
     try {
       rmSync(tempRoot, { recursive: true, force: true });

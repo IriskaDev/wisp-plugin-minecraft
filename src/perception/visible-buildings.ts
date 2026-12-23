@@ -18,6 +18,7 @@ import {
   isBuildingSeedBlockName,
   isBuildingSupportBlockName,
   isBuildingWindowBlockName,
+  isCobblestoneStructureSeedName,
   isVillageClueBlockName,
 } from './building-blocks.js';
 import {
@@ -32,6 +33,10 @@ import type { BodyPosition } from '../primitives/types.js';
 import type { MacroTopographyMode } from './macro-topography.js';
 
 export { isBuildingSeedBlockName, isBuildingSupportBlockName } from './building-blocks.js';
+
+function isVisibleBuildingSeedName(rawName: string | null | undefined): boolean {
+  return isBuildingSeedBlockName(rawName) || isCobblestoneStructureSeedName(rawName);
+}
 
 export interface VisibleBuilding {
   readonly id: string;
@@ -138,7 +143,7 @@ function getRegistrySeedLookup(bot: BotLike | McBotLike): RegistrySeedLookup | n
       const sid = Number(k);
       if (!Number.isSafeInteger(sid)) continue;
       const norm = normalizeMcBlockName(rawName);
-      const isSeed = isBuildingSeedBlockName(norm);
+      const isSeed = isVisibleBuildingSeedName(norm);
       const isClue = isVillageClueBlockName(norm);
       if (isSeed) seedStateIds.add(sid);
       if (isClue) clueStateIds.add(sid);
@@ -150,7 +155,7 @@ function getRegistrySeedLookup(bot: BotLike | McBotLike): RegistrySeedLookup | n
       const rawName = Reflect.get(entry, 'name');
       if (typeof rawName !== 'string') continue;
       const norm = normalizeMcBlockName(rawName);
-      const isSeed = isBuildingSeedBlockName(norm);
+      const isSeed = isVisibleBuildingSeedName(norm);
       const isClue = isVillageClueBlockName(norm);
       if (!isSeed && !isClue) continue;
       const minSid = Reflect.get(entry, 'minStateId');
@@ -479,7 +484,7 @@ function collectSeedsWithChunkPalette(
   const maxCx = Math.floor((ox + radius) / 16);
   const minCz = Math.floor((oz - radius) / 16);
   const maxCz = Math.floor((oz + radius) / 16);
-  const yLow = Math.max(-64, oy - 24);
+  const yLow = isEndDim ? Math.max(0, oy - 24) : Math.max(-64, Math.min(oy - 24, 48));
   const yHigh = Math.min(319, oy + 48);
 
   const chunkEntries: Array<{ readonly cx: number; readonly cz: number; readonly dist: number }> = [];
@@ -644,7 +649,7 @@ function collectSeedsWithFallbackScan(
     if (sample === null) return false;
     const n = sample.name;
     const isClue = isVillageClueBlockName(n);
-    const isSeed = isBuildingSeedBlockName(n);
+    const isSeed = isVisibleBuildingSeedName(n);
     if (!isClue && !isSeed) return false;
 
     const k = `${wx},${wy},${wz}`;
@@ -701,16 +706,36 @@ function collectSeedsWithFallbackScan(
     }
   }
 
-  // 2. 15–28 格步长 2 中场扫描
+  // 2. 15–28 格步长 2 中场扫描（若脚下 6 格内全空气则顺延向下探至暴露屋顶/崖底，防高台俯瞰近处山脚建筑漏扫）
   if (radius > 14) {
     const r2 = Math.min(NEAR_BUILDING_DISTANCE, radius);
+    const yBotNear = isEndDim ? Math.max(0, oy - 20) : Math.max(-64, Math.min(oy - 20, 48));
     for (let dx = -r2; dx <= r2 && (extSeeds.length < MAX_GLOBAL_EXT_SEEDS || selfSeeds.length < MAX_GLOBAL_SELF_SEEDS); dx += 2) {
       for (let dz = -r2; dz <= r2; dz += 2) {
         const dist = Math.hypot(dx, dz);
         if (dist <= 14 || dist > r2) continue;
+        const wx = ox + dx;
+        const wz = oz + dz;
+        let hitOpaque = false;
         for (let dy = 14; dy >= -6; dy -= 1) {
-          const s = readBlock(ox + dx, oy + dy, oz + dz);
-          recordSample(ox + dx, oy + dy, oz + dz, s, dist);
+          const s = readBlock(wx, oy + dy, wz);
+          if (s !== null && !isAirBlockName(s.name) && !isFoliageOrSnowPassThrough(s.name)) {
+            hitOpaque = true;
+          }
+          recordSample(wx, oy + dy, wz, s, dist);
+        }
+        if (!hitOpaque) {
+          for (let wy = oy - 7; wy >= yBotNear; wy -= 1) {
+            const s = readBlock(wx, wy, wz);
+            if (s === null || isAirBlockName(s.name) || isFoliageOrSnowPassThrough(s.name)) continue;
+            if (isVisibleBuildingSeedName(s.name) || isVillageClueBlockName(s.name)) {
+              recordSample(wx, wy, wz, s, dist);
+              for (let sub = 1; sub <= 2 && wy - sub >= yBotNear; sub += 1) {
+                recordSample(wx, wy - sub, wz, readBlock(wx, wy - sub, wz), dist);
+              }
+            }
+            break;
+          }
         }
       }
     }
@@ -719,7 +744,7 @@ function collectSeedsWithFallbackScan(
   // 3. 29–radius 格仅扫描露天地表顶层（步长 2 以匹配聚栋连通），穿透树叶/雪层并配合 hintPositions 定向展开
   if (radius > NEAR_BUILDING_DISTANCE) {
     const yTop = Math.min(319, oy + 40);
-    const yBot = Math.max(-64, oy - 20);
+    const yBot = isEndDim ? Math.max(0, oy - 20) : Math.max(-64, Math.min(oy - 20, 48));
     for (let dx = -radius; dx <= radius && (extSeeds.length < MAX_GLOBAL_EXT_SEEDS || selfSeeds.length < MAX_GLOBAL_SELF_SEEDS); dx += 2) {
       for (let dz = -radius; dz <= radius; dz += 2) {
         const dist = Math.hypot(dx, dz);
@@ -904,7 +929,7 @@ function classifyBuildingStyle(
       hasBricks = true;
     } else if (n.includes('sandstone')) {
       hasSandstone = true;
-    } else if (n.includes('cobblestone')) {
+    } else if (isCobblestoneStructureSeedName(n) || n.includes('cobblestone')) {
       hasCobble = true;
     }
 
@@ -930,6 +955,7 @@ function classifyBuildingStyle(
   if (hasWood && hasCobble) return '木石房屋';
   if (hasBricks) return '砖石建筑';
   if (hasWood) return '木屋';
+  if (hasCobble) return '圆石建筑';
   return '建筑';
 }
 
@@ -972,7 +998,7 @@ export function detectVisibleBuildings(
   }
   const isEndDim = normDim === 'the_end';
 
-  const readBlock = createCachedBlockReader(bot);
+  const readBlock = createCachedBlockReader(bot, { includeBiome: false });
   const rawCollected =
     collectSeedsWithChunkPalette(bot, readBlock, origin, radius, isEndDim, options.isSelfPlacedBlock) ??
     collectSeedsWithFallbackScan(
@@ -997,7 +1023,7 @@ export function detectVisibleBuildings(
   const footX = Math.floor(origin.x);
   const footBelowY = Math.floor(origin.y) - 1;
   const footZ = Math.floor(origin.z);
-  const footBelowBlock = safeReadBlockAt(bot, { x: footX, y: footBelowY, z: footZ });
+  const footBelowBlock = safeReadBlockAt(bot, { x: footX, y: footBelowY, z: footZ }, { includeBiome: false });
   const footBelowIsBuildingMat = isBuildingMaterialBlock(footBelowBlock);
   const footBelowIsSelfBuilt =
     footBelowBlock !== null &&
@@ -1018,6 +1044,7 @@ export function detectVisibleBuildings(
         (s) => !s.name.endsWith('_fence') && !s.name.endsWith('_fence_gate') && s.name !== 'hay_block',
       );
       if (!hasStructuralSeed) continue;
+      const hasPrimarySeed = cluster.some((s) => !isCobblestoneStructureSeedName(s.name));
 
       let minX = Number.POSITIVE_INFINITY;
       let minY = Number.POSITIVE_INFINITY;
@@ -1058,7 +1085,9 @@ export function detectVisibleBuildings(
       const height = maxY - minY + 1;
       const isNear = nearestSeed.distance <= NEAR_BUILDING_DISTANCE;
 
-      if (isNear) {
+      if (!hasPrimarySeed) {
+        if (cluster.length < 12 || width < 3 || depth < 3 || height < 2) continue;
+      } else if (isNear) {
         const sizeOk = width >= 2 && depth >= 2 && height >= 2;
         const countOk = cluster.length >= 6 || ((hasDoor || hasWindow || hasBed) && cluster.length >= 4);
         if (!sizeOk || !countOk) continue;

@@ -55,6 +55,47 @@ const ALL_EDIBLE_SET = new Set([
   'pufferfish',
 ]);
 const RAW_MEAT_FOODS = new Set(['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon']);
+const CN_FOOD_ALIASES = {
+  熟鸡肉: 'cooked_chicken',
+  烤鸡: 'cooked_chicken',
+  烤鸡肉: 'cooked_chicken',
+  熟牛肉: 'cooked_beef',
+  牛排: 'cooked_beef',
+  烤牛肉: 'cooked_beef',
+  熟猪排: 'cooked_porkchop',
+  烤猪排: 'cooked_porkchop',
+  烤猪肉: 'cooked_porkchop',
+  熟羊肉: 'cooked_mutton',
+  烤羊肉: 'cooked_mutton',
+  熟兔肉: 'cooked_rabbit',
+  烤兔肉: 'cooked_rabbit',
+  熟鳕鱼: 'cooked_cod',
+  烤鳕鱼: 'cooked_cod',
+  熟鲑鱼: 'cooked_salmon',
+  烤鲑鱼: 'cooked_salmon',
+  面包: 'bread',
+  烤马铃薯: 'baked_potato',
+  烤土豆: 'baked_potato',
+  苹果: 'apple',
+  金苹果: 'golden_apple',
+  胡萝卜: 'carrot',
+  金胡萝卜: 'golden_carrot',
+  甜浆果: 'sweet_berries',
+  发光浆果: 'glow_berries',
+  西瓜片: 'melon_slice',
+  曲奇: 'cookie',
+  南瓜派: 'pumpkin_pie',
+  干海带: 'dried_kelp',
+  生鸡肉: 'chicken',
+  生牛肉: 'beef',
+  生猪肉: 'porkchop',
+  生猪排: 'porkchop',
+  生羊肉: 'mutton',
+  生兔肉: 'rabbit',
+  生鳕鱼: 'cod',
+  生鲑鱼: 'salmon',
+  腐肉: 'rotten_flesh',
+};
 
 function normalizeFoodFullOutcome(res, foodFallback) {
   if (res && res.ok === false && typeof res.reason === 'string' && res.reason.includes('food_full')) {
@@ -75,9 +116,10 @@ export async function run(api, params) {
   }
 
   const requestedRaw = String(params?.itemName ?? '').trim().toLowerCase();
-  const requested = requestedRaw.includes(':')
+  const strippedReq = requestedRaw.includes(':')
     ? requestedRaw.slice(requestedRaw.indexOf(':') + 1)
     : requestedRaw;
+  const requested = CN_FOOD_ALIASES[strippedReq] ?? strippedReq;
 
   const vitalsBefore = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
   if (api.aborted) {

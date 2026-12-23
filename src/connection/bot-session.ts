@@ -12,6 +12,7 @@
  */
 
 import { createRequire } from 'node:module';
+import { Vec3 } from 'vec3';
 import type {
   BodyConnection,
   BodyPosition,
@@ -117,6 +118,7 @@ export interface BotLike {
   readonly entity: {
     readonly id?: number;
     readonly position: { x: number; y: number; z: number };
+    readonly velocity?: { readonly x?: number; readonly y?: number; readonly z?: number } | null;
     readonly yaw: number;
     readonly pitch: number;
     readonly onGround?: boolean;
@@ -452,6 +454,595 @@ export function resolveMineflayerVersion(version: string | undefined | null): st
   return trimmed;
 }
 
+const VEHICLE_SYNC_PATCHED = new WeakSet<object>();
+
+/**
+ * 修补 Mineflayer 1.21.1 的两个载具同步上游 Bug：
+ *   1. `set_passengers` 仅在 `passengers.includes(bot.entity.id)` 时更新，下船时服务端发的是“不含自己 ID 的剩余乘客列表”，
+ *      导致 `bot.vehicle` 永不清空、旧乘客滞留 `vehicle.passengers`、`'dismount'` 永不触发；
+ *   2. `entities.js` 误把 `entityGone` 监听绑在 `bot._client` 上（实际只有 `bot` 触发 `entityGone`），船被破坏/卸载时也清不掉 `bot.vehicle`。
+ */
+export function installVehiclePassengerSyncPatch(bot: unknown): void {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return;
+  const botObj = bot as Record<string, unknown>;
+  if (VEHICLE_SYNC_PATCHED.has(botObj)) return;
+  VEHICLE_SYNC_PATCHED.add(botObj);
+
+  const emitOnBot = (event: string, ...args: unknown[]): void => {
+    const fn = botObj['emit'];
+    if (typeof fn === 'function') {
+      try {
+        (fn as (...a: unknown[]) => unknown).call(botObj, event, ...args);
+      } catch {
+        /* 忽略监听器异常 */
+      }
+    }
+  };
+
+  const readEntityId = (ent: unknown): number | null => {
+    if (ent === null || ent === undefined || typeof ent !== 'object') return null;
+    const id = Reflect.get(ent as object, 'id');
+    return typeof id === 'number' && Number.isFinite(id) ? Math.trunc(id) : null;
+  };
+
+  const detachBotVehicle = (expectedVehicleId?: number | null): void => {
+    const curVeh = botObj['vehicle'];
+    if (curVeh === null || curVeh === undefined || typeof curVeh !== 'object') return;
+    const curVehId = readEntityId(curVeh);
+    if (expectedVehicleId !== undefined && expectedVehicleId !== null && curVehId !== null && curVehId !== expectedVehicleId) {
+      return;
+    }
+    const selfEnt = botObj['entity'];
+    const selfId = readEntityId(selfEnt);
+    const pax = Reflect.get(curVeh as object, 'passengers');
+    if (Array.isArray(pax) && selfId !== null) {
+      for (let i = pax.length - 1; i >= 0; i -= 1) {
+        if (readEntityId(pax[i]) === selfId) pax.splice(i, 1);
+      }
+    }
+    botObj['vehicle'] = null;
+    if (selfEnt !== null && selfEnt !== undefined && typeof selfEnt === 'object') {
+      try {
+        (selfEnt as Record<string, unknown>)['vehicle'] = null;
+      } catch {
+        /* ignore */
+      }
+    }
+    emitOnBot('dismount', curVeh);
+  };
+
+  const client = readClientFromBot(botObj as unknown as BotLike);
+  if (client !== null && typeof client.on === 'function') {
+    client.on('set_passengers', (packet: unknown) => {
+      if (packet === null || packet === undefined || typeof packet !== 'object') return;
+      const rawEntityId = Reflect.get(packet as object, 'entityId');
+      const rawPassengers = Reflect.get(packet as object, 'passengers');
+      if (typeof rawEntityId !== 'number' || !Number.isFinite(rawEntityId)) return;
+      const vehId = Math.trunc(rawEntityId);
+      const passengerIds = Array.isArray(rawPassengers)
+        ? rawPassengers.filter((id): id is number => typeof id === 'number' && Number.isFinite(id)).map((id) => Math.trunc(id))
+        : [];
+      const passengerIdSet = new Set<number>(passengerIds);
+      const entities = botObj['entities'] as Record<string, unknown> | undefined;
+      const vehicle = vehId !== -1 && entities ? entities[String(vehId)] : null;
+
+      // 清理已下船的旧乘客并去重，防止双人船被僵尸乘客占满座位
+      if (vehicle !== null && vehicle !== undefined && typeof vehicle === 'object') {
+        const curPax = Reflect.get(vehicle as object, 'passengers');
+        if (Array.isArray(curPax)) {
+          const seen = new Set<number>();
+          for (let i = curPax.length - 1; i >= 0; i -= 1) {
+            const p = curPax[i];
+            const pid = readEntityId(p);
+            if (pid === null || !passengerIdSet.has(pid) || seen.has(pid)) {
+              curPax.splice(i, 1);
+              if (p !== null && p !== undefined && typeof p === 'object' && pid !== null && !passengerIdSet.has(pid)) {
+                const pVeh = Reflect.get(p as object, 'vehicle');
+                if (pVeh === vehicle || readEntityId(pVeh) === vehId) {
+                  try {
+                    (p as Record<string, unknown>)['vehicle'] = null;
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            } else {
+              seen.add(pid);
+            }
+          }
+        }
+      }
+
+      // 若 bot 之前在这辆载具上，而新的乘客名单里已经没有 bot，立刻清空 bot.vehicle 并补发 dismount
+      const selfId = readEntityId(botObj['entity']);
+      const curBotVeh = botObj['vehicle'];
+      const curBotVehId = readEntityId(curBotVeh);
+      if (
+        selfId !== null &&
+        curBotVeh !== null &&
+        curBotVeh !== undefined &&
+        (curBotVeh === vehicle || (curBotVehId !== null && curBotVehId === vehId)) &&
+        !passengerIdSet.has(selfId)
+      ) {
+        detachBotVehicle(vehId);
+      }
+    });
+  }
+
+  const onBot = botObj['on'];
+  if (typeof onBot === 'function') {
+    const register = onBot as (ev: string, fn: (...args: unknown[]) => void) => void;
+    register.call(botObj, 'entityGone', (entity: unknown) => {
+      if (entity === null || entity === undefined || typeof entity !== 'object') return;
+      const goneId = readEntityId(entity);
+      const curBotVeh = botObj['vehicle'];
+      if (curBotVeh === entity || (goneId !== null && readEntityId(curBotVeh) === goneId)) {
+        detachBotVehicle(goneId);
+      }
+      const pax = Reflect.get(entity as object, 'passengers');
+      if (Array.isArray(pax)) {
+        for (const p of pax) {
+          if (p !== null && p !== undefined && typeof p === 'object') {
+            try {
+              (p as Record<string, unknown>)['vehicle'] = null;
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        pax.length = 0;
+      }
+      const parentVeh = Reflect.get(entity as object, 'vehicle');
+      if (parentVeh !== null && parentVeh !== undefined && typeof parentVeh === 'object') {
+        const pPax = Reflect.get(parentVeh as object, 'passengers');
+        if (Array.isArray(pPax)) {
+          for (let i = pPax.length - 1; i >= 0; i -= 1) {
+            if (pPax[i] === entity || (goneId !== null && readEntityId(pPax[i]) === goneId)) {
+              pPax.splice(i, 1);
+            }
+          }
+        }
+      }
+    });
+    register.call(botObj, 'death', () => detachBotVehicle());
+    register.call(botObj, 'respawn', () => detachBotVehicle());
+  }
+}
+
+const HOTBAR_RESPAWN_SYNC_PATCHED = new WeakSet<object>();
+
+/**
+ * 强制把本地快捷栏选中槽位同步给服务端（绕过 Mineflayer `setQuickBarSlot` 的同槽位短路）。
+ *
+ * MC 1.21.1 非 `keepInventory` 重生时服务端把新玩家实体重置为 0 号格且不补发 `held_item_slot`，
+ * 而 Mineflayer `inventory.js` 在 `respawn` 上只清了窗口缓冲却保留了死亡前的 `bot.quickBarSlot`，
+ * 导致客户端以为手持 2 号格（如床）跳过切格包、服务端实际放置 0 号格物品（如原木）。
+ */
+export function syncBotQuickBarSlotToServer(bot: unknown, preferredSlot?: number): number | null {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return null;
+  const botObj = bot as Record<string, unknown>;
+  const rawPreferred =
+    typeof preferredSlot === 'number' && Number.isInteger(preferredSlot) && preferredSlot >= 0 && preferredSlot < 9
+      ? preferredSlot
+      : null;
+  const rawCurrent = Reflect.get(botObj, 'quickBarSlot');
+  const curValid =
+    typeof rawCurrent === 'number' && Number.isInteger(rawCurrent) && rawCurrent >= 0 && rawCurrent < 9
+      ? rawCurrent
+      : null;
+  const slot = rawPreferred ?? curValid ?? 0;
+
+  try {
+    botObj['quickBarSlot'] = slot;
+  } catch {
+    /* 只读代理忽略 */
+  }
+
+  const client = readClientFromBot(botObj as unknown as BotLike);
+  if (client !== null && typeof client.write === 'function') {
+    try {
+      client.write('held_item_slot', { slotId: slot });
+    } catch {
+      /* 忽略断连瞬间写包失败 */
+    }
+  }
+
+  const updateHeld = botObj['updateHeldItem'];
+  if (typeof updateHeld === 'function') {
+    try {
+      (updateHeld as () => void).call(botObj);
+    } catch {
+      /* 忽略更新回调异常 */
+    }
+  }
+  return slot;
+}
+
+/**
+ * 修补 Mineflayer 在 `respawn`（死亡重生 / 跨维重生）后未重置 `bot.quickBarSlot` 导致与服务端失步的上游缺陷。
+ */
+export function installHotbarRespawnSyncPatch(bot: unknown): void {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return;
+  const botObj = bot as Record<string, unknown>;
+  if (HOTBAR_RESPAWN_SYNC_PATCHED.has(botObj)) return;
+  HOTBAR_RESPAWN_SYNC_PATCHED.add(botObj);
+
+  const client = readClientFromBot(botObj as unknown as BotLike);
+  if (client !== null && typeof client.on === 'function') {
+    client.on('respawn', () => {
+      syncBotQuickBarSlotToServer(botObj, 0);
+    });
+  }
+
+  const onBot = botObj['on'];
+  if (typeof onBot === 'function') {
+    const register = onBot as (ev: string, fn: (...args: unknown[]) => void) => void;
+    register.call(botObj, 'respawn', () => {
+      syncBotQuickBarSlotToServer(botObj, 0);
+    });
+  }
+}
+
+const DIGTIME_REGISTRY_PATCHED = new WeakSet<object>();
+const DIGTIME_FN_PATCHED = new WeakSet<object>();
+const DIGTIME_HOOKS_INSTALLED = new WeakSet<object>();
+
+function normalizeEnchantArray(
+  raw: unknown,
+): readonly { readonly name: string; readonly lvl: number }[] {
+  let list: readonly unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (raw !== null && raw !== undefined && typeof raw === 'object') {
+    const inner = Reflect.get(raw as object, 'enchantments');
+    if (Array.isArray(inner)) {
+      list = inner;
+    }
+  }
+  const out: { readonly name: string; readonly lvl: number }[] = [];
+  for (const entry of list) {
+    if (entry === null || entry === undefined || typeof entry !== 'object') continue;
+    const rawName = Reflect.get(entry as object, 'name');
+    const rawLvl = Reflect.get(entry as object, 'lvl') ?? Reflect.get(entry as object, 'level');
+    if (typeof rawName === 'string' && rawName !== '' && typeof rawLvl === 'number' && Number.isFinite(rawLvl)) {
+      out.push({ name: rawName, lvl: rawLvl });
+    }
+  }
+  return out;
+}
+
+function patchRegistryMaterials(botObj: Record<string, unknown>): void {
+  const registry = botObj['registry'];
+  if (registry === null || registry === undefined || typeof registry !== 'object') return;
+  const regObj = registry as Record<string, unknown>;
+  if (DIGTIME_REGISTRY_PATCHED.has(regObj)) return;
+  const materials = regObj['materials'];
+  if (materials === null || materials === undefined || typeof materials !== 'object') return;
+  const matRecord = materials as Record<string, unknown>;
+  const pickaxeMap = matRecord['mineable/pickaxe'];
+  if (pickaxeMap === null || pickaxeMap === undefined || typeof pickaxeMap !== 'object') return;
+
+  // Shallow-clone registry.materials instead of mutating shared minecraft-data.materials in place.
+  const clonedMaterials: Record<string, unknown> = { ...matRecord };
+  for (const key of Object.keys(matRecord)) {
+    if (/^incorrect_for_.+_tool$/.test(key)) {
+      clonedMaterials[key] = { ...(pickaxeMap as Record<string, unknown>) };
+    }
+  }
+  regObj['materials'] = clonedMaterials;
+  DIGTIME_REGISTRY_PATCHED.add(regObj);
+}
+
+function computeFallbackDigTime(botObj: Record<string, unknown>, block: unknown): number {
+  if (block === null || block === undefined || typeof block !== 'object') {
+    throw new Error('digTime requires a block object');
+  }
+  const blockDigTime = Reflect.get(block, 'digTime');
+  if (typeof blockDigTime !== 'function') {
+    return 0;
+  }
+  const heldItem = botObj['heldItem'];
+  const heldType =
+    heldItem !== null && heldItem !== undefined && typeof heldItem === 'object'
+      ? (Reflect.get(heldItem, 'type') as number | null | undefined) ?? null
+      : null;
+  let enchantments =
+    heldItem !== null && heldItem !== undefined && typeof heldItem === 'object'
+      ? [...normalizeEnchantArray(Reflect.get(heldItem, 'enchants'))]
+      : [];
+
+  const getEquipSlot = botObj['getEquipmentDestSlot'];
+  const headSlot = typeof getEquipSlot === 'function' ? (getEquipSlot as (s: string) => unknown).call(botObj, 'head') : 5;
+  const inventory = botObj['inventory'];
+  const slots =
+    inventory !== null && inventory !== undefined && typeof inventory === 'object'
+      ? Reflect.get(inventory, 'slots')
+      : undefined;
+  if (typeof headSlot === 'number' && Array.isArray(slots)) {
+    const headItem = slots[headSlot];
+    if (headItem !== null && headItem !== undefined && typeof headItem === 'object') {
+      enchantments = enchantments.concat(normalizeEnchantArray(Reflect.get(headItem, 'enchants')));
+    }
+  }
+
+  const game = botObj['game'];
+  const creative =
+    game !== null && game !== undefined && typeof game === 'object' && Reflect.get(game, 'gameMode') === 'creative';
+  const getEyeBlock = botObj['_getBlockAtEyeLevel'];
+  const eyeBlock = typeof getEyeBlock === 'function' ? (getEyeBlock as () => unknown).call(botObj) : null;
+  const eyeName =
+    eyeBlock !== null && eyeBlock !== undefined && typeof eyeBlock === 'object'
+      ? String(Reflect.get(eyeBlock, 'name') ?? '')
+      : '';
+  const inWater = eyeName === 'water' || eyeName === 'flowing_water';
+  const entity = botObj['entity'];
+  const notOnGround =
+    entity !== null && entity !== undefined && typeof entity === 'object'
+      ? Reflect.get(entity, 'onGround') === false
+      : false;
+  const rawEffects =
+    entity !== null && entity !== undefined && typeof entity === 'object'
+      ? Reflect.get(entity, 'effects')
+      : undefined;
+  const effects =
+    rawEffects !== null && rawEffects !== undefined && typeof rawEffects === 'object' ? rawEffects : {};
+
+  return (
+    blockDigTime as (
+      t: number | null,
+      c: boolean,
+      w: boolean,
+      a: boolean,
+      e: readonly unknown[],
+      eff: unknown,
+    ) => number
+  ).call(block, heldType, creative, inWater, notOnGround, enchantments, effects);
+}
+
+function wrapBotDigTime(botObj: Record<string, unknown>): void {
+  const rawDigTime = botObj['digTime'];
+  if (typeof rawDigTime !== 'function' || DIGTIME_FN_PATCHED.has(botObj)) return;
+  DIGTIME_FN_PATCHED.add(botObj);
+  const origDigTime = rawDigTime as (block: unknown) => number;
+  botObj['digTime'] = function patchedBotDigTime(this: unknown, block: unknown): number {
+    patchRegistryMaterials(botObj);
+    const heldItem = botObj['heldItem'];
+    const heldEnchants =
+      heldItem !== null && heldItem !== undefined && typeof heldItem === 'object'
+        ? Reflect.get(heldItem, 'enchants')
+        : undefined;
+    const getEquipSlot = botObj['getEquipmentDestSlot'];
+    const headSlot = typeof getEquipSlot === 'function' ? (getEquipSlot as (s: string) => unknown).call(botObj, 'head') : 5;
+    const inventory = botObj['inventory'];
+    const slots =
+      inventory !== null && inventory !== undefined && typeof inventory === 'object'
+        ? Reflect.get(inventory, 'slots')
+        : undefined;
+    const headItem = typeof headSlot === 'number' && Array.isArray(slots) ? slots[headSlot] : undefined;
+    const headEnchants =
+      headItem !== null && headItem !== undefined && typeof headItem === 'object'
+        ? Reflect.get(headItem, 'enchants')
+        : undefined;
+    const hasNonArrayEnchants =
+      (heldEnchants !== undefined && !Array.isArray(heldEnchants)) ||
+      (headEnchants !== undefined && !Array.isArray(headEnchants));
+    if (!hasNonArrayEnchants) {
+      try {
+        return origDigTime.call(this ?? botObj, block);
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
+      }
+    }
+    return computeFallbackDigTime(botObj, block);
+  };
+}
+
+/**
+ * 修补 MC 1.21.1 `minecraft-data` 将 101 种矿石/金属块误标为 `incorrect_for_*_tool`
+ * 导致 `bot.digTime` 丧失镐掘加速（如铁矿 1.15s 变成 4.55s、滞空 22.5s 超时）以及 1.21.1 非数组 `enchants` 抛 TypeError 的上游缺陷。
+ */
+export function installDigTimeMaterialPatch(bot: unknown): void {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return;
+  const botObj = bot as Record<string, unknown>;
+  patchRegistryMaterials(botObj);
+  wrapBotDigTime(botObj);
+
+  if (!DIGTIME_HOOKS_INSTALLED.has(botObj)) {
+    DIGTIME_HOOKS_INSTALLED.add(botObj);
+    const onceFn = botObj['once'];
+    if (typeof onceFn === 'function') {
+      const registerOnce = onceFn as (ev: string, fn: (...args: unknown[]) => void) => void;
+      const apply = (): void => {
+        patchRegistryMaterials(botObj);
+        wrapBotDigTime(botObj);
+      };
+      registerOnce.call(botObj, 'inject_allowed', apply);
+      registerOnce.call(botObj, 'login', apply);
+      registerOnce.call(botObj, 'spawn', apply);
+    }
+  }
+}
+
+const SCAFFOLDING_PHYSICS_HOOKS_INSTALLED = new WeakSet<object>();
+const SCAFFOLDING_PHYSICS_WRAPPED = new WeakSet<object>();
+const EMPTY_SHAPES: readonly (readonly number[])[] = [];
+const SCAFFOLDING_TOP_COLLISION_SHAPES: readonly (readonly number[])[] = [[0, 0.875, 0, 1, 1, 1]];
+const SCAFFOLDING_BOTTOM_COLLISION_SHAPES: readonly (readonly number[])[] = [[0, 0, 0, 1, 0.125, 1]];
+
+function isScaffoldingBlockObj(block: unknown): block is Record<string, unknown> {
+  if (block === null || block === undefined || typeof block !== 'object') return false;
+  const rawName = Reflect.get(block as object, 'name');
+  return typeof rawName === 'string' && rawName.toLowerCase() === 'scaffolding';
+}
+
+function readBlockPropsObj(block: Record<string, unknown>): Record<string, unknown> | null {
+  const getProps = block['getProperties'];
+  if (typeof getProps === 'function') {
+    try {
+      const res = (getProps as () => unknown).call(block);
+      if (res !== null && res !== undefined && typeof res === 'object') {
+        return res as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore getter error */
+    }
+  }
+  const direct = block['_properties'];
+  if (direct !== null && direct !== undefined && typeof direct === 'object') {
+    return direct as Record<string, unknown>;
+  }
+  return null;
+}
+
+function isFloatingBottomScaffolding(block: Record<string, unknown>): boolean {
+  const props = readBlockPropsObj(block);
+  if (props === null) return false;
+  const bottom = props['bottom'];
+  if (bottom !== true && bottom !== 'true') return false;
+  const dist = Number(props['distance'] ?? 0);
+  return Number.isFinite(dist) && dist > 0;
+}
+
+function readBlockYCoord(block: Record<string, unknown>, queryPos: unknown): number | null {
+  const bPos = block['position'];
+  if (bPos !== null && bPos !== undefined && typeof bPos === 'object') {
+    const by = Reflect.get(bPos as object, 'y');
+    if (typeof by === 'number' && Number.isFinite(by)) return by;
+  }
+  if (queryPos !== null && queryPos !== undefined && typeof queryPos === 'object') {
+    const qy = Reflect.get(queryPos as object, 'y');
+    if (typeof qy === 'number' && Number.isFinite(qy)) return Math.floor(qy);
+  }
+  return null;
+}
+
+function makeFloorQueryPos(pos: Record<string, unknown>, dy: number): unknown {
+  const flooredFn = pos['floored'];
+  if (typeof flooredFn === 'function') {
+    const floored = (flooredFn as () => Record<string, unknown>).call(pos);
+    if (dy !== 0 && floored !== null && typeof floored === 'object' && typeof floored['offset'] === 'function') {
+      return (floored['offset'] as (x: number, y: number, z: number) => unknown).call(floored, 0, dy, 0);
+    }
+    return floored;
+  }
+  const px = Number(pos['x'] ?? 0);
+  const py = Number(pos['y'] ?? 0);
+  const pz = Number(pos['z'] ?? 0);
+  return { x: Math.floor(px), y: Math.floor(py) + dy, z: Math.floor(pz) };
+}
+
+function wrapBotScaffoldingPhysics(botObj: Record<string, unknown>): void {
+  const physicsObj = botObj['physics'];
+  if (physicsObj === null || physicsObj === undefined || typeof physicsObj !== 'object') return;
+  if (SCAFFOLDING_PHYSICS_WRAPPED.has(physicsObj as object)) return;
+
+  const origSimulate = Reflect.get(physicsObj as object, 'simulatePlayer');
+  if (typeof origSimulate !== 'function') return;
+
+  SCAFFOLDING_PHYSICS_WRAPPED.add(physicsObj as object);
+  const simFn = origSimulate as (entity: unknown, world: unknown) => unknown;
+
+  (physicsObj as Record<string, unknown>)['simulatePlayer'] = function patchedSimulatePlayer(
+    entity: unknown,
+    world: unknown,
+  ): unknown {
+    if (
+      entity === null ||
+      entity === undefined ||
+      typeof entity !== 'object' ||
+      world === null ||
+      world === undefined ||
+      typeof world !== 'object'
+    ) {
+      return simFn.call(this, entity, world);
+    }
+
+    const origGetBlock = Reflect.get(world as object, 'getBlock');
+    if (typeof origGetBlock !== 'function') {
+      return simFn.call(this, entity, world);
+    }
+    const getBlockFn = origGetBlock as (pos: unknown) => unknown;
+
+    const entObj = entity as Record<string, unknown>;
+    const posObj = entObj['pos'] as Record<string, unknown> | undefined;
+    const startPosY =
+      posObj !== null && posObj !== undefined && typeof posObj['y'] === 'number' && Number.isFinite(posObj['y'])
+        ? posObj['y']
+        : null;
+    if (startPosY === null) {
+      return simFn.call(this, entity, world);
+    }
+
+    const ctrlObj = entObj['control'] as Record<string, unknown> | undefined;
+    const isSneaking = ctrlObj?.['sneak'] === true;
+    const isJumping = ctrlObj?.['jump'] === true;
+
+    const wrappedWorld = {
+      getBlock(queryPos: unknown): unknown {
+        const blk = getBlockFn.call(world, queryPos);
+        if (!isScaffoldingBlockObj(blk)) return blk;
+        const blockY = readBlockYCoord(blk, queryPos);
+        if (blockY === null) return blk;
+        let shapes: readonly (readonly number[])[];
+        if (startPosY >= blockY + 1 - 1e-5 && !isSneaking) {
+          shapes = SCAFFOLDING_TOP_COLLISION_SHAPES;
+        } else if (!isSneaking && isFloatingBottomScaffolding(blk) && startPosY >= blockY - 1e-5) {
+          shapes = SCAFFOLDING_BOTTOM_COLLISION_SHAPES;
+        } else {
+          shapes = EMPTY_SHAPES;
+        }
+        return Object.create(blk, {
+          shapes: { value: shapes, enumerable: true, configurable: true },
+        });
+      },
+    };
+
+    const feetBlock = getBlockFn.call(world, makeFloorQueryPos(posObj!, 0));
+    const belowBlock = getBlockFn.call(world, makeFloorQueryPos(posObj!, -1));
+    const descendingInsideScaffolding =
+      isSneaking &&
+      !isJumping &&
+      isScaffoldingBlockObj(feetBlock) &&
+      (entObj['onGround'] !== true || isScaffoldingBlockObj(belowBlock));
+
+    if (descendingInsideScaffolding && ctrlObj !== undefined && ctrlObj !== null) {
+      entObj['control'] = { ...ctrlObj, sneak: false };
+      try {
+        return simFn.call(this, entity, wrappedWorld);
+      } finally {
+        entObj['control'] = ctrlObj;
+      }
+    }
+
+    return simFn.call(this, entity, wrappedWorld);
+  };
+}
+
+/**
+ * 修补 Mineflayer / `prismarine-physics` 对 1.21.1 竹脚手架（`scaffolding`）的两个物理模拟缺陷：
+ *   1. `minecraft-data` 只导出静态 7 盒外形，`prismarine-physics` 不支持 MC 原版 `ScaffoldingBlock.getCollisionShape` 的上下文碰撞，导致 bot 从地面侧面撞柱进不去；
+ *   2. `prismarine-physics` 攀爬分支在 `sneak=true` 时把竖直速度钳制到 `>= 0`，与 MC 原版「潜行沿着脚手架下降」完全相反。
+ */
+export function installScaffoldingPhysicsPatch(bot: unknown): void {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return;
+  const botObj = bot as Record<string, unknown>;
+  wrapBotScaffoldingPhysics(botObj);
+
+  if (!SCAFFOLDING_PHYSICS_HOOKS_INSTALLED.has(botObj)) {
+    SCAFFOLDING_PHYSICS_HOOKS_INSTALLED.add(botObj);
+    const onceFn = botObj['once'];
+    if (typeof onceFn === 'function') {
+      const registerOnce = onceFn as (ev: string, fn: (...args: unknown[]) => void) => void;
+      const apply = (): void => {
+        wrapBotScaffoldingPhysics(botObj);
+      };
+      registerOnce.call(botObj, 'inject_allowed', apply);
+      registerOnce.call(botObj, 'login', apply);
+      registerOnce.call(botObj, 'spawn', apply);
+    }
+  }
+}
+
 /**
  * 创建带版本自动协商、保守 `Movements` 注入与超时/异常自清理的 mineflayer 工厂。
  */
@@ -471,7 +1062,7 @@ export function makeMineflayerFactory(
           username: cfg.username,
           version: resolveMineflayerVersion(cfg.version),
           auth: cfg.offlineMode ? 'offline' : 'microsoft',
-          viewDistance: 'normal',
+          viewDistance: 'far',
           // 由 CharacterRuntime 结合 HaltBarrier 与 deathRecovery 统一管控重生时机，防止底层绕过急停屏障
           respawn: false,
         }) as BotLike;
@@ -479,6 +1070,15 @@ export function makeMineflayerFactory(
         reject(err instanceof Error ? err : new Error(String(err)));
         return;
       }
+
+      // 修补 Mineflayer 1.21.1 在 set_passengers 下船包与 entityGone 上不清理 bot.vehicle / passengers 的上游缺陷
+      installVehiclePassengerSyncPatch(bot);
+      // 修补 Mineflayer 在 respawn 后不重置 bot.quickBarSlot 导致与服务端快捷栏失步的上游缺陷
+      installHotbarRespawnSyncPatch(bot);
+      // 修补 MC 1.21.1 incorrect_for_*_tool 材料加速映射与非数组附魔崩溃缺陷
+      installDigTimeMaterialPatch(bot);
+      // 修补 Mineflayer / prismarine-physics 对竹脚手架的上下文碰撞与潜行下降物理缺陷
+      installScaffoldingPhysicsPatch(bot);
 
       // 注入 mineflayer-pathfinder 并在 inject_allowed 后配置保守 DoorAwareMovements 与门洞路径清理
       const loadable = bot as unknown as PathfinderBotLike & {
@@ -609,6 +1209,8 @@ export function makeMineflayerFactory(
       const onSpawn = (): void => {
         if (settled) return;
         settle();
+        installDigTimeMaterialPatch(bot);
+        installScaffoldingPhysicsPatch(bot);
         installProtocolPacketCompat(bot, options.onIsolatedError);
         resolve(bot);
       };
@@ -897,11 +1499,41 @@ export class McConnection implements BodyConnection {
     const p = bot.entity.position;
     const position: BodyPosition = { x: p.x, y: p.y, z: p.z };
     const gravityOff = bot.physics !== null && bot.physics.gravity === false;
-    const airborne =
-      bot.entity.isInWater === true ||
-      bot.entity.isInLava === true ||
-      bot.entity.onGround === false ||
-      gravityOff;
+    const inFluid = bot.entity.isInWater === true || bot.entity.isInLava === true;
+    let trulyAirborne = false;
+    if (bot.entity.onGround === false && !inFluid && !gravityOff) {
+      trulyAirborne = true;
+      const rawVy = bot.entity.velocity?.y;
+      const vy = typeof rawVy === 'number' && Number.isFinite(rawVy) ? rawVy : 0;
+      const fracY = p.y - Math.floor(p.y);
+      const blockAtFn = Reflect.get(bot as object, 'blockAt');
+      if (vy > -0.45 && fracY >= 0 && fracY < 0.35 && typeof blockAtFn === 'function') {
+        try {
+          const below = (blockAtFn as (v: unknown) => { name?: unknown; boundingBox?: unknown } | null).call(
+            bot,
+            new Vec3(Math.floor(p.x), Math.floor(p.y) - 1, Math.floor(p.z)),
+          );
+          const bName = typeof below?.name === 'string' ? below.name.toLowerCase() : '';
+          const bBox = below?.boundingBox;
+          if (
+            bName !== '' &&
+            bName !== 'air' &&
+            bName !== 'cave_air' &&
+            bName !== 'void_air' &&
+            bName !== 'water' &&
+            bName !== 'flowing_water' &&
+            bName !== 'lava' &&
+            bName !== 'flowing_lava' &&
+            bBox !== 'empty'
+          ) {
+            trulyAirborne = false;
+          }
+        } catch {
+          /* fallback to trulyAirborne = true */
+        }
+      }
+    }
+    const airborne = inFluid || gravityOff || trulyAirborne;
 
     return {
       health: bot.health,
@@ -1081,9 +1713,11 @@ export class McConnection implements BodyConnection {
           ? itemName
           : (nonEmptyDisplayName ?? e.name ?? 'unknown');
       const gamemode = isPlayer ? normalizePlayerGamemode(player?.gamemode ?? e.gamemode) : null;
+      const rawName = normalizeEntityName(e.name);
 
       out.push({
         handle: String(e.id),
+        ...(rawName !== null ? { rawName } : {}),
         displayName,
         category,
         position,
@@ -1385,10 +2019,11 @@ export function isProtectedAllyOrPetEntity(
 /** MC 协议中已知的被动生物名白名单。 */
 const PASSIVE_MOB_NAMES = new Set([
   'cow', 'pig', 'sheep', 'chicken', 'rabbit', 'horse', 'donkey', 'mule',
-  'llama', 'goat', 'wolf', 'cat', 'ocelot', 'fox', 'parrot', 'bat',
+  'llama', 'trader_llama', 'goat', 'wolf', 'cat', 'ocelot', 'fox', 'parrot', 'bat',
   'cod', 'salmon', 'tropical_fish', 'pufferfish', 'squid', 'glow_squid',
   'turtle', 'dolphin', 'axolotl', 'bee', 'allay', 'villager', 'wandering_trader',
   'snow_golem', 'iron_golem', 'mooshroom', 'panda', 'polar_bear', 'strider',
+  'armadillo', 'camel', 'sniffer', 'frog', 'tadpole', 'skeleton_horse', 'zombie_horse',
 ]);
 
 /**
@@ -1397,6 +2032,48 @@ const PASSIVE_MOB_NAMES = new Set([
  * 规则：`mob`、`hostile` 与部分特殊 `object`（如 `end_crystal`）按无条件敌对名字白名单归类；
  * 末影人/猪灵/僵尸猪灵或任何空名/未知实体在无显式授权时仍返回 `null`（绝不误判为可主动先手敌对）。
  */
+const KNOWN_MC_OBJECT_ENTITY_NAMES: ReadonlySet<string> = new Set([
+  'boat',
+  'chest_boat',
+  'minecart',
+  'chest_minecart',
+  'furnace_minecart',
+  'hopper_minecart',
+  'tnt_minecart',
+  'spawner_minecart',
+  'command_block_minecart',
+  'tnt',
+  'primed_tnt',
+  'end_crystal',
+  'item_frame',
+  'glow_item_frame',
+  'painting',
+  'armor_stand',
+  'leash_knot',
+  'falling_block',
+  'experience_orb',
+  'xp_orb',
+  'eye_of_ender',
+  'ender_pearl',
+  'arrow',
+  'spectral_arrow',
+  'trident',
+  'fireball',
+  'small_fireball',
+  'dragon_fireball',
+  'wither_skull',
+  'wind_charge',
+  'breeze_wind_charge',
+  'snowball',
+  'egg',
+  'potion',
+  'experience_bottle',
+  'firework_rocket',
+  'fishing_bobber',
+  'lightning_bolt',
+  'area_effect_cloud',
+]);
+
 export function classifyMcEntity(e: Pick<BotEntityLike, 'type' | 'name'>): string | null {
   if (e.type === 'player') return 'player';
   if (e.type === 'animal' || e.type === 'passive') return 'passive';
@@ -1415,6 +2092,16 @@ export function classifyMcEntity(e: Pick<BotEntityLike, 'type' | 'name'>): strin
   }
 
   if (e.type === 'object' || e.type === 'projectile') return 'object';
+  if (
+    (e.type === 'other' || e.type === 'orb') &&
+    name !== null &&
+    (KNOWN_MC_OBJECT_ENTITY_NAMES.has(name) ||
+      name.endsWith('_boat') ||
+      name.endsWith('_chest_boat') ||
+      name.endsWith('_minecart'))
+  ) {
+    return 'object';
+  }
   return null;
 }
 

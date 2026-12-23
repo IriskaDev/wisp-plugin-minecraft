@@ -610,10 +610,15 @@ export class VirtualWorldReader {
           }
         : null;
 
+    const basePlayers = Reflect.get(baseBot as object, 'players');
+    const baseUsername = Reflect.get(baseBot as object, 'username');
+
     return {
       entity: entityView,
       heldItem: baseBot.heldItem ?? null,
       ...(baseBot.entities !== undefined ? { entities: baseBot.entities } : {}),
+      ...(basePlayers !== undefined ? { players: basePlayers } : {}),
+      ...(typeof baseUsername === 'string' ? { username: baseUsername } : {}),
       ...(baseBot.health !== undefined ? { health: baseBot.health } : {}),
       ...(baseBot.food !== undefined ? { food: baseBot.food } : {}),
       ...(baseBot.time !== undefined ? { time: baseBot.time } : {}),

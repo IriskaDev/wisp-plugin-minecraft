@@ -561,11 +561,15 @@ await test('BuildingProtection: 冰策略硬规 (ice/frosted_ice vs packed_ice/b
     true,
   );
 
-  // 紧邻功能锚点 torch -> functional_anchor
+  // 普通 torch 不再作为 functional_anchor 锁死冰块；lantern 仍属功能锚点 -> functional_anchor
   bot.setBlock({ x: -2, y: 65, z: -2 }, 'torch');
   const packedNearTorch = evaluator.checkCanDig(bot, { x: -2, y: 64, z: -2 }, { mode: 'pathing' });
-  assert.equal(packedNearTorch.allowed, false);
-  assert.equal(packedNearTorch.reason, 'functional_anchor');
+  assert.equal(packedNearTorch.allowed, true);
+
+  bot.setBlock({ x: -2, y: 65, z: -2 }, 'lantern');
+  const packedNearLantern = evaluator.checkCanDig(bot, { x: -2, y: 64, z: -2 }, { mode: 'pathing' });
+  assert.equal(packedNearLantern.allowed, false);
+  assert.equal(packedNearLantern.reason, 'functional_anchor');
   bot.setBlock({ x: -2, y: 65, z: -2 }, 'air');
 
   // 放入 ProtectedZone -> protected_zone
@@ -626,8 +630,8 @@ await test('BuildingProtection: 功能锚点与 6 邻接支撑块、强加工建
   assert.equal(cobbleByBricks.allowed, false);
   assert.equal(cobbleByBricks.reason, 'artificial_building');
 
-  // 4) 功能锚点自身与 6 邻接支撑/墙体块 -> functional_anchor
-  for (const anchorName of ['chest', 'furnace', 'oak_door', 'white_bed', 'torch', 'wall_torch', 'lantern', 'campfire', 'sea_lantern', 'glowstone', 'bookshelf', 'ladder', 'scaffolding']) {
+  // 4) 功能锚点自身与 6 邻接支撑/墙体块 -> functional_anchor（普通火把放行，红石火把/灯笼仍保护）
+  for (const anchorName of ['chest', 'furnace', 'oak_door', 'white_bed', 'redstone_torch', 'redstone_wall_torch', 'lantern', 'campfire', 'sea_lantern', 'glowstone', 'bookshelf', 'ladder', 'scaffolding']) {
     bot.setBlock({ x: -5, y: 64, z: 5 }, anchorName);
     const selfAnchor = evaluator.checkCanDig(bot, { x: -5, y: 64, z: 5 }, { mode: 'explicit_dig' });
     assert.equal(selfAnchor.allowed, false, `锚点 ${anchorName} 本身必须拦截`);
@@ -640,8 +644,40 @@ await test('BuildingProtection: 功能锚点与 6 邻接支撑块、强加工建
     assert.equal(supportBlock.reason, 'functional_anchor');
   }
 
-  // 锚点旁的可清理草/薄雪在 shelter_clear 下不应误封
+  for (const ordinaryTorch of ['torch', 'wall_torch', 'soul_torch', 'soul_wall_torch']) {
+    assert.equal(clf.isFunctionalAnchor(ordinaryTorch), false, `普通火把 ${ordinaryTorch} 不应属于功能锚点`);
+    bot.setBlock({ x: -5, y: 64, z: 5 }, ordinaryTorch);
+    bot.setBlock({ x: -5, y: 63, z: 5 }, 'stone');
+    assert.equal(
+      evaluator.checkCanDig(bot, { x: -5, y: 64, z: 5 }, { mode: 'explicit_dig' }).allowed,
+      true,
+      `保护区外普通火把 ${ordinaryTorch} 应允许 explicit_dig`,
+    );
+    assert.equal(
+      evaluator.checkCanDig(bot, { x: -5, y: 64, z: 5 }, { mode: 'pathing' }).allowed,
+      true,
+      `保护区外普通火把 ${ordinaryTorch} 应允许 pathing`,
+    );
+    assert.equal(
+      evaluator.checkCanDig(bot, { x: -5, y: 63, z: 5 }, { mode: 'pathing' }).allowed,
+      true,
+      `普通火把 ${ordinaryTorch} 下方支撑石头应放行`,
+    );
+  }
+  zones.registerZone({
+    id: 'torch-protected-home',
+    kind: 'player_base',
+    min: { x: -6, y: 63, z: 4 },
+    max: { x: -4, y: 65, z: 6 },
+  });
   bot.setBlock({ x: -5, y: 64, z: 5 }, 'torch');
+  const torchInZone = evaluator.checkCanDig(bot, { x: -5, y: 64, z: 5 }, { mode: 'explicit_dig' });
+  assert.equal(torchInZone.allowed, false);
+  assert.equal(torchInZone.reason, 'protected_zone');
+  zones.removeZone('torch-protected-home');
+
+  // 锚点旁的可清理草/薄雪在 shelter_clear 下不应误封
+  bot.setBlock({ x: -5, y: 64, z: 5 }, 'lantern');
   bot.setBlock({ x: -4, y: 64, z: 5 }, 'short_grass');
   assert.equal(
     evaluator.checkCanDig(bot, { x: -4, y: 64, z: 5 }, { mode: 'shelter_clear' }).allowed,
@@ -695,18 +731,21 @@ await test('DigSafetyEvaluator: world_unloaded、unbreakable 与 pathing extraBr
   const explicitCol = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'explicit_dig' });
   assert.equal(explicitCol.allowed, true, 'explicit_dig 挖普通沙柱下石头不应再被 overhead_falling 拦死');
 
-  // 但若上方重力块柱顶着非自放火把 -> explicit_dig 仍必须被 functional_anchor 拦住
+  // 普通火把顶在沙柱上不再锁死 explicit_dig；但若上方重力块柱顶着非自放 lantern -> explicit_dig 与 pathing 仍被 functional_anchor 拦住
   bot.setBlock({ x: 1, y: 67, z: 0 }, 'torch');
-  const explicitTorchOnSand = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'explicit_dig' });
-  assert.equal(explicitTorchOnSand.allowed, false);
-  assert.equal(explicitTorchOnSand.reason, 'functional_anchor');
+  const explicitOrdinaryTorchOnSand = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'explicit_dig' });
+  assert.equal(explicitOrdinaryTorchOnSand.allowed, true);
+  bot.setBlock({ x: 1, y: 67, z: 0 }, 'lantern');
+  const explicitLanternOnSand = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'explicit_dig' });
+  assert.equal(explicitLanternOnSand.allowed, false);
+  assert.equal(explicitLanternOnSand.reason, 'functional_anchor');
   bot.setBlock({ x: 1, y: 67, z: 0 }, 'air');
 
-  // 若 pathing 放行了上方重力块柱，且上方沙顶着火把 -> pathing 也必须被 functional_anchor 拦住
-  bot.setBlock({ x: 1, y: 67, z: 0 }, 'torch');
-  const torchOnSand = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'pathing' });
-  assert.equal(torchOnSand.allowed, false);
-  assert.equal(torchOnSand.reason, 'functional_anchor');
+  // 若 pathing 放行了上方重力块柱，且上方沙顶着灯笼 -> pathing 也必须被 functional_anchor 拦住
+  bot.setBlock({ x: 1, y: 67, z: 0 }, 'lantern');
+  const lanternOnSand = evaluator.checkCanDig(bot, { x: 1, y: 64, z: 0 }, { mode: 'pathing' });
+  assert.equal(lanternOnSand.allowed, false);
+  assert.equal(lanternOnSand.reason, 'functional_anchor');
   bot.setBlock({ x: 1, y: 67, z: 0 }, 'air');
 
   // 若上方重力块落入 ProtectedZone -> protected_zone，撤销区后恢复
@@ -770,25 +809,38 @@ await test('Batch3 回归：fragile_ice 物理支撑锚点、pathing 禁拆自�
   assert.equal(decReinforced.allowed, false);
   assert.equal(decReinforced.reason, 'unbreakable');
 
-  // 2) fragile_ice 仅当正上方功能锚点或侧壁附着 wall_torch/ladder 时保护物理支撑；普通相邻 standing torch 不锁冰
+  // 2) fragile_ice 仅当正上方功能锚点 (lantern) 或侧壁附着 redstone_wall_torch/ladder 时保护物理支撑；普通 torch / wall_torch 不再锁冰
   bot.setBlock({ x: 3, y: 64, z: 0 }, 'ice');
   bot.setBlock({ x: 3, y: 65, z: 0 }, 'torch');
-  const iceTopTorch = evaluator.checkCanDig(bot, { x: 3, y: 64, z: 0 }, {
+  const iceTopOrdinaryTorch = evaluator.checkCanDig(bot, { x: 3, y: 64, z: 0 }, {
     mode: 'explicit_dig',
     selfPosition: bot.entity.position,
   });
-  assert.equal(iceTopTorch.allowed, false);
-  assert.equal(iceTopTorch.reason, 'functional_anchor');
+  assert.equal(iceTopOrdinaryTorch.allowed, true);
+  bot.setBlock({ x: 3, y: 65, z: 0 }, 'lantern');
+  const iceTopLantern = evaluator.checkCanDig(bot, { x: 3, y: 64, z: 0 }, {
+    mode: 'explicit_dig',
+    selfPosition: bot.entity.position,
+  });
+  assert.equal(iceTopLantern.allowed, false);
+  assert.equal(iceTopLantern.reason, 'functional_anchor');
 
   bot.setBlock({ x: 5, y: 64, z: 0 }, 'ice');
   bot.setBlock({ x: 6, y: 64, z: 0 }, 'wall_torch', { props: { facing: 'east' } });
-  const iceWallTorch = evaluator.checkCanDig(bot, { x: 5, y: 64, z: 0 }, {
+  const iceOrdinaryWallTorch = evaluator.checkCanDig(bot, { x: 5, y: 64, z: 0 }, {
     mode: 'water_ice_escape',
     selfPosition: bot.entity.position,
     allowFragileIceBreak: true,
   });
-  assert.equal(iceWallTorch.allowed, false);
-  assert.equal(iceWallTorch.reason, 'functional_anchor');
+  assert.equal(iceOrdinaryWallTorch.allowed, true);
+  bot.setBlock({ x: 6, y: 64, z: 0 }, 'redstone_wall_torch', { props: { facing: 'east' } });
+  const iceWallRedstoneTorch = evaluator.checkCanDig(bot, { x: 5, y: 64, z: 0 }, {
+    mode: 'water_ice_escape',
+    selfPosition: bot.entity.position,
+    allowFragileIceBreak: true,
+  });
+  assert.equal(iceWallRedstoneTorch.allowed, false);
+  assert.equal(iceWallRedstoneTorch.reason, 'functional_anchor');
 
   // 3) pathing 模式严禁以 isSelfPlaced=true 破坏功能锚点；explicit_dig 仍允许回收自放工作台
   bot.setBlock({ x: -2, y: 64, z: 2 }, 'crafting_table');
@@ -995,9 +1047,11 @@ await test('批 2B：收窄 functional_anchor 物理依附、剔除自然方块�
     true,
     '地上火把/箱子水平侧邻的天然铁矿石不应连坐禁用',
   );
-  // 墙面附着 wall_torch 指向 east(+x) 时，背后 (-1 from torch) 石头必须仍受物理支撑保护
+  // 普通墙面 wall_torch 不再锁死背后的天然石头；墙面附着 redstone_wall_torch 指向 east(+x) 时，背后石头仍受物理支撑保护
   bot.setBlock({ x: -4, y: 65, z: 0 }, 'stone');
   bot.setBlock({ x: -3, y: 65, z: 0 }, 'wall_torch', { props: { facing: 'east', face: 'wall' } });
+  assert.equal(evaluator.checkCanDig(bot, { x: -4, y: 65, z: 0 }, { mode: 'pathing' }).allowed, true);
+  bot.setBlock({ x: -3, y: 65, z: 0 }, 'redstone_wall_torch', { props: { facing: 'east', face: 'wall' } });
   const wallSupport = evaluator.checkCanDig(bot, { x: -4, y: 65, z: 0 }, { mode: 'pathing' });
   assert.equal(wallSupport.allowed, false);
   assert.equal(wallSupport.reason, 'functional_anchor');

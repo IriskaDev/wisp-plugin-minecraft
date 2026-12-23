@@ -70,6 +70,8 @@ const MAX_HOPS = 4, CARD = DIRS.slice(0, 4);
 const topP = (p, y = p.y + 1) => ({ x: p.x + 0.5, y, z: p.z + 0.5 });
 const isIce = (n) => typeof n === 'string' && ICE.has(n.trim().toLowerCase());
 const isLog = (n) => typeof n === 'string' && !n.trim().toLowerCase().startsWith('stripped_') && /_(log|stem)$/.test(n.trim().toLowerCase());
+const isLeaf = (n) => { const s = typeof n === 'string' ? n.trim().toLowerCase() : ''; return Boolean(s) && (s.endsWith('_leaves') || s === 'azalea' || s === 'flowering_azalea' || s === 'mangrove_roots' || s === 'vine' || s === 'moss_carpet'); };
+const hDist = (s, b) => Math.hypot(b.x + 0.5 - s.x, b.z + 0.5 - s.z);
 const WGEN = /^(trees?|wood|logs?|timber|原木|木头|木材|树|树木|树林)$/;
 const SP_LIST = 'oak birch spruce jungle acacia dark_oak mangrove cherry pale_oak'.split(' ');
 const LOGS = SP_LIST.map((s) => `${s}_log`).concat('crimson_stem', 'warped_stem');
@@ -116,24 +118,97 @@ async function checkCombat(api) {
   return 'combat_noop';
 }
 
-async function moveTo(api, pos, distance, timeoutMs, optional = false, exactY = false) {
+async function moveTo(api, pos, distance, timeoutMs, optional = false, exactY = false, extra = null) {
   const v = await getV(api);
-  if (v?.position && d3(v.position, pos) <= distance + 0.5 && (!exactY || Math.abs(v.position.y - pos.y) <= 0.35)) return { ok: true, outcome: 'success' };
+  const strict = Boolean(extra?.strict);
+  if (v?.position) {
+    const hd = Math.hypot(v.position.x - pos.x, v.position.z - pos.z);
+    const dy = Math.abs(v.position.y - pos.y);
+    if (exactY) {
+      if (hd <= Math.max(0.35, distance) && dy <= 0.35) return { ok: true, outcome: 'success' };
+    } else if (strict) {
+      if (d3(v.position, pos) <= distance) return { ok: true, outcome: 'success' };
+    } else if (d3(v.position, pos) <= distance + 0.5) {
+      return { ok: true, outcome: 'success' };
+    }
+  }
   let r;
-  try { r = await api.actions.moveNear({ position: pos, distance, timeoutMs, ...(optional ? { optional: true } : {}) }); }
-  finally { if (!api.aborted) try { await api.actions.stopMove(); } catch {} }
+  try {
+    r = await api.actions.moveNear({
+      position: pos,
+      distance,
+      timeoutMs,
+      ...(optional ? { optional: true } : {}),
+      ...(exactY ? { exactY: true } : {}),
+      ...(fin(extra?.verticalTolerance) ? { verticalTolerance: extra.verticalTolerance } : {}),
+    });
+  } finally { if (!api.aborted) try { await api.actions.stopMove(); } catch {} }
   return r ?? { ok: false, outcome: 'failure', reason: 'move_failed' };
 }
 
-async function stepAside(api, pos, yPos) {
+async function clearLeafAt(api, pos) {
+  if (api.aborted || !fn(api.sense, 'inspectBlock') || !fn(api.actions, 'dig')) return false;
+  try {
+    const blk = await api.sense.inspectBlock({ position: pos });
+    if (api.aborted || !blk?.found || !isLeaf(blk.name)) return false;
+    const dr = await api.actions.dig({ position: pos, blockName: blk.name, autoEquipTool: false });
+    return ok(dr);
+  } catch { return false; }
+}
+
+async function clearStepHeadroom(api, fromPos, targetBlock) {
+  if (api.aborted || !fn(api.sense, 'inspectBlock')) return;
+  const cells = [];
+  if (okP(fromPos)) cells.push({ x: fl(fromPos.x), y: fl(fromPos.y) + 2, z: fl(fromPos.z) });
+  if (okP(targetBlock)) {
+    const bx = fl(targetBlock.x), by = fl(targetBlock.y), bz = fl(targetBlock.z);
+    cells.push({ x: bx, y: by + 1, z: bz }, { x: bx, y: by + 2, z: bz }, { x: bx, y: by + 3, z: bz });
+  }
+  const seen = new Set();
+  for (const c of cells) {
+    if (api.aborted) return;
+    const k = posK(c);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    await clearLeafAt(api, c);
+  }
+}
+
+async function stepAside(api, pos, yPos, forceMove = false) {
+  const isOff = async () => {
+    const cur = (await getV(api))?.position ?? null;
+    return Boolean(cur) && !isFoot(cur, pos);
+  };
+  if (!forceMove && (await isOff())) return true;
   if (fn(api.sense, 'findSafeSpot')) {
-    const sp = await api.sense.findSafeSpot({ around: pos, minRadius: 1.2, maxRadius: 3.5, avoidSelfRadius: 0.4, maxYDelta: 4, requireAirFeet: true });
+    const sp = await api.sense.findSafeSpot({ around: pos, minRadius: 1.5, maxRadius: 3.5, avoidSelfRadius: 0.9, maxYDelta: 5, requireAirFeet: true });
     if (api.aborted) return false;
-    if (sp?.found && sp.position && ok(await moveTo(api, sp.position, 0.8, 5000, true))) return true;
+    if (sp?.found && sp.position) {
+      await moveTo(api, sp.position, 0.4, 5000, true, false, { strict: true, verticalTolerance: 3 });
+      if (api.aborted) return false;
+      if (await isOff()) return true;
+    }
   }
   const sy = fin(yPos) ? fl(yPos) : pos.y;
-  for (const [dx, dz] of CARD) { if (api.aborted) return false; if (ok(await moveTo(api, { x: pos.x + dx + 0.5, y: sy, z: pos.z + dz + 0.5 }, 0.8, 4000, true))) return true; }
-  return false;
+  const offsets = [[2, 0, 0.6], [0, 2, 0.6], [-2, 0, 0.6], [0, -2, 0.6], [1, 1, 0.3], [-1, 1, 0.3], [-1, -1, 0.3], [1, -1, 0.3], [1, 0, 0.15], [0, 1, 0.15], [-1, 0, 0.15], [0, -1, 0.15]];
+  for (const [dx, dz, dist] of offsets) {
+    if (api.aborted) return false;
+    await moveTo(api, { x: pos.x + dx + 0.5, y: sy, z: pos.z + dz + 0.5 }, dist, 4000, true, false, { strict: true, verticalTolerance: 3 });
+    if (api.aborted) return false;
+    if (await isOff()) return true;
+  }
+  if (fn(api.sense, 'inspectBlock')) {
+    for (const [dx, dz] of CARD) {
+      if (api.aborted) return false;
+      const c1 = await clearLeafAt(api, { x: pos.x + dx, y: sy + 1, z: pos.z + dz });
+      const c2 = await clearLeafAt(api, { x: pos.x + dx, y: sy + 2, z: pos.z + dz });
+      if (!c1 && !c2) continue;
+      await moveTo(api, { x: pos.x + dx + 0.5, y: sy, z: pos.z + dz + 0.5 }, 0.15, 4000, true, false, { strict: true, verticalTolerance: 3 });
+      if (api.aborted) return false;
+      if (await isOff()) return true;
+    }
+  }
+  return await isOff();
 }
 
 const normDrop = (p) => { const f = p.y - fl(p.y); return { x: p.x, y: f > 0.01 && f < 0.9 ? fl(p.y) : p.y, z: p.z }; };
@@ -241,32 +316,57 @@ async function harvestTree(api, tree, o) {
   }
   if (elig === 0) return { got: 0, sr: st.sawMY ? 'player_mining_yield' : null, ab: false, fails };
 
-  const doDig = (l) => A.dig({ position: l, blockName: l.name ?? tree.logName, autoEquipTool: true });
+  const doDig = (l) => A.dig({ position: l, blockName: l.name ?? tree.logName, autoEquipTool: true, clearOccludingLeaves: true });
   const undug = (y0 = -Infinity, y1 = Infinity) => logs.filter((l) => { const k = posK(l); return k && !dug.has(k) && !pEx.has(k) && l.y >= y0 && l.y <= y1; });
+  const logApproach = (l, sp) => {
+    const sy = sp ? fl(sp.y) : tree.minY;
+    const targetY = l.y > sy + 1 ? sy : l.y;
+    const high = l.y - sy >= 3;
+    return { pos: { x: l.x + 0.5, y: targetY, z: l.z + 0.5 }, dist: high ? Math.min(rD, 1.2) : Math.min(rD, 2.0), high };
+  };
   const digLog = async (l, x = {}) => {
     if (api.aborted) return 'aborted';
-    if (!finT && tC > 0 && st.g >= tC) { sr = 'completed'; return 'stop'; }
-    const now = Date.now();
-    if (now - cbAt >= 450) { cbAt = now; if ((await checkCombat(api)) === 'aborted') return 'aborted'; }
-    if (got > 0 && got % 4 === 0 && fn(S, 'inventory')) {
-      const inv = await S.inventory(); if (api.aborted) return 'aborted';
-      if (inv?.readable && inv.emptySlots < mS) { sr = 'inventory_low'; return 'stop'; }
+    if (!x.forceFinish) {
+      if (!finT && tC > 0 && st.g >= tC) { sr = 'completed'; return 'stop'; }
+      const now = Date.now();
+      if (now - cbAt >= 450) { cbAt = now; if ((await checkCombat(api)) === 'aborted') return 'aborted'; }
+      if (!finT && got > 0 && got % 4 === 0 && fn(S, 'inventory')) {
+        const inv = await S.inventory(); if (api.aborted) return 'aborted';
+        if (inv?.readable && inv.emptySlots < mS) { sr = 'inventory_low'; return 'stop'; }
+      }
+      if (Date.now() - scAt >= 350) { sc = await getSocial(api, 16); scAt = Date.now(); if (api.aborted) return 'aborted'; }
+      if (isPlayerMine(sc, l)) { st.sawMY = true; return 'yield'; }
     }
-    if (Date.now() - scAt >= 350) { sc = await getSocial(api, 16); scAt = Date.now(); if (api.aborted) return 'aborted'; }
-    if (isPlayerMine(sc, l)) { st.sawMY = true; return 'yield'; }
 
     let sp = (await getV(api))?.position ?? null; if (api.aborted) return 'aborted';
     if (sp && isFoot(sp, l)) return 'footing';
-    if ((sp ? eyeD(sp, l) : Infinity) > (x.maxR ?? 4.3)) {
+    const highGround = Boolean(!x.onP && sp && l.y - fl(sp.y) >= 3 && hDist(sp, l) > 1.75);
+    if ((sp ? eyeD(sp, l) : Infinity) > (x.maxR ?? 4.3) || highGround) {
       if (x.onP) return 'out_of_reach';
-      const mv = await moveTo(api, l, x.mD ?? rD, 10000); if (api.aborted) return 'aborted';
-      if (!ok(mv)) return mv?.reason === 'recovering' ? 'recovering' : 'unreachable';
+      const ap = logApproach(l, sp);
+      const wantD = x.mD !== undefined ? Math.min(x.mD, ap.dist) : ap.dist;
+      const mv = await moveTo(api, ap.pos, wantD, 8000, false, false, { verticalTolerance: 2, strict: ap.high }); if (api.aborted) return 'aborted';
       sp = (await getV(api))?.position ?? null; if (api.aborted) return 'aborted';
       if (sp && isFoot(sp, l)) return 'footing';
+      if (!ok(mv) && (sp ? eyeD(sp, l) : Infinity) > 4.6) return mv?.reason === 'recovering' ? 'recovering' : 'unreachable';
     }
 
     let dr = await doDig(l); if (api.aborted) return 'aborted';
     if (dr?.reason === 'recovering') { await api.sleep(300); if (api.aborted) return 'aborted'; dr = await doDig(l); if (api.aborted) return 'aborted'; }
+    if (!ok(dr) && !x.onP && (dr?.reason === 'line_of_sight_blocked' || dr?.reason === 'out_of_reach' || String(dr?.reason ?? '').includes('太远'))) {
+      sp = (await getV(api))?.position ?? sp;
+      if (sp) {
+        await clearLeafAt(api, { x: l.x, y: l.y - 1, z: l.z });
+        await clearLeafAt(api, { x: fl(sp.x), y: fl(sp.y) + 2, z: fl(sp.z) });
+        if (api.aborted) return 'aborted';
+        const ap2 = logApproach(l, sp);
+        await moveTo(api, ap2.pos, 1.0, 6000, true, false, { verticalTolerance: 2, strict: true });
+        if (api.aborted) return 'aborted';
+        sp = (await getV(api))?.position ?? sp;
+        if (sp && isFoot(sp, l)) return 'footing';
+        dr = await doDig(l); if (api.aborted) return 'aborted';
+      }
+    }
     if (!ok(dr) && dr?.reason === 'insufficient_tool_tier' && aT) {
       const up = await upgradeTool(api); if (api.aborted) return 'aborted';
       if (up.crafted && up.itemName) { st.t.push(up.itemName); dr = await doDig(l); if (api.aborted) return 'aborted'; }
@@ -283,44 +383,116 @@ async function harvestTree(api, tree, o) {
 
   const pillarCut = async (rem, anch, useSt) => {
     if (rem.length === 0 || api.aborted || sr || !fn(A, 'pillarScaffold')) return;
-    const maxY = Math.max(...rem.map((l) => l.y));
     let v = await getV(api); if (api.aborted) return;
-    const cands = [];
-    if (useSt && anch && !dug.has(posK(anch))) cands.push({ ...topP(anch), exactY: true });
-    const base = anch ?? rem[0], gY = v?.position ? fl(v.position.y) : base.y;
-    for (const [dx, dz] of CARD) cands.push({ x: base.x + dx + 0.5, y: gY, z: base.z + dz + 0.5, exactY: false });
-    for (const spot of cands) {
-      if (api.aborted) break;
-      if (!ok(await moveTo(api, spot, 0.7, 7000, true, spot.exactY))) continue;
-      if (api.aborted) return;
-      v = await getV(api); if (api.aborted) return;
-      const curY = v?.position ? fl(v.position.y) : spot.y;
-      const pr = await A.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(maxY - (curY + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true });
-      if (arr(pr?.placedPositions) && pr.placedPositions.length > 0) { didSc = true; scaff.push(...pr.placedPositions); }
-      if (api.aborted) return;
-      if (pr?.ok || (pr?.heightGained ?? 0) > 0 || pr?.reason !== 'ceiling_blocked') break;
+    const gY0 = v?.position ? fl(v.position.y) : (anch ?? rem[0]).y;
+    const sorted0 = [...rem].sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
+    const groundReachable = sorted0.filter((l) => l.y <= gY0 + 4);
+    if (groundReachable.length > 0) {
+      await digAll(groundReachable, { mD: 1.1 });
+      if (api.aborted || sr) return;
     }
-    if (!api.aborted) await digAll(rem.filter((l) => !dug.has(posK(l))).sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z), { onP: true, maxR: 5.1 });
+    for (let pRound = 0; pRound < 2 && !api.aborted && !sr; pRound += 1) {
+      const still = sorted0.filter((l) => !dug.has(posK(l)) && !pEx.has(posK(l)));
+      if (still.length === 0) return;
+      const maxY = Math.max(...still.map((l) => l.y));
+      v = await getV(api); if (api.aborted) return;
+      const cands = [];
+      const seenC = new Set();
+      const pushCand = (c) => { const ck = `${fl(c.x)},${fl(c.y)},${fl(c.z)}`; if (!seenC.has(ck)) { seenC.add(ck); cands.push(c); } };
+      if (pRound === 0 && useSt && anch && !dug.has(posK(anch))) pushCand({ ...topP(anch), exactY: true, stump: anch });
+      const base = pRound === 0 ? (anch ?? still[0]) : still[0];
+      const gY = v?.position ? fl(v.position.y) : base.y;
+      if (pRound > 0 || Math.hypot(still[0].x - base.x, still[0].z - base.z) > 1.5) {
+        pushCand({ x: still[0].x + 0.5, y: gY, z: still[0].z + 0.5, exactY: false });
+        for (const [dx, dz] of CARD) pushCand({ x: still[0].x + dx + 0.5, y: gY, z: still[0].z + dz + 0.5, exactY: false });
+      }
+      for (const [dx, dz] of CARD) pushCand({ x: base.x + dx + 0.5, y: gY, z: base.z + dz + 0.5, exactY: false });
+      for (const spot of cands) {
+        if (api.aborted) break;
+        if (spot.stump) await clearStepHeadroom(api, v?.position ?? null, spot.stump);
+        if (api.aborted) return;
+        if (!ok(await moveTo(api, spot, spot.exactY ? 0.55 : 0.7, 7000, true, spot.exactY, { verticalTolerance: 2 }))) continue;
+        if (api.aborted) return;
+        v = await getV(api); if (api.aborted) return;
+        const curY = v?.position ? fl(v.position.y) : spot.y;
+        if (maxY <= curY + 4) break;
+        const pr = await A.pillarScaffold({ count: Math.max(1, Math.min(3, Math.ceil(maxY - (curY + 4)))), maxHeightDelta: 3, allowCheapFromInventory: true, clearLeaves: true });
+        if (arr(pr?.placedPositions) && pr.placedPositions.length > 0) { didSc = true; scaff.push(...pr.placedPositions); }
+        if (api.aborted) return;
+        if (pr?.ok || (pr?.heightGained ?? 0) > 0 || pr?.reason !== 'ceiling_blocked') break;
+      }
+      const beforeRoundGot = got;
+      if (!api.aborted) await digAll(still.filter((l) => !dug.has(posK(l))).sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z), { onP: true, maxR: 5.1 });
+      if (got === beforeRoundGot) break;
+    }
+  };
+
+  const reclaimScaffLoop = async (initialList) => {
+    if (!fn(A, 'reclaimScaffolds')) return;
+    const offScaff = async (list) => { if (!list.length) return false; let top = list[0], minY = top.y; for (const q of list) { if (q.y > top.y) top = q; if (q.y < minY) minY = q.y; } return await stepAside(api, top, minY); };
+    try {
+      await offScaff(initialList);
+      let remRes = !api.aborted
+        ? await A.reclaimScaffolds(
+            initialList.length > 0
+              ? { positions: initialList, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 }
+              : { includeActive: true, onlyOrigin: 'tree', maxDistance: 14 },
+          )
+        : null;
+      let rem = arr(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+      for (let round = 0; round < 3 && !api.aborted && rem.length > 0; round += 1) {
+        let topR = rem[0], minY = topR.y;
+        for (const q of rem) { if (q.y > topR.y) topR = q; if (q.y < minY) minY = q.y; }
+        const curV = await getV(api);
+        if (api.aborted) break;
+        const onRem = Boolean(curV?.position && rem.some((p) => isFoot(curV.position, p)));
+        if (onRem) {
+          await stepAside(api, topR, minY);
+        } else if (curV?.position && eyeD(curV.position, topR) > 4.5) {
+          await moveTo(api, { x: topR.x + 0.5, y: minY, z: topR.z + 0.5 }, 3.0, 5000, true, false, { verticalTolerance: 3 });
+        }
+        if (api.aborted) break;
+        remRes = await A.reclaimScaffolds({
+          positions: rem,
+          includeActive: true,
+          onlyOrigin: 'tree',
+          maxDistance: 14,
+        });
+        const nextRem = arr(remRes?.remainingPositions) ? remRes.remainingPositions : [];
+        if ((remRes?.reclaimedCount ?? 0) === 0 && !onRem && nextRem.length === rem.length) break;
+        rem = nextRem;
+      }
+    } catch {}
   };
 
   try {
-    const baseY = tree.minY, topY = tree.maxY, strat = tree.strategy || 'ground';
+    const baseY = tree.minY, topY = tree.maxY;
     const anch = (arr(tree.basePositions) && tree.basePositions[0]) || logs[0];
     const iv = await getV(api); if (api.aborted) return ab();
     const selfY = iv?.position ? fl(iv.position.y) : baseY;
+    let strat = tree.strategy || 'ground';
+    if (strat === 'ground' && !tree.partiallyFelled && topY - selfY >= 5 && undug(baseY, baseY).length > 0) {
+      strat = 'leave_bottom_1';
+    }
 
     if (strat === 'ground' || (strat === 'leave_bottom_1' && tree.partiallyFelled && baseY > selfY)) {
       const hi = tree.partiallyFelled && (tree.maxYRelativeToSelf ?? (topY - selfY)) >= 5;
-      if (!(await digAll(hi ? undug(-Infinity, selfY + 4) : undug(), { mD: Math.max(2.0, rD) }))) return ab();
+      if (!(await digAll(hi ? undug(-Infinity, selfY + 4) : undug()))) return ab();
       const rem = undug(); if (rem.length > 0 && !sr) await pillarCut(rem, anch, false);
     } else if (strat === 'leave_bottom_1') {
       const stumps = undug(baseY, baseY);
       if (!(await digAll(undug(baseY + 1, baseY + 4)))) return ab();
-      const top = undug(baseY + 5, Infinity).sort((a, b) => a.y - b.y);
+      const top = undug(baseY + 5, Infinity).sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
       if (top.length > 0 && !sr && stumps.length > 0) {
-        const s0 = stumps[0], sOk = await moveTo(api, topP(s0), 0.7, 7000, false, true);
+        const s0 = stumps[0];
+        const vPre = await getV(api); if (api.aborted) return ab();
+        await clearStepHeadroom(api, vPre?.position ?? null, s0);
         if (api.aborted) return ab();
-        if (ok(sOk) && !(await digAll(top, { onP: true, maxR: 5.1 }))) return ab();
+        const sOk = await moveTo(api, topP(s0), 0.55, 7000, false, true, { verticalTolerance: 2 });
+        if (api.aborted) return ab();
+        const vPost = await getV(api); if (api.aborted) return ab();
+        const onStump = ok(sOk) || Boolean(vPost?.position && vPost.position.y >= s0.y + 0.7 && hDist(vPost.position, s0) <= 1.2);
+        if (onStump && !(await digAll(top, { onP: true, maxR: 5.1 }))) return ab();
         const remT = undug(baseY + 1, Infinity); if (remT.length > 0 && !sr) await pillarCut(remT, s0, true);
       }
     } else if (strat === 'scaffold_pillar') {
@@ -349,16 +521,52 @@ async function harvestTree(api, tree, o) {
     }
   } finally {
     if (!api.aborted && (didSc || scaff.length > 0) && fn(A, 'reclaimScaffolds')) {
-      const offScaff = async (list) => { if (!list.length) return; let top = list[0], minY = top.y; for (const q of list) { if (q.y > top.y) top = q; if (q.y < minY) minY = q.y; } await stepAside(api, top, minY); };
-      try {
-        await offScaff(scaff);
-        const r1 = !api.aborted ? await A.reclaimScaffolds(scaff.length > 0 ? { positions: scaff } : {}) : null;
-        if (!api.aborted && arr(r1?.remainingPositions) && r1.remainingPositions.length > 0) { await offScaff(r1.remainingPositions); if (!api.aborted) await A.reclaimScaffolds({ positions: r1.remainingPositions }); }
-      } catch {}
+      await reclaimScaffLoop(scaff);
     }
   }
   if (api.aborted) return ab();
-  if (!sr) for (const s0 of undug(tree.minY, tree.minY)) { if (api.aborted || sr) break; let r = await digLog(s0); if (r === 'footing') { await stepAside(api, s0); if (api.aborted) return ab(); r = await digLog(s0); } if (r === 'aborted') return ab(); }
+  const allowFinishClean = sr !== 'insufficient_tool_tier' && (finT || !sr);
+  if (allowFinishClean) {
+    for (const s0 of undug(tree.minY, tree.minY)) {
+      if (api.aborted) return ab();
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const r = await digLog(s0, { forceFinish: finT, mD: 1.5 });
+        if (r === 'aborted') return ab();
+        if (r === 'ok' || r === 'protected' || r === 'stop') break;
+        if (r === 'footing') {
+          await stepAside(api, s0, undefined, true);
+          if (api.aborted) return ab();
+          continue;
+        }
+        break;
+      }
+    }
+    if (finT) {
+      const leftover = undug(tree.minY + 1, Infinity).sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
+      if (leftover.length > 0) {
+        const curV = await getV(api);
+        const curSelfY = curV?.position ? fl(curV.position.y) : tree.minY;
+        const hasHighLeftover = leftover.some((l) => l.y > curSelfY + 4);
+        if (hasHighLeftover) {
+          const scaffCountBefore = scaff.length;
+          const anchLeft = (arr(tree.basePositions) && tree.basePositions[0]) || logs[0];
+          try {
+            await pillarCut(leftover, anchLeft, false);
+          } finally {
+            if (!api.aborted && scaff.length > scaffCountBefore) {
+              await reclaimScaffLoop(scaff.slice(scaffCountBefore));
+            }
+          }
+        } else {
+          for (const l of leftover) {
+            if (api.aborted || sr === 'insufficient_tool_tier') break;
+            const r = await digLog(l, { forceFinish: true, mD: 1.0 });
+            if (r === 'aborted') return ab();
+          }
+        }
+      }
+    }
+  }
   if (!api.aborted && aD && got > 0) { await api.sleep(350); if (!api.aborted) st.p += await collectDrops(api, Math.min(16, Math.max(6, got)), 9); }
   return { got, sr, ab: Boolean(api.aborted), fails };
 }
@@ -373,7 +581,7 @@ export async function run(api, params) {
   const rT = P.targetCount > 0 ? P.targetCount : (P.count ?? P.maxCount ?? P.targetCount), tC = rT > 0 ? fl(Number(rT)) : 0;
   const maxD = Math.max(4, Math.min(32, Number(P.maxDistance ?? P.radius) || 24)), rD = Math.max(1, Math.min(4.5, Number(P.reachDistance ?? 2.5)));
   const pollMs = Math.max(20, Math.min(3000, Number(P.pollIntervalMs ?? 250)));
-  const aD = P.autoCollectDrops !== false, aT = P.autoUpgradeTools !== false, finT = P.finishTree === true || tC === 0 || tC >= 6, aC = P.allowCombatAssist !== false;
+  const aD = P.autoCollectDrops !== false, aT = P.autoUpgradeTools !== false, finT = P.finishTree !== false, aC = P.allowCombatAssist !== false;
   const mS = Math.max(0, Math.min(36, fl(Number(P.minEmptySlots ?? (tC > 0 ? 0 : 2)))));
   const natOnly = !bN && !bNs.length, wantsLog = natOnly || anyW || isTreeSpec(bN) || bNs.some(isTreeSpec);
   const expLog = anyW || (!natOnly && ((bN && isTreeSpec(bN)) || (bNs.length > 0 && bNs.every(isTreeSpec))));
@@ -385,7 +593,10 @@ export async function run(api, params) {
   const ab = () => ({ ok: st.g > 0, outcome: 'aborted', reason: 'aborted', gathered: st.g, pickedDrops: st.p, craftedTools: st.t });
   const addP = (p) => { const k = posK(p); if (k) pEx.set(k, normP(p)); };
   const addF = (p, reason) => { const k = posK(p); if (k) fEx.set(k, { pos: normP(p), reason, sig: lastSig }); };
-  const scanArgs = () => ({ ...(reqSp ? { species: reqSp } : {}), maxDistance: Math.min(24, maxD), maxDy: 14 });
+  const scanArgs = (mMap = null) => {
+    const ex = mergeExcl(pEx, fEx, [], mMap);
+    return { ...(reqSp ? { species: reqSp } : {}), maxDistance: Math.min(24, maxD), maxDy: 14, ...(ex.length > 0 ? { excludePositions: ex } : {}) };
+  };
   const exhaust = async (sp, defR) => {
     if (st.sawMY) { stopR = 'player_mining_yield'; return 'break'; }
     if (roam.hops === 0 && dryPolls < 2) { dryPolls += 1; await api.sleep(Math.max(pollMs, 160)); return api.aborted ? 'aborted' : 'continue'; }
@@ -414,7 +625,7 @@ export async function run(api, params) {
     else if (arr(tr.logs)) for (const l of tr.logs) addF(l, r.sr ?? 'unreachable');
     return 'none';
   };
-  const findOpts = (ex) => ({ ...(bN ? { blockName: bN } : {}), ...(bNs.length > 0 ? { blockNames: bNs } : {}), maxDistance: maxD, minDy: -3, maxDy: 5, excludeFooting: true, naturalResourceOnly: natOnly, ...(ex.length > 0 ? { excludePositions: ex } : {}) });
+  const findOpts = (ex) => ({ ...(bN ? { blockName: bN } : {}), ...(bNs.length > 0 ? { blockNames: bNs } : {}), maxDistance: maxD, minDy: -3, maxDy: wantsLog ? 8 : 5, excludeFooting: true, naturalResourceOnly: natOnly, ...(ex.length > 0 ? { excludePositions: ex } : {}) });
 
   while (tC === 0 || st.g < tC) {
     if (api.aborted) return ab();
@@ -431,7 +642,7 @@ export async function run(api, params) {
     for (const m of (arr(sc?.activePlayerMiningBlocks) ? sc.activePlayerMiningBlocks : [])) { const k = posK(m); if (k && !mMap.has(k)) mMap.set(k, normP(m)); }
     const hasScan = fn(S, 'scanNaturalTree'); let tAct = 'none';
     if (expLog && hasScan) {
-      const tr = await S.scanNaturalTree(scanArgs()); if (api.aborted) return ab();
+      const tr = await S.scanNaturalTree(scanArgs(mMap)); if (api.aborted) return ab();
       if (tr?.found && tr.isNatural && (bNs.length === 0 || anyW || bNs.includes(tr.logName))) tAct = await runTree(tr, mMap); else if (tr && !tr.isNatural) rejTree(tr);
     }
     if (tAct === 'aborted') return ab(); if (tAct === 'continue') continue; if (tAct === 'break') break;
@@ -441,7 +652,7 @@ export async function run(api, params) {
       skips = 0;
       if (!st.sawMY && mMap.size > 0) { const pr = await S.findBlock(findOpts(mergeExcl(pEx, fEx, foot, null))); if (api.aborted) return ab(); if (pr?.found && pr.position && isPlayerMine(sc, pr.position)) st.sawMY = true; }
       if (!st.sawMY && wantsLog && !expLog && hasScan) {
-        const fb = await S.scanNaturalTree(scanArgs()); if (api.aborted) return ab();
+        const fb = await S.scanNaturalTree(scanArgs(mMap)); if (api.aborted) return ab();
         if (fb?.found && fb.isNatural) tAct = await runTree(fb, mMap); else if (fb && !fb.isNatural) rejTree(fb);
         if (tAct === 'aborted') return ab(); if (tAct === 'continue') continue; if (tAct === 'break') break;
       }
@@ -478,6 +689,22 @@ export async function run(api, params) {
     }
     if (exR) { const act = await exhaust(sp, exR); if (act === 'aborted') return ab(); if (act === 'continue') continue; break; }
     if (!api.aborted && (tC === 0 || st.g < tC)) await api.sleep(pollMs);
+  }
+  if (!api.aborted && wantsLog && fn(A, 'reclaimScaffolds')) {
+    try {
+      const vEnd = await getV(api);
+      if (!api.aborted && (vEnd?.pendingTreeScaffolds ?? 0) > 0) {
+        const rLeft = await A.reclaimScaffolds({ positions: [], includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+        if (!api.aborted && arr(rLeft?.remainingPositions) && rLeft.remainingPositions.length > 0) {
+          let topL = rLeft.remainingPositions[0], minLY = topL.y;
+          for (const q of rLeft.remainingPositions) { if (q.y > topL.y) topL = q; if (q.y < minLY) minLY = q.y; }
+          await stepAside(api, topL, minLY);
+          if (!api.aborted) {
+            await A.reclaimScaffolds({ positions: rLeft.remainingPositions, includeActive: true, onlyOrigin: 'tree', maxDistance: 14 });
+          }
+        }
+      }
+    } catch {}
   }
   return { ok: st.g > 0, outcome: st.g > 0 ? 'success' : 'failure', reason: stopR, gathered: st.g, pickedDrops: st.p, craftedTools: st.t };
 }

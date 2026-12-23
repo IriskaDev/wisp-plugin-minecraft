@@ -2364,6 +2364,64 @@ try {
     const reObs = engFall.observe({ ...drownSig, eventId: 'ev-drown-2' }, 13_500);
     assert.equal(reObs.kind, 'fire', `重新启用后冷却期外应立刻可触发，实际: ${JSON.stringify(reObs)}`);
   });
+
+  // =========================================================================
+  // 16. 2 格净高室内床上睡觉（pos.y = y+0.6875）不得误报头顶天花板窒息
+  // =========================================================================
+  await test('16. 2 格净高室内床上睡觉（pos.y=72.6875, 天花板 y=74）不误报窒息，床位实心压头仍真实告警', async () => {
+    const sleepOverrides = {
+      '0,71,0': blockEntry('oak_planks', { x: 0, y: 71, z: 0 }, { boundingBox: 'block' }),
+      '0,72,0': blockEntry('white_bed', { x: 0, y: 72, z: 0 }, { boundingBox: 'block' }),
+      '0,73,0': blockEntry('air', { x: 0, y: 73, z: 0 }),
+      '0,74,0': blockEntry('stone', { x: 0, y: 74, z: 0 }, { boundingBox: 'block' }),
+    };
+    const makeSleepBot = (opts) => ({
+      isSleeping: opts.isSleeping,
+      entity: {
+        position: opts.position ?? { x: 0.5, y: 72.6875, z: 0.5 },
+        yaw: 0,
+        pitch: 0,
+        oxygenLevel: 20,
+        ...(opts.pose !== undefined ? { pose: opts.pose } : {}),
+      },
+      blockAt: (v) => {
+        const k = `${Math.floor(v.x)},${Math.floor(v.y)},${Math.floor(v.z)}`;
+        return sleepOverrides[k] ?? blockEntry('air', { x: Math.floor(v.x), y: Math.floor(v.y), z: Math.floor(v.z) });
+      },
+    });
+
+    // 16a. 正常 isSleeping=true，2 格净高屋顶在 y=74 -> 睡眠眼高 72.8875 在 y=72(white_bed)，不得误判 y=74 窒息
+    const sleepingSnap = detectEnvironmentHazards(makeSleepBot({ isSleeping: true }));
+    assert.equal(
+      sleepingSnap.suffocating,
+      null,
+      `2 格高房间床上睡觉不得把 y=74 天花板误报为窒息: ${JSON.stringify(sleepingSnap.suffocating)}`,
+    );
+
+    // 16b. 仅 entity.pose === 2 (SLEEPING) 亦应按睡眠姿态检测
+    const poseSnap = detectEnvironmentHazards(makeSleepBot({ isSleeping: false, pose: 2 }));
+    assert.equal(
+      poseSnap.suffocating,
+      null,
+      `entity.pose=2 睡眠姿态下不得误报天花板窒息: ${JSON.stringify(poseSnap.suffocating)}`,
+    );
+
+    // 16c. 发包竞态保护：isSleeping 尚未翻转为 true 但脚下是 white_bed 且 fracY=0.6875
+    const raceSnap = detectEnvironmentHazards(makeSleepBot({ isSleeping: false }));
+    assert.equal(
+      raceSnap.suffocating,
+      null,
+      `上床竞态瞬间（脚下 *_bed 且 fracY=0.6875）不得误报天花板窒息: ${JSON.stringify(raceSnap.suffocating)}`,
+    );
+
+    // 16d. 对照：若睡眠眼位 (0, 72, 0) 自身塌落成实心沙砾（非床方块），仍必须真实报 suffocating
+    sleepOverrides['0,72,0'] = blockEntry('gravel', { x: 0, y: 72, z: 0 }, { boundingBox: 'block', diggable: true });
+    const buriedSnap = detectEnvironmentHazards(makeSleepBot({ isSleeping: true }));
+    assert.ok(
+      buriedSnap.suffocating !== null && buriedSnap.suffocating.headPos.y === 72,
+      `睡眠眼位真实被沙砾埋住时仍须报 suffocating: ${JSON.stringify(buriedSnap.suffocating)}`,
+    );
+  });
 } finally {
   await rm(tempRoot, { recursive: true, force: true });
 }

@@ -48,15 +48,18 @@
     "@wisp/plugin-api": "^0.2.0"
   },
   "dependencies": {
+    "@techstark/opencv-js": "^4.12.0-release.1",
     "mineflayer": "4.39.0",
     "mineflayer-pathfinder": "2.4.5",
+    "three": "^0.187.0",
     "vec3": "0.1.10"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
+    "@types/node": "^22.10.2",
+    "@types/three": "^0.187.0",
     "@wisp/play-api": "file:../wisp/packages/play-api",
     "@wisp/plugin-api": "file:../wisp/packages/plugin-api",
-    "@types/node": "^22.10.2",
     "typescript": "^5.9.3"
   }
 }

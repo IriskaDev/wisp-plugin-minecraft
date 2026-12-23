@@ -29,7 +29,7 @@
 
 ## 文档与工作流索引
 
-- **核心文档**：结构与工具契约 [`README.md`](README.md) ｜ YSM 外观集成 [`docs/ysm-model-integration.md`](docs/ysm-model-integration.md)
+- **核心文档**：结构与工具契约 [`README.md`](README.md) ｜ Goal-Driven 实服指引 [`docs/goal-driven-eval-guide.md`](docs/goal-driven-eval-guide.md) ｜ YSM 外观集成 [`docs/ysm-model-integration.md`](docs/ysm-model-integration.md)
 - **业务模块（按需加载）**：先查 [`.agent-workflow/modules/index.md`](.agent-workflow/modules/index.md) 按关键词定位（[`plugin-sdk.md`](.agent-workflow/modules/plugin-sdk.md) · [`cerebellum.md`](.agent-workflow/modules/cerebellum.md)）；更新模块后须同步索引表。
 - **工作流程（按需查阅）**：
   - 概览与规范：[01 项目说明](.agent-workflow/workflows/01-project-overview.md) · [02 规则限制](.agent-workflow/workflows/02-rules-constraints.md)

@@ -201,11 +201,13 @@ export interface TacticRouterRule {
   readonly tacticId: string;
   readonly specificity: number;
   readonly updatedAtMs: number;
+  readonly source?: 'partner' | 'auto_trial';
 }
 
 export interface TacticRouterConfig {
   readonly version: 1;
   readonly routes: Readonly<Record<CombatTacticSlot, readonly TacticRouterRule[]>>;
+  readonly suppressedAutoTacticIds?: readonly string[];
   readonly updatedAtMs: number;
 }
 
@@ -242,6 +244,7 @@ export interface McTacticListResult {
         readonly matcher: TacticMatcher;
         readonly specificity: number;
         readonly updatedAtMs: number;
+        readonly source: 'partner' | 'auto_trial';
       }[]
     >
   >;
@@ -279,6 +282,43 @@ export interface CombatTrialScorecard {
   readonly timelineText: string;
 }
 
+export const MOB_MATCHER_FAMILY_GROUPS: Readonly<Record<string, string>> = {
+  zombie: 'family:zombie',
+  husk: 'family:zombie',
+  drowned: 'family:zombie',
+  zombie_villager: 'family:zombie',
+  skeleton: 'family:ranged_humanoid',
+  stray: 'family:ranged_humanoid',
+  bogged: 'family:ranged_humanoid',
+  pillager: 'family:ranged_humanoid',
+  spider: 'family:spider',
+  cave_spider: 'family:spider',
+};
+
+export function getMobMatcherFamily(entityType: string): string {
+  const clean = entityType.trim().toLowerCase();
+  return MOB_MATCHER_FAMILY_GROUPS[clean] ?? clean;
+}
+
+export function groupEntityTypesByFamily(
+  entityTypes: readonly string[],
+): ReadonlyMap<string, readonly string[]> {
+  const unique = [
+    ...new Set(entityTypes.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+  ];
+  const groups = new Map<string, string[]>();
+  for (const name of unique) {
+    const fam = getMobMatcherFamily(name);
+    const list = groups.get(fam);
+    if (list) {
+      list.push(name);
+    } else {
+      groups.set(fam, [name]);
+    }
+  }
+  return groups;
+}
+
 /**
  * 计算 Matcher 特异度评分，用于确定性 L3 → L2 → L1 → L0 路由排序：
  *   - L3 (>= 300): `entityTypes` 与 `countTier` / `isEnclosed` / `triggerKind` / 组合多怪联合匹配
@@ -287,9 +327,12 @@ export interface CombatTrialScorecard {
  *   - L0 (0):      空通配 `{}`
  */
 export function computeMatcherSpecificity(matcher: TacticMatcher): number {
-  const typesCount = Array.isArray(matcher.entityTypes)
-    ? new Set(matcher.entityTypes.map((s) => s.trim().toLowerCase()).filter(Boolean)).size
-    : 0;
+  const cleanTypes = Array.isArray(matcher.entityTypes)
+    ? [...new Set(matcher.entityTypes.map((s) => s.trim().toLowerCase()).filter(Boolean))]
+    : [];
+  const rawUniqueCount = cleanTypes.length;
+  const familyCount = groupEntityTypesByFamily(cleanTypes).size;
+  const variantDiscount = Math.min(10, Math.max(0, rawUniqueCount - familyCount));
   const hasArchetype = matcher.hasRanged !== undefined || matcher.hasExplosive !== undefined;
   const contextFlags =
     (matcher.countTier !== undefined ? 1 : 0) +
@@ -299,10 +342,10 @@ export function computeMatcherSpecificity(matcher: TacticMatcher): number {
     (matcher.triggerKind !== undefined ? 1 : 0);
 
   let score = 0;
-  if (typesCount >= 2 || (typesCount === 1 && (contextFlags > 0 || hasArchetype))) {
-    score = 300 + typesCount * 20 + contextFlags * 15 + (hasArchetype ? 10 : 0);
-  } else if (typesCount === 1) {
-    score = 120;
+  if (familyCount >= 2 || (familyCount === 1 && (contextFlags > 0 || hasArchetype))) {
+    score = 300 + familyCount * 20 + contextFlags * 15 + (hasArchetype ? 10 : 0) - variantDiscount;
+  } else if (familyCount === 1) {
+    score = 120 - variantDiscount;
   } else if (hasArchetype) {
     score = 100 + contextFlags * 10;
   } else if (contextFlags > 0) {

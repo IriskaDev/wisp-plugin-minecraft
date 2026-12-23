@@ -41,8 +41,14 @@ export const JUMP_PENALTY = 2;
 /** 放置方块（搭桥/垫脚）基础惩罚（ticks）。 */
 export const PLACE_BLOCK_PENALTY = 20;
 
-/** 垫脚柱额外保守惩罚（ticks），防止轻易搭高柱替代现有楼梯或绕路。 */
-export const PILLAR_EXTRA_PENALTY = 10;
+/** 垫脚柱额外保守惩罚（ticks），确保 15+ 格绕路走现有楼梯/梯子严格优于原地搭柱垫脚。 */
+export const PILLAR_EXTRA_PENALTY = 65;
+
+/** 凌空搭桥额外保守惩罚（ticks），避免寻路为省少量绕路在河流或村落上空架设长桥。 */
+export const BRIDGE_EXTRA_PENALTY = 65;
+
+/** 自然地形整格上跳额外坡度惩罚（ticks，仅作用于泥土/草地/沙/砂砾/粘土/陶瓦等自然地形方块，不作用于玩家人工搭建的石/木阶梯与楼梯），引导优先走平坦桥梁与现成阶梯而非翻山。 */
+export const UPHILL_ASCEND_EXTRA_PENALTY = 4;
 
 /** 挖掘单格方块额外固定附加惩罚（ticks）。 */
 export const BREAK_ADDITIONAL_PENALTY = 2;

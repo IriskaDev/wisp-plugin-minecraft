@@ -23,6 +23,7 @@ import {
 import {
   assessBotCombatReadiness,
   isBossThreatName,
+  isRangedHostile,
   selectBestMeleeWeapon,
   type CombatReadinessResult,
 } from '../primitives/combat-readiness.js';
@@ -1417,6 +1418,10 @@ export class CombatCoordinator {
           if (isCancelled().cancelled) return;
           const selfPos = this.#deps.selfPosition();
           const r = curCtx.readiness;
+          const rangedRetreat =
+            r.recommendedTarget?.isRanged === true ||
+            (curCtx.recentAttacker !== null && isRangedHostile(curCtx.recentAttacker.name));
+          const aimHandle = curCtx.recentAttacker?.handle ?? r.recommendedTarget?.handle ?? null;
           let targetAway =
             awayFrom ??
             r.nearestCreeperPosition ??
@@ -1434,7 +1439,7 @@ export class CombatCoordinator {
           await this.#deps.executeGuardedStepBack({
             bot,
             awayFrom: targetAway,
-            distance: 3.0,
+            distance: rangedRetreat ? 4.5 : 3.0,
             makePrimCtx: opts.makePrimCtx,
             callSignal: loopAbort.signal,
             stopOnBlock: false,
@@ -1452,7 +1457,14 @@ export class CombatCoordinator {
                   const linked = linkAbortSignals(loopAbort.signal, holdSignal);
                   try {
                     return await defendWithShield(bot)(
-                      { holdMs: 420, autoEquip: true },
+                      {
+                        holdMs: rangedRetreat ? 500 : 420,
+                        autoEquip: true,
+                        ...(aimHandle !== null ? { handle: aimHandle } : {}),
+                        ...(targetAway !== null
+                          ? { aimPosition: { x: targetAway.x, y: targetAway.y, z: targetAway.z } }
+                          : {}),
+                      },
                       opts.makePrimCtx(1800, linked.signal),
                     );
                   } finally {

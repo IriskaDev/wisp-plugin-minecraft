@@ -320,6 +320,7 @@ export class TacticStore {
         combat_assist: [],
         encounter_reaction: [],
       },
+      suppressedAutoTacticIds: [],
       updatedAtMs: 0,
     };
     try {
@@ -344,6 +345,8 @@ export class TacticStore {
             typeof obj['updatedAtMs'] === 'number' && Number.isFinite(obj['updatedAtMs'])
               ? obj['updatedAtMs']
               : 0;
+          const source: 'partner' | 'auto_trial' =
+            obj['source'] === 'auto_trial' ? 'auto_trial' : 'partner';
           clean.push({
             ruleId,
             slot,
@@ -351,10 +354,21 @@ export class TacticStore {
             tacticId,
             specificity,
             updatedAtMs,
+            source,
           });
         }
         return clean;
       };
+      const rawSuppressed = (parsed as { suppressedAutoTacticIds?: unknown }).suppressedAutoTacticIds;
+      const suppressedAutoTacticIds = Array.isArray(rawSuppressed)
+        ? [
+            ...new Set(
+              rawSuppressed
+                .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+                .map((x) => x.trim()),
+            ),
+          ]
+        : [];
       return {
         version: 1,
         routes: {
@@ -362,6 +376,7 @@ export class TacticStore {
           combat_assist: sanitizeRules('combat_assist', routesRecord.combat_assist),
           encounter_reaction: sanitizeRules('encounter_reaction', routesRecord.encounter_reaction),
         },
+        suppressedAutoTacticIds,
         updatedAtMs: typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs) ? parsed.updatedAtMs : 0,
       };
     } catch {

@@ -415,13 +415,21 @@ export async function run(api, params) {
   let centerRadiusFallbackUsed = false;
   let segmentsCompleted = 0;
   let partialProgressHops = 0;
+  let passageChecked = false;
+  let passageWaypoints = [];
+  let passageIdx = 0;
+  let passageUsed = false;
+  let passageLegFailures = 0;
+
+  let effectiveTarget = { ...target };
+  let targetGroundChecked = false;
 
   const failOut = (reason, extra = {}) => ({
     ok: false,
     outcome: 'failure',
     reason,
     ...extra,
-    position: target,
+    position: effectiveTarget,
     doorsOpened: recoveryState.doorsOpened,
     escapesUsed: recoveryState.escapesUsed,
     segmentsCompleted,
@@ -437,23 +445,24 @@ export async function run(api, params) {
       const preVitals = await api.sense.vitals();
       if (api.aborted) break;
       const selfPos = preVitals?.position ?? null;
-      const needDryLand = shouldRequireDryLand(preVitals, selfPos, target, params);
+      let needDryLand = shouldRequireDryLand(preVitals, selfPos, effectiveTarget, params);
 
       if (
         selfPos &&
         (segmentsCompleted === 0
-          ? isExactArrivedAtTarget(preVitals, target, distance, finalVerticalTolerance, needDryLand)
-          : isArrivedAtTarget(preVitals, target, distance, finalVerticalTolerance, needDryLand))
+          ? isExactArrivedAtTarget(preVitals, effectiveTarget, distance, finalVerticalTolerance, needDryLand)
+          : isArrivedAtTarget(preVitals, effectiveTarget, distance, finalVerticalTolerance, needDryLand))
       ) {
         return {
           ok: true,
           outcome: 'success',
           reason: 'arrived',
-          position: target,
+          position: effectiveTarget,
           finalPosition: selfPos,
           doorsOpened: recoveryState.doorsOpened,
           escapesUsed: recoveryState.escapesUsed,
           segmentsCompleted,
+          ...(passageUsed ? { usedMinePassage: true } : {}),
         };
       }
 
@@ -461,16 +470,55 @@ export async function run(api, params) {
         return failOut('timeout');
       }
 
-      const distBeforeHop = selfPos ? distXZ(selfPos, target) : null;
+      if (
+        !passageChecked &&
+        selfPos !== null &&
+        Math.abs(effectiveTarget.y - selfPos.y) >= 12 &&
+        typeof api.sense?.findMineRoute === 'function'
+      ) {
+        passageChecked = true;
+        try {
+          const route = await api.sense.findMineRoute({ target: effectiveTarget });
+          if (api.aborted) break;
+          if (route?.found === true && Array.isArray(route.waypoints) && route.waypoints.length > 0) {
+            passageWaypoints = route.waypoints;
+            passageIdx = 0;
+            passageUsed = true;
+            const dirLabel = route.direction === 'down' ? '下井' : '上行';
+            const label = route.passage?.label ?? '已知矿道';
+            api.log(
+              `检测到跨层通行需求，优先沿「${label}」${dirLabel}（共 ${passageWaypoints.length} 个路点）`,
+            );
+          }
+        } catch {
+          // 矿道查询异常时不阻塞直接寻路
+        }
+      }
+
+      while (passageIdx < passageWaypoints.length && selfPos !== null) {
+        const wp = passageWaypoints[passageIdx];
+        if (distXZ(selfPos, wp) <= 3 && Math.abs(selfPos.y - wp.y) <= 2.5) {
+          passageIdx += 1;
+          noPathCount = 0;
+          passageLegFailures = 0;
+        } else {
+          break;
+        }
+      }
+
+      const isPassageLeg = passageIdx < passageWaypoints.length;
+      const legTarget = isPassageLeg ? passageWaypoints[passageIdx] : effectiveTarget;
+      const distBeforeHop = selfPos ? distXZ(selfPos, legTarget) : null;
       const hop = computeNextWaypoint(
         selfPos,
-        target,
+        legTarget,
         currentHopBlocks,
         LATERAL_OFFSETS[lateralIdx] ?? 0,
       );
       if (hop.invalid || hop.position === null) {
         return failOut('invalid_position');
       }
+      const isFinalTargetHop = !isPassageLeg && hop.isFinalHop;
       let hopTargetPos = hop.position;
       if (
         !hop.isFinalHop &&
@@ -496,11 +544,11 @@ export async function run(api, params) {
             hopTargetPos = sp.position;
             snappedUp = true;
           }
-          if (!snappedUp && target.y > selfPos.y + 6) {
+          if (!snappedUp && legTarget.y > selfPos.y + 6) {
             const upSp = await api.sense.findSafeSpot({
               around: {
                 x: hop.position.x,
-                y: Math.min(target.y, hop.position.y + 6),
+                y: Math.min(legTarget.y, hop.position.y + 6),
                 z: hop.position.z,
               },
               minRadius: 0,
@@ -518,11 +566,11 @@ export async function run(api, params) {
             ) {
               hopTargetPos = upSp.position;
             }
-          } else if (!snappedUp && target.y < selfPos.y - 6) {
+          } else if (!snappedUp && legTarget.y < selfPos.y - 6) {
             const downSp = await api.sense.findSafeSpot({
               around: {
                 x: hop.position.x,
-                y: Math.max(target.y, hop.position.y - 6),
+                y: Math.max(legTarget.y, hop.position.y - 6),
                 z: hop.position.z,
               },
               minRadius: 0,
@@ -545,14 +593,97 @@ export async function run(api, params) {
           // 落点预校正失败时沿用几何航点
         }
       }
-      const hopDistance = hop.isFinalHop ? distance : Math.min(Math.max(distance, 2), 3);
+      if (
+        !hop.isFinalHop &&
+        !isPassageLeg &&
+        hopTargetPos === hop.position &&
+        selfPos !== null &&
+        typeof api.sense?.resolveGroundAt === 'function'
+      ) {
+        try {
+          const g = await api.sense.resolveGroundAt({ position: hop.position, maxDown: 20 });
+          if (api.aborted) break;
+          if (
+            g?.loaded === true &&
+            g.isAirAtTarget === true &&
+            g.hasStandableNearTarget === false &&
+            typeof g.surfaceY === 'number' &&
+            Math.abs(g.surfaceY - selfPos.y) <= 12
+          ) {
+            hopTargetPos = { x: hop.position.x, y: g.surfaceY, z: hop.position.z };
+          }
+        } catch {
+          // 地面贴合探测失败时沿用原航点
+        }
+      }
+      if (
+        isFinalTargetHop &&
+        !targetGroundChecked &&
+        explicitAllowPlace !== true &&
+        typeof api.sense?.resolveGroundAt === 'function'
+      ) {
+        try {
+          const g = await api.sense.resolveGroundAt({ position: effectiveTarget, maxDown: 24 });
+          if (api.aborted) break;
+          if (g?.loaded === true) {
+            targetGroundChecked = true;
+            if (
+              g.isAirAtTarget === true &&
+              g.hasStandableNearTarget === false &&
+              typeof g.surfaceY === 'number' &&
+              g.surfaceY < effectiveTarget.y - 2
+            ) {
+              effectiveTarget = { x: effectiveTarget.x, y: g.surfaceY, z: effectiveTarget.z };
+              hopTargetPos = effectiveTarget;
+              needDryLand = shouldRequireDryLand(preVitals, selfPos, effectiveTarget, params);
+              api.log(
+                `目标坐标 (${target.x.toFixed(0)}, ${target.y.toFixed(0)}, ${target.z.toFixed(0)}) 位于半空无落脚面，已自动贴合下方真实地面 y=${g.surfaceY}`,
+              );
+              if (
+                selfPos &&
+                isArrivedAtTarget(preVitals, effectiveTarget, distance, finalVerticalTolerance, needDryLand)
+              ) {
+                return {
+                  ok: true,
+                  outcome: 'success',
+                  reason: 'arrived',
+                  position: effectiveTarget,
+                  finalPosition: selfPos,
+                  doorsOpened: recoveryState.doorsOpened,
+                  escapesUsed: recoveryState.escapesUsed,
+                  segmentsCompleted,
+                  ...(passageUsed ? { usedMinePassage: true } : {}),
+                };
+              }
+            }
+          }
+        } catch {
+          // 终点地面贴合探测失败时沿用原终点
+        }
+      }
+      const hopDistance = isFinalTargetHop
+        ? distance
+        : hop.isFinalHop
+          ? 2.5
+          : Math.min(Math.max(distance, 2), 3);
       const hopTimeoutMs = Math.max(400, Math.min(12000, remaining));
 
       const isFloatingDeepWater = preVitals?.inWater === true && preVitals?.onGround !== true;
-      const useAllowDig =
-        explicitAllowDig !== null ? explicitAllowDig : !isFloatingDeepWater && noPathCount >= 1;
-      const useAllowPlace =
-        explicitAllowPlace !== null
+      const isSteepDirectVertical =
+        !isPassageLeg &&
+        selfPos !== null &&
+        Math.abs(effectiveTarget.y - selfPos.y) >= 15 &&
+        distXZ(selfPos, effectiveTarget) <= 12;
+      const forceNonDestructiveFirstPass =
+        noPathCount === 0 && (isPassageLeg || isSteepDirectVertical);
+      const useAllowDig = forceNonDestructiveFirstPass
+        ? false
+        : explicitAllowDig !== null
+          ? explicitAllowDig
+          : !isFloatingDeepWater && noPathCount >= 1;
+      const useAllowPlace = forceNonDestructiveFirstPass
+        ? false
+        : explicitAllowPlace !== null
           ? explicitAllowPlace
           : !isFloatingDeepWater && noPathCount >= 1;
       const hpNow =
@@ -578,14 +709,16 @@ export async function run(api, params) {
         distance: hopDistance,
         allowOpenDoors,
         bypassBlacklist: true,
-        ...(hop.isFinalHop
+        ...(isFinalTargetHop
           ? {
               precisionFirst: true,
               verticalTolerance: finalVerticalTolerance,
               ...(needDryLand ? { requireDryLand: true } : {}),
             }
-          : { verticalTolerance: 4, finalPosition: target }),
-        ...(useAllowPlace ? { allowPlace: true } : {}),
+          : { verticalTolerance: isPassageLeg ? 2.5 : 4, finalPosition: effectiveTarget }),
+        ...(useAllowPlace
+          ? { allowPlace: true, maxScaffoldBlocks: explicitAllowPlace === true ? 6 : 3 }
+          : {}),
         ...(useAllowDig ? { allowDig: true } : {}),
         ...(explicitAllowParkour !== null ? { allowParkour: explicitAllowParkour } : {}),
         ...(stepMaxDropDown !== undefined ? { maxDropDown: stepMaxDropDown } : {}),
@@ -603,21 +736,46 @@ export async function run(api, params) {
         if (api.aborted) break;
         const postPos = postVitals?.position ?? null;
         const postNeedDry =
-          needDryLand || shouldRequireDryLand(postVitals, postPos, target, params);
+          needDryLand || shouldRequireDryLand(postVitals, postPos, effectiveTarget, params);
         if (
           postPos &&
-          isArrivedAtTarget(postVitals, target, distance, finalVerticalTolerance, postNeedDry)
+          isArrivedAtTarget(postVitals, effectiveTarget, distance, finalVerticalTolerance, postNeedDry)
         ) {
           return {
             ok: true,
             outcome: 'success',
             reason: 'arrived',
-            position: target,
+            position: effectiveTarget,
             finalPosition: postPos,
             doorsOpened: recoveryState.doorsOpened,
             escapesUsed: recoveryState.escapesUsed,
             segmentsCompleted,
+            ...(passageUsed ? { usedMinePassage: true } : {}),
           };
+        }
+        if (isPassageLeg) {
+          if (
+            postPos &&
+            distXZ(postPos, legTarget) <= 3 &&
+            Math.abs(postPos.y - legTarget.y) <= 2.5
+          ) {
+            passageIdx += 1;
+            passageLegFailures = 0;
+            continue;
+          }
+          if (hop.isFinalHop) {
+            passageLegFailures += 1;
+            if (passageLegFailures >= 2) {
+              api.log('已知矿道路点未抵达，回退直接寻路');
+              passageWaypoints = [];
+              passageIdx = 0;
+              passageLegFailures = 0;
+              noPathCount = 0;
+            }
+            await api.sleep(150);
+            continue;
+          }
+          continue;
         }
         if (hop.isFinalHop) {
           if (!postPos && (!postNeedDry || isVitalsOnDryLand(postVitals))) {
@@ -625,11 +783,12 @@ export async function run(api, params) {
               ok: true,
               outcome: 'success',
               reason: 'arrived',
-              position: target,
+              position: effectiveTarget,
               finalPosition: null,
               doorsOpened: recoveryState.doorsOpened,
               escapesUsed: recoveryState.escapesUsed,
               segmentsCompleted,
+              ...(passageUsed ? { usedMinePassage: true } : {}),
             };
           }
           incompleteFinalCount += 1;
@@ -662,11 +821,11 @@ export async function run(api, params) {
           if (!centerRadiusFallbackUsed) {
             centerRadiusFallbackUsed = true;
             lateralIdx = 0;
-            const centerHop = computeNextWaypoint(selfPos, target, currentHopBlocks, 0);
+            const centerHop = computeNextWaypoint(selfPos, effectiveTarget, currentHopBlocks, 0);
             const rec = await tryRecoverBlockedHop(
               api,
               recoveryState,
-              centerHop.position ?? target,
+              centerHop.position ?? effectiveTarget,
               preVitals,
             );
             if (rec.status === 'aborted') break;
@@ -706,24 +865,39 @@ export async function run(api, params) {
       if (api.aborted) break;
       const postPos = postVitals?.position ?? null;
       const postNeedDry =
-        needDryLand || shouldRequireDryLand(postVitals, postPos, target);
+        needDryLand || shouldRequireDryLand(postVitals, postPos, effectiveTarget, params);
       if (
         postPos &&
-        isArrivedAtTarget(postVitals, target, distance, finalVerticalTolerance, postNeedDry)
+        isArrivedAtTarget(postVitals, effectiveTarget, distance, finalVerticalTolerance, postNeedDry)
       ) {
         return {
           ok: true,
           outcome: 'success',
           reason: 'arrived',
-          position: target,
+          position: effectiveTarget,
           finalPosition: postPos,
           doorsOpened: recoveryState.doorsOpened,
           escapesUsed: recoveryState.escapesUsed,
           segmentsCompleted,
+          ...(passageUsed ? { usedMinePassage: true } : {}),
         };
       }
 
-      const distAfterHop = postPos ? distXZ(postPos, target) : null;
+      if (
+        isPassageLeg &&
+        postPos &&
+        distXZ(postPos, legTarget) <= 3 &&
+        Math.abs(postPos.y - legTarget.y) <= 2.5
+      ) {
+        passageIdx += 1;
+        passageLegFailures = 0;
+        noPathCount = 0;
+        currentHopBlocks = WAYPOINT_HOP_BLOCKS;
+        lateralIdx = 0;
+        continue;
+      }
+
+      const distAfterHop = postPos ? distXZ(postPos, legTarget) : null;
       const madeFrontierProgress =
         distBeforeHop !== null &&
         distAfterHop !== null &&
@@ -763,6 +937,20 @@ export async function run(api, params) {
         }
 
         noPathCount += 1;
+        if (isPassageLeg) {
+          passageLegFailures += 1;
+          if (passageLegFailures >= 2) {
+            api.log('已知矿道路点受阻，回退直接寻路');
+            passageWaypoints = [];
+            passageIdx = 0;
+            passageLegFailures = 0;
+            noPathCount = 0;
+            currentHopBlocks = WAYPOINT_HOP_BLOCKS;
+            lateralIdx = 0;
+            await api.sleep(150);
+            continue;
+          }
+        }
         const rec = await tryRecoverBlockedHop(api, recoveryState, hop.position, postVitals ?? preVitals);
         if (rec.status === 'aborted') break;
         if (rec.status === 'iron_door_blocked') return failOut('iron_door_blocked');

@@ -40,7 +40,7 @@ export const meta = {
     seek: {
       type: 'string',
       description:
-        "可选：搜索目标类型（'land'/'dry_land'/'trees'/'stone'/'structure'/'village'），命中即停下回报 targetFound",
+        "可选：搜索目标类型（'land'/'dry_land'/'trees'/'bamboo'/'竹子'/'sugar_cane'/'甘蔗'/'stone'/'structure'/'village'，或任意方块英文名如 'pumpkin'），命中即停下回报 targetFound",
     },
     stepBlocks: {
       type: 'number',
@@ -89,11 +89,36 @@ function normalizeSeekTarget(rawSeek) {
   const k = rawSeek.trim().toLowerCase();
   if (k === 'land' || k === 'dry_land') return 'dry_land';
   if (k === 'trees' || k === 'stone') return k;
+  if (k === 'bamboo' || k === '竹' || k === '竹子' || k === '竹林') return 'bamboo';
+  if (k === 'sugar_cane' || k === 'sugarcane' || k === '甘蔗') return 'sugar_cane';
   if (k === 'structure' || k === 'building' || k === 'house' || k === '建筑' || k === '房屋') {
     return 'structure';
   }
   if (k === 'village' || k === 'settlement' || k === 'villager' || k === '村' || k === '村子' || k === '村庄') {
     return 'village';
+  }
+  return null;
+}
+
+function resolveBlockSeekSpec(rawSeek, seekTarget) {
+  if (seekTarget === 'bamboo') {
+    return { kind: 'bamboo', blockNames: ['bamboo', 'bamboo_sapling'], labelCn: '竹子' };
+  }
+  if (seekTarget === 'sugar_cane') {
+    return { kind: 'sugar_cane', blockNames: ['sugar_cane'], labelCn: '甘蔗' };
+  }
+  if (seekTarget === null && typeof rawSeek === 'string') {
+    let cleaned = rawSeek.trim().toLowerCase();
+    if (cleaned.startsWith('minecraft:')) cleaned = cleaned.slice('minecraft:'.length);
+    if (/^[a-z][a-z0-9_]{1,40}(?:\s*,\s*(?:minecraft:)?[a-z][a-z0-9_]{1,40})*$/.test(cleaned)) {
+      const blockNames = cleaned
+        .split(',')
+        .map((s) => s.trim().replace(/^minecraft:/, ''))
+        .filter(Boolean);
+      if (blockNames.length > 0) {
+        return { kind: blockNames[0], blockNames, labelCn: blockNames[0] };
+      }
+    }
   }
   return null;
 }
@@ -305,8 +330,9 @@ export async function run(api, params) {
   const parsedDirection = resolveDirectionVector(p.direction);
   const seekTarget = normalizeSeekTarget(p.seek);
   const rawSeek = typeof p.seek === 'string' ? p.seek.trim() : '';
-  const unknownSeek = rawSeek !== '' && seekTarget === null ? rawSeek : null;
-  const directionalMode = parsedDirection !== null || seekTarget !== null;
+  const blockSeekSpec = resolveBlockSeekSpec(rawSeek, seekTarget);
+  const unknownSeek = rawSeek !== '' && seekTarget === null && blockSeekSpec === null ? rawSeek : null;
+  const directionalMode = parsedDirection !== null || seekTarget !== null || blockSeekSpec !== null;
   const dirVec = parsedDirection ?? DIRECTION_TABLE.north;
   const stepBlocks = clamp(Math.round(Number(p.stepBlocks ?? 28) || 28), 16, 40);
 
@@ -397,6 +423,31 @@ export async function run(api, params) {
     };
   }
 
+  async function probeBlockSeek() {
+    if (blockSeekSpec === null || typeof api.sense.findBlock !== 'function') return null;
+    try {
+      const hit = await api.sense.findBlock({
+        blockNames: blockSeekSpec.blockNames,
+        maxDistance: 32,
+        minDy: -10,
+        maxDy: 12,
+      });
+      if (hit && hit.found && hit.position) {
+        return {
+          kind: blockSeekSpec.kind,
+          label: blockSeekSpec.labelCn,
+          name: hit.name || blockSeekSpec.blockNames[0],
+          position: hit.position,
+          distance: typeof hit.distance === 'number' ? Math.round(hit.distance) : null,
+          source: 'find_block',
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
   if (directionalMode) {
     while (!api.aborted) {
       if (maxCycles > 0 && cycles >= maxCycles) {
@@ -415,7 +466,8 @@ export async function run(api, params) {
       cycles += 1;
       const preProbe = await sampleMacroTerrain(96);
       if (api.aborted) break;
-      const preMatch = matchSeekLandmark(preProbe, seekTarget);
+      const preMatch = matchSeekLandmark(preProbe, seekTarget) ?? (await probeBlockSeek());
+      if (api.aborted) break;
       if (preMatch !== null) {
         return {
           ok: true,
@@ -449,15 +501,17 @@ export async function run(api, params) {
         position: nextWp,
         distance: 4,
         verticalTolerance: 16,
+        allowPlace: false,
         timeoutMs: 14000,
       });
       if (api.aborted) break;
       if (mv && mv.ok !== false) waypointsVisited += 1;
 
-      if (seekTarget !== null) {
+      if (seekTarget !== null || blockSeekSpec !== null) {
         const postProbe = await sampleMacroTerrain(96, null);
         if (api.aborted) break;
-        const postMatch = matchSeekLandmark(postProbe, seekTarget);
+        const postMatch = matchSeekLandmark(postProbe, seekTarget) ?? (await probeBlockSeek());
+        if (api.aborted) break;
         if (postMatch !== null) {
           return {
             ok: true,
@@ -545,6 +599,7 @@ export async function run(api, params) {
         const mv = await api.actions.moveNear({
           position: spot.position,
           distance: 1.8,
+          allowPlace: false,
           timeoutMs: 7500,
         });
         if (api.aborted) break;
@@ -596,6 +651,7 @@ export async function run(api, params) {
       await api.actions.moveNear({
         position: center,
         distance: 3,
+        allowPlace: false,
         timeoutMs: 6500,
       });
     }

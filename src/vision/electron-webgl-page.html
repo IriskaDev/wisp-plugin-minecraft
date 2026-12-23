@@ -1,0 +1,509 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Wisp Vision WebGL2 Worker</title>
+</head>
+<body style="margin:0;overflow:hidden;background:#000;">
+<canvas id="gl" width="640" height="360"></canvas>
+<script type="module">
+const { ipcRenderer } = require('electron');
+
+const params = new URLSearchParams(window.location.search);
+const threeUrl = params.get('three');
+
+let THREE;
+let renderer;
+let rgbTarget = null;
+let depthTarget = null;
+let targetW = 0;
+let targetH = 0;
+const textureCache = new Map();
+
+function ensureTargets(w, h) {
+  if (rgbTarget && depthTarget && targetW === w && targetH === h) return;
+  if (rgbTarget) rgbTarget.dispose();
+  if (depthTarget) depthTarget.dispose();
+  renderer.setSize(w, h, false);
+  rgbTarget = new THREE.WebGLRenderTarget(w, h, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    depthBuffer: true,
+    stencilBuffer: false,
+  });
+  depthTarget = new THREE.WebGLRenderTarget(w, h, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    depthBuffer: true,
+    stencilBuffer: false,
+  });
+  targetW = w;
+  targetH = h;
+}
+
+function loadTextureFromBase64(key, base64Png) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const size = Math.max(1, Math.min(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      // Take top square frame for animated MC texture strips (water_still, lava_still, etc.)
+      ctx.imageSmoothingEnabled = false;
+      if (key.includes('leaves')) {
+        // Fill transparent alpha gaps in vanilla leaf textures like Minecraft Fast Graphics
+        ctx.fillStyle = '#2d4f22';
+        ctx.fillRect(0, 0, size, size);
+      }
+      ctx.drawImage(img, 0, 0, size, size, 0, 0, size, size);
+      const tex = new THREE.CanvasTexture(c);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
+      textureCache.set(key, tex);
+      resolve(true);
+    };
+    img.onerror = () => resolve(false);
+    img.src = `data:image/png;base64,${base64Png}`;
+  });
+}
+
+const LINEAR_TO_SRGB = new Uint8Array(256);
+for (let i = 0; i < 256; i += 1) {
+  const lin = i / 255;
+  const srgb = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+  LINEAR_TO_SRGB[i] = Math.max(0, Math.min(255, Math.round(srgb * 255)));
+}
+
+function computeSkyColors(timeOfDay, isRaining) {
+  const t = ((timeOfDay % 24000) + 24000) % 24000;
+  let skyHex;
+  let fogHex;
+  let sunIntensity;
+  let ambientIntensity;
+  if (t >= 13000 && t <= 22800) {
+    // Readable Minecraft night (Brightness: Bright) so terrain & trees stay visible to vision/OpenCV
+    skyHex = 0x16223b;
+    fogHex = 0x243454;
+    sunIntensity = 1.35;
+    ambientIntensity = 1.45;
+  } else if ((t >= 11800 && t < 13000) || t > 22800 || t < 800) {
+    skyHex = 0x6f89c2;
+    fogHex = 0xeba168;
+    sunIntensity = 2.2;
+    ambientIntensity = 1.85;
+  } else {
+    skyHex = 0x7cb6ff;
+    fogHex = 0xc2e0ff;
+    sunIntensity = 2.6;
+    ambientIntensity = 2.35;
+  }
+  if (isRaining) {
+    skyHex = 0x617288;
+    fogHex = 0x7d8ea3;
+    sunIntensity *= 0.72;
+  }
+  return { skyHex, fogHex, sunIntensity, ambientIntensity };
+}
+
+function makeNameBadgeSprite(label, isYsm) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 48;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = isYsm ? 'rgba(88, 28, 135, 0.78)' : 'rgba(15, 23, 42, 0.74)';
+  ctx.fillRect(4, 6, 248, 36);
+  ctx.strokeStyle = isYsm ? 'rgba(216, 180, 254, 0.9)' : 'rgba(148, 163, 184, 0.7)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(4, 6, 248, 36);
+  ctx.font = 'bold 20px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(label.slice(0, 20), 128, 25);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.5, 0.28, 1);
+  return { sprite, tex, mat };
+}
+
+function addEntityMesh(group, ent, disposables) {
+  const eg = new THREE.Group();
+  eg.position.set(ent.position.x, ent.position.y, ent.position.z);
+  eg.rotation.y = ent.yaw || 0;
+
+  const bodyCol = new THREE.Color(ent.bodyRgb[0] / 255, ent.bodyRgb[1] / 255, ent.bodyRgb[2] / 255);
+  const headCol = new THREE.Color(ent.headRgb[0] / 255, ent.headRgb[1] / 255, ent.headRgb[2] / 255);
+  const accentCol = new THREE.Color(ent.accentRgb[0] / 255, ent.accentRgb[1] / 255, ent.accentRgb[2] / 255);
+
+  const bodyMat = new THREE.MeshLambertMaterial({ color: bodyCol });
+  const headMat = new THREE.MeshLambertMaterial({ color: headCol });
+  const accentMat = new THREE.MeshLambertMaterial({ color: accentCol });
+  disposables.push(bodyMat, headMat, accentMat);
+
+  const addBox = (w, h, d, cx, cy, cz, mat) => {
+    const geo = new THREE.BoxGeometry(w, h, d);
+    disposables.push(geo);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(cx, cy, cz);
+    eg.add(mesh);
+  };
+
+  if (Array.isArray(ent.bedrockCubes) && ent.bedrockCubes.length > 0) {
+    for (const c of ent.bedrockCubes) {
+      const [ox, oy, oz] = c.origin;
+      const [sx, sy, sz] = c.size;
+      addBox(sx, sy, sz, ox + sx * 0.5, oy + sy * 0.5, oz + sz * 0.5, bodyMat);
+    }
+  } else if (ent.kind === 'player' || ent.kind === 'hostile' || ent.kind === 'other') {
+    const h = Math.max(0.8, ent.height || 1.8);
+    const s = h / 1.8;
+    // Legs
+    addBox(0.24 * s, 0.72 * s, 0.24 * s, -0.13 * s, 0.36 * s, 0, accentMat);
+    addBox(0.24 * s, 0.72 * s, 0.24 * s, 0.13 * s, 0.36 * s, 0, accentMat);
+    // Torso
+    addBox(0.5 * s, 0.68 * s, 0.26 * s, 0, 1.06 * s, 0, bodyMat);
+    // Arms
+    addBox(0.22 * s, 0.66 * s, 0.22 * s, -0.37 * s, 1.05 * s, 0, bodyMat);
+    addBox(0.22 * s, 0.66 * s, 0.22 * s, 0.37 * s, 1.05 * s, 0, bodyMat);
+    // Head
+    addBox(0.48 * s, 0.48 * s, 0.48 * s, 0, 1.62 * s, 0, headMat);
+    // Subtle dark eyes on front (-Z)
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x111827 });
+    disposables.push(eyeMat);
+    addBox(0.09 * s, 0.07 * s, 0.03 * s, -0.11 * s, 1.64 * s, -0.24 * s, eyeMat);
+    addBox(0.09 * s, 0.07 * s, 0.03 * s, 0.11 * s, 1.64 * s, -0.24 * s, eyeMat);
+  } else if (ent.kind === 'animal') {
+    const w = Math.max(0.4, ent.width || 0.8);
+    const h = Math.max(0.4, ent.height || 0.9);
+    // Body
+    addBox(w * 0.85, h * 0.45, w * 1.15, 0, h * 0.52, 0, bodyMat);
+    // Head
+    addBox(w * 0.55, h * 0.38, w * 0.55, 0, h * 0.68, -w * 0.72, headMat);
+    // 4 Legs
+    const legH = h * 0.32;
+    const legW = w * 0.2;
+    addBox(legW, legH, legW, -w * 0.28, legH * 0.5, -w * 0.35, accentMat);
+    addBox(legW, legH, legW, w * 0.28, legH * 0.5, -w * 0.35, accentMat);
+    addBox(legW, legH, legW, -w * 0.28, legH * 0.5, w * 0.35, accentMat);
+    addBox(legW, legH, legW, w * 0.28, legH * 0.5, w * 0.35, accentMat);
+  } else {
+    const w = Math.max(0.28, ent.width || 0.35);
+    addBox(w, w, w, 0, w * 0.75, 0, bodyMat);
+  }
+
+  group.add(eg);
+
+  // Add floating label badge (excluded from depth pass via sprite group)
+  if (ent.kind === 'player' || ent.ysmModelId) {
+    const badgeText = ent.ysmModelId ? `${ent.name} [${ent.ysmModelId}]` : ent.name;
+    const { sprite, tex, mat } = makeNameBadgeSprite(badgeText, Boolean(ent.ysmModelId));
+    sprite.position.set(ent.position.x, ent.position.y + Math.max(1.2, ent.height) + 0.42, ent.position.z);
+    sprite.scale.set(1.15, 0.22, 1);
+    disposables.push(tex, mat);
+    return sprite;
+  }
+  return null;
+}
+
+function buildDepthMaterial(cameraPos, maxDist) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uCameraPos: { value: new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z) },
+      uMaxDist: { value: maxDist },
+    },
+    vertexShader: `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uCameraPos;
+      uniform float uMaxDist;
+      varying vec3 vWorldPos;
+      void main() {
+        float dist = length(vWorldPos - uCameraPos);
+        float norm = clamp(dist / uMaxDist, 0.0, 1.0);
+        float v = floor(norm * 16777215.0 + 0.5);
+        float r = floor(v / 65536.0);
+        float g = floor(mod(v, 65536.0) / 256.0);
+        float b = mod(v, 256.0);
+        gl_FragColor = vec4(r / 255.0, g / 255.0, b / 255.0, 1.0);
+      }
+    `,
+    side: THREE.FrontSide,
+  });
+}
+
+function renderFrame(req) {
+  const t0 = performance.now();
+  const width = req.width;
+  const height = req.height;
+  const sceneData = req.scene;
+  const pose = sceneData.pose;
+  const maxDist = Math.max(16, (sceneData.maxDistance || 40) + 16);
+
+  ensureTargets(width, height);
+
+  const scene = new THREE.Scene();
+  const sky = computeSkyColors(sceneData.timeOfDay || 6000, Boolean(sceneData.isRaining));
+  scene.background = new THREE.Color(sky.skyHex);
+  if (!sceneData.disableFog) {
+    scene.fog = new THREE.Fog(sky.fogHex, Math.max(32, maxDist * 0.8), maxDist + 16);
+  }
+
+  const aspect = width / Math.max(1, height);
+  let camera;
+  if (pose.projection === 'orthographic') {
+    const halfH = Math.max(1, pose.orthoHalfHeight || 14);
+    const halfW = halfH * aspect;
+    camera = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 0.08, maxDist + 64);
+  } else {
+    camera = new THREE.PerspectiveCamera(pose.fov || 75, aspect, 0.08, maxDist + 64);
+  }
+  camera.position.set(pose.origin.x, pose.origin.y, pose.origin.z);
+  const cosP = Math.cos(pose.pitch);
+  const fx = -Math.sin(pose.yaw) * cosP;
+  const fy = Math.sin(pose.pitch);
+  const fz = -Math.cos(pose.yaw) * cosP;
+  if (pose.up && typeof pose.up.x === 'number') {
+    camera.up.set(pose.up.x, pose.up.y, pose.up.z);
+  } else {
+    camera.up.set(0, 1, 0);
+  }
+  camera.lookAt(pose.origin.x + fx, pose.origin.y + fy, pose.origin.z + fz);
+  camera.updateMatrixWorld(true);
+
+  const isStudio = Boolean(sceneData.studioLighting);
+  const hemi = new THREE.HemisphereLight(
+    0xf5f9ff,
+    isStudio ? 0xa3b1c6 : 0x6b778c,
+    isStudio ? 2.45 : sky.ambientIntensity,
+  );
+  scene.add(hemi);
+  const dirLight = new THREE.DirectionalLight(0xfffdf5, isStudio ? 1.55 : sky.sunIntensity);
+  dirLight.position.set(pose.origin.x + 35, pose.origin.y + 60, pose.origin.z + 25);
+  scene.add(dirLight);
+  const fillLight = new THREE.DirectionalLight(0xdbeafe, isStudio ? 0.65 : sky.sunIntensity * 0.32);
+  fillLight.position.set(pose.origin.x - 30, pose.origin.y + 20, pose.origin.z - 25);
+  scene.add(fillLight);
+
+  const opaqueGroup = new THREE.Group();
+  const translucentGroup = new THREE.Group();
+  const spriteGroup = new THREE.Group();
+  scene.add(opaqueGroup);
+  scene.add(translucentGroup);
+  scene.add(spriteGroup);
+
+  const disposables = [];
+
+  for (const batch of sceneData.batches || []) {
+    if (!batch.positions || batch.positions.length === 0) continue;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(batch.positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(batch.normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(batch.uvs, 2));
+
+    const tex = textureCache.get(batch.textureKey) || null;
+    const vertCount = batch.positions.length / 3;
+    const colors = new Float32Array(vertCount * 3);
+    const baseR = tex ? (batch.tintRgb ? batch.tintRgb[0] / 255 : 1) : batch.fallbackRgb[0] / 255;
+    const baseG = tex ? (batch.tintRgb ? batch.tintRgb[1] / 255 : 1) : batch.fallbackRgb[1] / 255;
+    const baseB = tex ? (batch.tintRgb ? batch.tintRgb[2] / 255 : 1) : batch.fallbackRgb[2] / 255;
+    const hasVertexRgb = Array.isArray(batch.vertexColors) && batch.vertexColors.length >= vertCount * 3;
+
+    for (let i = 0; i < vertCount; i += 1) {
+      if (hasVertexRgb) {
+        colors[i * 3] = Math.min(1, baseR * batch.vertexColors[i * 3]);
+        colors[i * 3 + 1] = Math.min(1, baseG * batch.vertexColors[i * 3 + 1]);
+        colors[i * 3 + 2] = Math.min(1, baseB * batch.vertexColors[i * 3 + 2]);
+      } else {
+        const shade = batch.shades[i] ?? 1.0;
+        colors[i * 3] = Math.min(1, baseR * shade);
+        colors[i * 3 + 1] = Math.min(1, baseG * shade);
+        colors[i * 3 + 2] = Math.min(1, baseB * shade);
+      }
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    disposables.push(geo);
+
+    const isCutout = Boolean(batch.alphaCutout) && !batch.translucent;
+    const matOpts = {
+      vertexColors: true,
+      map: tex,
+      transparent: Boolean(batch.translucent),
+      opacity: typeof batch.alpha === 'number' ? batch.alpha : 1.0,
+      alphaTest: isCutout ? 0.42 : (batch.doubleSided && batch.translucent ? 0.35 : 0),
+      side: batch.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+    };
+    const mat = batch.emissive
+      ? new THREE.MeshBasicMaterial(matOpts)
+      : new THREE.MeshLambertMaterial(matOpts);
+    disposables.push(mat);
+
+    const mesh = new THREE.Mesh(geo, mat);
+    if (batch.translucent && !isCutout) {
+      translucentGroup.add(mesh);
+    } else {
+      opaqueGroup.add(mesh);
+    }
+  }
+
+  for (const ent of sceneData.entities || []) {
+    const badge = addEntityMesh(opaqueGroup, ent, disposables);
+    if (badge) spriteGroup.add(badge);
+  }
+
+  // Pass 1: Lit Textured RGB
+  renderer.setRenderTarget(rgbTarget);
+  renderer.setClearColor(sky.skyHex, 1);
+  renderer.clear(true, true, false);
+  renderer.render(scene, camera);
+
+  const rawRgb = new Uint8Array(width * height * 4);
+  renderer.readRenderTargetPixels(rgbTarget, 0, 0, width, height, rawRgb);
+
+  // Pass 2: Exact 24-bit Linear World Distance Depth (blocks)
+  const depthMat = buildDepthMaterial(pose.origin, maxDist);
+  disposables.push(depthMat);
+  const prevBg = scene.background;
+  const prevFog = scene.fog;
+  scene.background = null;
+  scene.fog = null;
+  spriteGroup.visible = false;
+  scene.overrideMaterial = depthMat;
+
+  renderer.setRenderTarget(depthTarget);
+  renderer.setClearColor(0x000000, 0);
+  renderer.clear(true, true, false);
+  renderer.render(scene, camera);
+
+  const rawDepthRgba = new Uint8Array(width * height * 4);
+  renderer.readRenderTargetPixels(depthTarget, 0, 0, width, height, rawDepthRgba);
+
+  // Restore & cleanup per-frame GPU resources
+  scene.overrideMaterial = null;
+  scene.background = prevBg;
+  scene.fog = prevFog;
+  renderer.setRenderTarget(null);
+  for (const item of disposables) {
+    if (item && typeof item.dispose === 'function') item.dispose();
+  }
+
+  // Flip WebGL bottom-up rows to standard top-down sRGB RGBA + Float32 depth
+  const rgba = new Uint8Array(width * height * 4);
+  const depth = new Float32Array(width * height);
+  const rowBytes = width * 4;
+
+  for (let y = 0; y < height; y += 1) {
+    const srcY = height - 1 - y;
+    const srcRowByte = srcY * rowBytes;
+    const dstRowByte = y * rowBytes;
+    const dstPxRow = y * width;
+
+    for (let x = 0; x < width; x += 1) {
+      const so = srcRowByte + x * 4;
+      const doff = dstRowByte + x * 4;
+      // Convert WebGLRenderTarget linear RGB -> true sRGB display gamma
+      rgba[doff] = LINEAR_TO_SRGB[rawRgb[so]];
+      rgba[doff + 1] = LINEAR_TO_SRGB[rawRgb[so + 1]];
+      rgba[doff + 2] = LINEAR_TO_SRGB[rawRgb[so + 2]];
+      rgba[doff + 3] = 255;
+
+      const a = rawDepthRgba[so + 3];
+      if (a < 128) {
+        depth[dstPxRow + x] = Number.POSITIVE_INFINITY;
+      } else {
+        const code = rawDepthRgba[so] * 65536 + rawDepthRgba[so + 1] * 256 + rawDepthRgba[so + 2];
+        depth[dstPxRow + x] = (code / 16777215) * maxDist;
+      }
+    }
+  }
+
+  const centerDepth = depth[Math.floor(height / 2) * width + Math.floor(width / 2)];
+  return {
+    width,
+    height,
+    rgba,
+    depth,
+    renderMs: Math.round(performance.now() - t0),
+    centerDepthBlocks: Number.isFinite(centerDepth) ? Number(centerDepth.toFixed(2)) : null,
+  };
+}
+
+async function boot() {
+  try {
+    THREE = await import(threeUrl);
+    const canvas = document.getElementById('gl');
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      alpha: false,
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setPixelRatio(1);
+    ensureTargets(640, 360);
+
+    ipcRenderer.on('vision-upload-textures', async (_ev, msg) => {
+      try {
+        const map = msg.payload || {};
+        let loaded = 0;
+        const tasks = [];
+        for (const [k, b64] of Object.entries(map)) {
+          if (textureCache.has(k) || typeof b64 !== 'string' || b64.length === 0) continue;
+          tasks.push(loadTextureFromBase64(k, b64).then((ok) => { if (ok) loaded += 1; }));
+        }
+        await Promise.all(tasks);
+        ipcRenderer.send('vision-reply', { id: msg.id, ok: true, data: { loaded } });
+      } catch (err) {
+        ipcRenderer.send('vision-reply', {
+          id: msg.id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    ipcRenderer.on('vision-render', (_ev, msg) => {
+      try {
+        const data = renderFrame(msg.payload);
+        ipcRenderer.send('vision-reply', { id: msg.id, ok: true, data });
+      } catch (err) {
+        ipcRenderer.send('vision-reply', {
+          id: msg.id,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    ipcRenderer.send('vision-page-ready', { ok: true });
+  } catch (err) {
+    ipcRenderer.send('vision-page-ready', {
+      ok: false,
+      error: err instanceof Error ? err.stack || err.message : String(err),
+    });
+  }
+}
+
+boot();
+</script>
+</body>
+</html>

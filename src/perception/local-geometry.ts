@@ -105,6 +105,22 @@ const ARTIFICIAL_MARKER_KIND_MAP: Readonly<Record<string, { readonly kind: strin
   chest: { kind: 'chest', label: '箱子' },
   trapped_chest: { kind: 'chest', label: '陷阱箱' },
   barrel: { kind: 'chest', label: '木桶' },
+  ender_chest: { kind: 'chest', label: '末影箱' },
+  enchanting_table: { kind: 'utility', label: '附魔台' },
+  anvil: { kind: 'utility', label: '铁砧' },
+  chipped_anvil: { kind: 'utility', label: '铁砧' },
+  damaged_anvil: { kind: 'utility', label: '铁砧' },
+  brewing_stand: { kind: 'utility', label: '酿造台' },
+  smithing_table: { kind: 'utility', label: '锻造台' },
+  stonecutter: { kind: 'utility', label: '切石机' },
+  grindstone: { kind: 'utility', label: '砂轮' },
+  loom: { kind: 'utility', label: '织布机' },
+  cartography_table: { kind: 'utility', label: '制图台' },
+  lectern: { kind: 'utility', label: '讲台' },
+  bell: { kind: 'utility', label: '村钟' },
+  beacon: { kind: 'utility', label: '信标' },
+  respawn_anchor: { kind: 'utility', label: '重生锚' },
+  nether_portal: { kind: 'portal', label: '下界传送门' },
 };
 
 const COMPASS_DIRECTIONS: readonly {
@@ -171,12 +187,20 @@ export interface LocalMarkerHit {
   readonly waterlogged?: boolean;
   readonly chestType?: string;
   readonly chestBlockedTop?: boolean;
+  readonly bedHeadFacingOutward?: boolean;
   readonly signText?: string;
   readonly signTextUntrusted?: true;
   readonly lavaKind?: 'source' | 'flowing' | 'falling' | 'unknown';
   readonly snowLayers?: number;
   readonly composterLevel?: number;
   readonly honeyLevel?: number;
+}
+
+export interface LocalResourceOreVein {
+  readonly position: BlockPos;
+  readonly distance: number;
+  readonly directionCn: string;
+  readonly visibleCount: number;
 }
 
 export interface LocalResourceHit {
@@ -186,6 +210,7 @@ export interface LocalResourceHit {
   readonly directionCn: string;
   readonly position: BlockPos | null;
   readonly visibleCount?: number;
+  readonly otherVeins?: readonly LocalResourceOreVein[];
 }
 
 export interface LocalBlockHit {
@@ -215,6 +240,7 @@ export interface LocalBlockHit {
   readonly waterlogged?: boolean;
   readonly chestType?: string;
   readonly chestBlockedTop?: boolean;
+  readonly bedHeadFacingOutward?: boolean;
   readonly signText?: string;
   readonly signTextUntrusted?: true;
   readonly lavaKind?: 'source' | 'flowing' | 'falling' | 'unknown';
@@ -325,6 +351,33 @@ export interface LocalSpatialGrid {
   readonly labeledCeilingLayer?: readonly string[];
 }
 
+export interface LocalFenceEnclosureGate {
+  readonly position: BlockPos;
+  readonly open: boolean;
+}
+
+export interface LocalFenceEnclosureLivestock {
+  readonly species: string;
+  readonly labelCn: string;
+  readonly count: number;
+}
+
+export interface LocalFenceEnclosureSummary {
+  readonly outerBounds: { readonly min: BlockPos; readonly max: BlockPos };
+  readonly center: BlockPos;
+  readonly innerWidth: number;
+  readonly innerDepth: number;
+  readonly interiorTiles: number;
+  readonly distance: number;
+  readonly directionCn: string;
+  readonly botInside: boolean;
+  readonly gates: readonly LocalFenceEnclosureGate[];
+  readonly livestock: readonly LocalFenceEnclosureLivestock[];
+  readonly livestockTotal: number;
+  readonly fenceBlockCount: number;
+  readonly selfBuiltRatio: number;
+}
+
 export interface LocalGeometrySnapshot {
   readonly known: boolean;
   readonly effectiveRadius: number;
@@ -335,15 +388,19 @@ export interface LocalGeometrySnapshot {
   readonly localGrid?: LocalSpatialGrid;
   readonly artificialMarkers: readonly LocalMarkerHit[];
   readonly nearbyResources: readonly LocalResourceHit[];
+  readonly distantOres?: readonly LocalResourceHit[];
   readonly visibleBlocks: readonly LocalBlockHit[];
   readonly farmSummary?: LocalFarmSummary;
   readonly waterSummary?: LocalWaterSummary;
+  readonly fenceEnclosures?: readonly LocalFenceEnclosureSummary[];
   readonly darkSpots?: { readonly count: number; readonly nearestPos: BlockPos | null };
 }
 
 export interface PerceptionMapEntity {
   readonly bucket: string;
   readonly displayName: string;
+  readonly rawName?: string | null;
+  readonly name?: string;
   readonly position: BodyPosition | null;
   readonly distance: number | null;
   readonly dy: number | null;
@@ -607,10 +664,15 @@ function readBiomeNameFromBlock(
   return null;
 }
 
+export interface SafeReadBlockOptions {
+  readonly includeBiome?: boolean;
+}
+
 /** 纯内存安全读取单个方块坐标（未加载或异常返回 `null`）。 */
 export function safeReadBlockAt(
   bot: BotLike | McBotLike | null | undefined,
   pos: BlockPos,
+  options?: SafeReadBlockOptions,
 ): RawBlockSample | null {
   if (bot === null || bot === undefined || typeof bot !== 'object') return null;
   const blockAtRaw = Reflect.get(bot as object, 'blockAt');
@@ -631,13 +693,14 @@ export function safeReadBlockAt(
   const boundingBox = typeof bbRaw === 'string' ? bbRaw : null;
   const lightRaw = Reflect.get(blk as object, 'light');
   const skyLightRaw = Reflect.get(blk as object, 'skyLight');
+  const includeBiome = options?.includeBiome !== false;
   return {
     name,
     boundingBox,
     light: typeof lightRaw === 'number' && Number.isFinite(lightRaw) ? Math.floor(lightRaw) : null,
     skyLight:
       typeof skyLightRaw === 'number' && Number.isFinite(skyLightRaw) ? Math.floor(skyLightRaw) : null,
-    biomeName: readBiomeNameFromBlock(blk, bot, pos),
+    biomeName: includeBiome ? readBiomeNameFromBlock(blk, bot, pos) : null,
     raw: blk,
   };
 }
@@ -670,6 +733,70 @@ function formatBarrierSuffix(name: string | null): string {
   const n = normalizeMcBlockName(name);
   if (n.endsWith('_stairs')) return '(楼梯)';
   if (n.endsWith('_slab')) return '(半砖)';
+  if (n === 'glass' || n === 'glass_pane' || n === 'tinted_glass' || n.endsWith('_glass') || n.endsWith('_glass_pane')) {
+    return '(玻璃)';
+  }
+  if (
+    n.endsWith('_planks') ||
+    n.endsWith('_log') ||
+    n.endsWith('_wood') ||
+    n.endsWith('_stem') ||
+    n.endsWith('_hyphae') ||
+    n === 'bamboo_block' ||
+    n === 'bamboo_mosaic'
+  ) {
+    return '(木)';
+  }
+  if (n.endsWith('_leaves') || n === 'azalea' || n === 'flowering_azalea') {
+    return '(树叶)';
+  }
+  if (
+    n === 'bricks' ||
+    n.endsWith('_bricks') ||
+    n === 'terracotta' ||
+    n.endsWith('_terracotta') ||
+    n.endsWith('_concrete') ||
+    n.endsWith('_wool')
+  ) {
+    return '(建筑墙)';
+  }
+  if (
+    n === 'stone' ||
+    n === 'cobblestone' ||
+    n === 'mossy_cobblestone' ||
+    n === 'deepslate' ||
+    n === 'cobbled_deepslate' ||
+    n === 'andesite' ||
+    n === 'diorite' ||
+    n === 'granite' ||
+    n === 'tuff' ||
+    n === 'basalt' ||
+    n === 'blackstone' ||
+    n === 'netherrack' ||
+    n === 'end_stone' ||
+    n === 'sandstone' ||
+    n === 'red_sandstone' ||
+    n === 'obsidian' ||
+    n === 'bedrock'
+  ) {
+    return '(石)';
+  }
+  if (
+    n === 'dirt' ||
+    n === 'grass_block' ||
+    n === 'podzol' ||
+    n === 'mycelium' ||
+    n === 'coarse_dirt' ||
+    n === 'rooted_dirt' ||
+    n === 'mud' ||
+    n === 'sand' ||
+    n === 'red_sand' ||
+    n === 'gravel' ||
+    n === 'clay' ||
+    n === 'snow_block'
+  ) {
+    return '(土/沙)';
+  }
   return '';
 }
 
@@ -694,6 +821,7 @@ function extractRichBlockState(
   bot: BotLike | McBotLike,
   pos: BlockPos,
   sample: RawBlockSample,
+  readBlock?: CachedBlockReader,
 ): {
   readonly facing?: string;
   readonly axis?: string;
@@ -705,6 +833,7 @@ function extractRichBlockState(
   readonly waterlogged?: boolean;
   readonly chestType?: string;
   readonly chestBlockedTop?: boolean;
+  readonly bedHeadFacingOutward?: boolean;
   readonly signText?: string;
   readonly signTextUntrusted?: true;
   readonly lavaKind?: 'source' | 'flowing' | 'falling' | 'unknown';
@@ -719,7 +848,7 @@ function extractRichBlockState(
   };
   const facing = readStrProp('facing');
   const axis = readStrProp('axis');
-  const half = readStrProp('half') ?? readStrProp('type');
+  const half = readStrProp('half') ?? readStrProp('part') ?? readStrProp('type');
   const open = props ? parseBoolBlockProp(props['open']) : null;
   const lit = props ? parseBoolBlockProp(props['lit']) : null;
   const powered = props ? parseBoolBlockProp(props['powered']) : null;
@@ -729,7 +858,9 @@ function extractRichBlockState(
   const chestType = isChest ? readStrProp('type') : undefined;
   let chestBlockedTop = false;
   if (isChest) {
-    const above = safeReadBlockAt(bot, { x: pos.x, y: pos.y + 1, z: pos.z });
+    const above = readBlock
+      ? readBlock(pos.x, pos.y + 1, pos.z)
+      : safeReadBlockAt(bot, { x: pos.x, y: pos.y + 1, z: pos.z }, { includeBiome: false });
     if (
       above !== null &&
       isOpaqueVisualOccluder(above) &&
@@ -737,6 +868,34 @@ function extractRichBlockState(
       above.name !== 'trapped_chest'
     ) {
       chestBlockedTop = true;
+    }
+  }
+  let bedHeadFacingOutward = false;
+  if (
+    isBedBlockName(sample.name) &&
+    half !== 'head' &&
+    (facing === 'north' || facing === 'south' || facing === 'east' || facing === 'west')
+  ) {
+    const dx = facing === 'east' ? 1 : facing === 'west' ? -1 : 0;
+    const dz = facing === 'south' ? 1 : facing === 'north' ? -1 : 0;
+    const readAt = (x: number, y: number, z: number): RawBlockSample | null =>
+      readBlock ? readBlock(x, y, z) : safeReadBlockAt(bot, { x, y, z }, { includeBiome: false });
+    const isTallWall = (x: number, y: number, z: number): boolean => {
+      const lo = readAt(x, y, z);
+      const hi = readAt(x, y + 1, z);
+      return (
+        lo !== null &&
+        hi !== null &&
+        isOpaqueVisualOccluder(lo) &&
+        !isBedBlockName(lo.name) &&
+        (isOpaqueVisualOccluder(hi) || hi.name.includes('glass')) &&
+        !isBedBlockName(hi.name)
+      );
+    };
+    const footBackedByWall = isTallWall(pos.x - dx, pos.y, pos.z - dz);
+    const headBackedByWall = isTallWall(pos.x + dx * 2, pos.y, pos.z + dz * 2);
+    if (footBackedByWall && !headBackedByWall) {
+      bedHeadFacingOutward = true;
     }
   }
   const signText = readSignBlockText(sample.raw);
@@ -759,6 +918,7 @@ function extractRichBlockState(
     ...(waterlogged ? { waterlogged: true } : {}),
     ...(chestType !== undefined ? { chestType } : {}),
     ...(chestBlockedTop ? { chestBlockedTop: true } : {}),
+    ...(bedHeadFacingOutward ? { bedHeadFacingOutward: true } : {}),
     ...(signText !== null ? { signText, signTextUntrusted: true as const } : {}),
     ...(lavaKind !== null ? { lavaKind } : {}),
     ...(snowLayers !== null ? { snowLayers } : {}),
@@ -773,17 +933,17 @@ function isPortalSample(sample: RawBlockSample | null): boolean {
 }
 
 function measureWallClearHeight(
-  bot: BotLike | McBotLike,
+  readBlock: CachedBlockReader,
   x: number,
   cy: number,
   z: number,
 ): number {
-  const atFeet = safeReadBlockAt(bot, { x, y: cy, z });
+  const atFeet = readBlock(x, cy, z);
   if (isFenceOrWallTallName(atFeet?.name)) return 2;
   for (let dy = 1; dy <= 8; dy += 1) {
-    const floor = safeReadBlockAt(bot, { x, y: cy + dy - 1, z });
-    const f = safeReadBlockAt(bot, { x, y: cy + dy, z });
-    const h = safeReadBlockAt(bot, { x, y: cy + dy + 1, z });
+    const floor = readBlock(x, cy + dy - 1, z);
+    const f = readBlock(x, cy + dy, z);
+    const h = readBlock(x, cy + dy + 1, z);
     if (isSolidSupportBlock(floor) && isPassableWalkBlock(f) && isPassableWalkBlock(h)) {
       return dy;
     }
@@ -792,7 +952,7 @@ function measureWallClearHeight(
 }
 
 function traceWalkClearanceAhead(
-  bot: BotLike | McBotLike,
+  readBlock: CachedBlockReader,
   cx: number,
   cy: number,
   cz: number,
@@ -803,6 +963,7 @@ function traceWalkClearanceAhead(
   readonly clearanceAhead: number;
   readonly endHeightDelta: number;
   readonly stopKind: 'open' | 'wall' | 'drop_off' | 'fluid' | 'door' | 'unknown';
+  readonly stopFluidKind?: 'water' | 'lava';
   readonly aheadHeightDelta?: number;
 } {
   let stepY = initialDy;
@@ -816,12 +977,12 @@ function traceWalkClearanceAhead(
     for (const ndy of [0, 1, -1] as const) {
       const ny = cy + stepY + ndy;
       if (ndy === 1) {
-        const prevCeil = safeReadBlockAt(bot, { x: prevX, y: cy + stepY + 2, z: prevZ });
+        const prevCeil = readBlock(prevX, cy + stepY + 2, prevZ);
         if (!isPassableWalkBlock(prevCeil)) continue;
       }
-      const f = safeReadBlockAt(bot, { x: sx, y: ny, z: sz });
-      const h = safeReadBlockAt(bot, { x: sx, y: ny + 1, z: sz });
-      const b = safeReadBlockAt(bot, { x: sx, y: ny - 1, z: sz });
+      const f = readBlock(sx, ny, sz);
+      const h = readBlock(sx, ny + 1, sz);
+      const b = readBlock(sx, ny - 1, sz);
       if (
         !(ndy === 1 && isFenceOrWallTallName(b?.name)) &&
         !isWalkHazardSample(f) &&
@@ -837,20 +998,23 @@ function traceWalkClearanceAhead(
       }
     }
     if (!advanced) {
-      const f = safeReadBlockAt(bot, { x: sx, y: cy + stepY, z: sz });
-      const h = safeReadBlockAt(bot, { x: sx, y: cy + stepY + 1, z: sz });
-      const b = safeReadBlockAt(bot, { x: sx, y: cy + stepY - 1, z: sz });
+      const f = readBlock(sx, cy + stepY, sz);
+      const h = readBlock(sx, cy + stepY + 1, sz);
+      const b = readBlock(sx, cy + stepY - 1, sz);
       if (f === null && h === null && b === null) {
         return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'unknown' };
       }
       if (isPortalSample(f) || isPortalSample(h)) {
         return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'door' };
       }
-      if (isFluidBlockName(f?.name) || isFluidBlockName(b?.name)) {
-        return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'fluid' };
+      if (isLavaBlockName(f?.name) || isLavaBlockName(b?.name)) {
+        return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'fluid', stopFluidKind: 'lava' };
+      }
+      if (isWaterBlockName(f?.name) || isWaterBlockName(b?.name)) {
+        return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'fluid', stopFluidKind: 'water' };
       }
       if (isSolidSupportBlock(f) || isSolidSupportBlock(h)) {
-        const wallH = measureWallClearHeight(bot, sx, cy + stepY, sz);
+        const wallH = measureWallClearHeight(readBlock, sx, cy + stepY, sz);
         return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'wall', aheadHeightDelta: wallH };
       }
       return { clearanceAhead: cleared, endHeightDelta: stepY, stopKind: 'drop_off' };
@@ -860,22 +1024,22 @@ function traceWalkClearanceAhead(
 }
 
 function probeEightDirFootings(
-  bot: BotLike | McBotLike,
+  readBlock: CachedBlockReader,
   cx: number,
   cy: number,
   cz: number,
 ): readonly DirectionFootingSummary[] {
   const dirs = COMPASS_DIRECTIONS.filter((d) => d.octant !== -4);
-  const selfOverhead = safeReadBlockAt(bot, { x: cx, y: cy + 2, z: cz });
+  const selfOverhead = readBlock(cx, cy + 2, cz);
   const results: DirectionFootingSummary[] = [];
 
   for (const dir of dirs) {
     const nx = cx + dir.dx;
     const nz = cz + dir.dz;
     const axisHint = dir.axisHint;
-    const feet = safeReadBlockAt(bot, { x: nx, y: cy, z: nz });
-    const head = safeReadBlockAt(bot, { x: nx, y: cy + 1, z: nz });
-    const below = safeReadBlockAt(bot, { x: nx, y: cy - 1, z: nz });
+    const feet = readBlock(nx, cy, nz);
+    const head = readBlock(nx, cy + 1, nz);
+    const below = readBlock(nx, cy - 1, nz);
 
     if (feet === null && head === null && below === null) {
       results.push({
@@ -894,18 +1058,18 @@ function probeEightDirFootings(
 
     // Diagonal squeeze guard: if both orthogonal shoulders are solid walls, diagonal is blocked
     if (dir.dx !== 0 && dir.dz !== 0) {
-      const c1f = safeReadBlockAt(bot, { x: cx + dir.dx, y: cy, z: cz });
-      const c1h = safeReadBlockAt(bot, { x: cx + dir.dx, y: cy + 1, z: cz });
-      const c2f = safeReadBlockAt(bot, { x: cx, y: cy, z: cz + dir.dz });
-      const c2h = safeReadBlockAt(bot, { x: cx, y: cy + 1, z: cz + dir.dz });
+      const c1f = readBlock(cx + dir.dx, cy, cz);
+      const c1h = readBlock(cx + dir.dx, cy + 1, cz);
+      const c2f = readBlock(cx, cy, cz + dir.dz);
+      const c2h = readBlock(cx, cy + 1, cz + dir.dz);
       const c1Blocked = (isSolidSupportBlock(c1f) || isSolidSupportBlock(c1h)) && !isPortalSample(c1f) && !isPortalSample(c1h);
       const c2Blocked = (isSolidSupportBlock(c2f) || isSolidSupportBlock(c2h)) && !isPortalSample(c2f) && !isPortalSample(c2h);
       if (c1Blocked && c2Blocked) {
         const wallH = Math.max(
-          measureWallClearHeight(bot, nx, cy, nz),
+          measureWallClearHeight(readBlock, nx, cy, nz),
           Math.min(
-            measureWallClearHeight(bot, cx + dir.dx, cy, cz),
-            measureWallClearHeight(bot, cx, cy, cz + dir.dz),
+            measureWallClearHeight(readBlock, cx + dir.dx, cy, cz),
+            measureWallClearHeight(readBlock, cx, cy, cz + dir.dz),
           ),
         );
         const bar =
@@ -990,15 +1154,21 @@ function probeEightDirFootings(
     }
 
     if (isPassableWalkBlock(feet) && isPassableWalkBlock(head) && isSolidSupportBlock(below)) {
-      const trace = traceWalkClearanceAhead(bot, cx, cy, cz, dir.dx, dir.dz, 0);
+      const trace = traceWalkClearanceAhead(readBlock, cx, cy, cz, dir.dx, dir.dz, 0);
       const flatLabel =
         trace.stopKind === 'wall' && trace.aheadHeightDelta !== undefined
           ? `${trace.clearanceAhead}格后壁+${trace.aheadHeightDelta}`
-          : trace.endHeightDelta >= 2
-            ? `平→上坡+${trace.endHeightDelta}`
-            : trace.endHeightDelta <= -2
-              ? `平→下坡${trace.endHeightDelta}`
-              : '平通';
+          : trace.stopKind === 'drop_off'
+            ? `${trace.clearanceAhead}格后陡降`
+            : trace.stopKind === 'fluid'
+              ? `${trace.clearanceAhead}格后见${trace.stopFluidKind === 'lava' ? '岩浆' : '水'}`
+              : trace.stopKind === 'door'
+                ? `${trace.clearanceAhead}格后见门`
+                : trace.endHeightDelta >= 2
+                  ? `平→上坡+${trace.endHeightDelta}`
+                  : trace.endHeightDelta <= -2
+                    ? `平→下坡${trace.endHeightDelta}`
+                    : '平通';
       results.push({
         directionCn: dir.shortCn,
         axisHint,
@@ -1031,7 +1201,7 @@ function probeEightDirFootings(
       continue;
     }
 
-    const up2 = safeReadBlockAt(bot, { x: nx, y: cy + 2, z: nz });
+    const up2 = readBlock(nx, cy + 2, nz);
     if (
       isSolidSupportBlock(feet) &&
       !isFenceOrWallTallName(feet?.name) &&
@@ -1040,13 +1210,19 @@ function probeEightDirFootings(
       isPassableWalkBlock(up2) &&
       isPassableWalkBlock(selfOverhead)
     ) {
-      const trace = traceWalkClearanceAhead(bot, cx, cy, cz, dir.dx, dir.dz, 1);
+      const trace = traceWalkClearanceAhead(readBlock, cx, cy, cz, dir.dx, dir.dz, 1);
       const stepUpLabel =
         trace.stopKind === 'wall' && trace.aheadHeightDelta !== undefined
           ? `${trace.clearanceAhead > 1 ? `上1走${trace.clearanceAhead}格后壁` : '上1后壁'}+${trace.aheadHeightDelta}`
-          : trace.endHeightDelta >= 2
-            ? `上阶+1→上坡+${trace.endHeightDelta}`
-            : '上阶+1';
+          : trace.stopKind === 'drop_off'
+            ? `上1走${trace.clearanceAhead}格后陡降`
+            : trace.stopKind === 'fluid'
+              ? `上1走${trace.clearanceAhead}格后见${trace.stopFluidKind === 'lava' ? '岩浆' : '水'}`
+              : trace.stopKind === 'door'
+                ? `上1走${trace.clearanceAhead}格后见门`
+                : trace.endHeightDelta >= 2
+                  ? `上阶+1→上坡+${trace.endHeightDelta}`
+                  : '上阶+1';
       results.push({
         directionCn: dir.shortCn,
         axisHint,
@@ -1085,20 +1261,26 @@ function probeEightDirFootings(
       continue;
     }
 
-    const down2 = safeReadBlockAt(bot, { x: nx, y: cy - 2, z: nz });
+    const down2 = readBlock(nx, cy - 2, nz);
     if (
       isPassableWalkBlock(feet) &&
       isPassableWalkBlock(head) &&
       isPassableWalkBlock(below) &&
       isSolidSupportBlock(down2)
     ) {
-      const trace = traceWalkClearanceAhead(bot, cx, cy, cz, dir.dx, dir.dz, -1);
+      const trace = traceWalkClearanceAhead(readBlock, cx, cy, cz, dir.dx, dir.dz, -1);
       const stepDownLabel =
         trace.stopKind === 'wall' && trace.aheadHeightDelta !== undefined
           ? `${trace.clearanceAhead > 1 ? `下1走${trace.clearanceAhead}格后壁` : '下1后壁'}+${trace.aheadHeightDelta}`
-          : trace.endHeightDelta <= -2
-            ? `下阶-1→下坡${trace.endHeightDelta}`
-            : '下阶-1';
+          : trace.stopKind === 'drop_off'
+            ? `下1走${trace.clearanceAhead}格后陡降`
+            : trace.stopKind === 'fluid'
+              ? `下1走${trace.clearanceAhead}格后见${trace.stopFluidKind === 'lava' ? '岩浆' : '水'}`
+              : trace.stopKind === 'door'
+                ? `下1走${trace.clearanceAhead}格后见门`
+                : trace.endHeightDelta <= -2
+                  ? `下阶-1→下坡${trace.endHeightDelta}`
+                  : '下阶-1';
       results.push({
         directionCn: dir.shortCn,
         axisHint,
@@ -1132,7 +1314,7 @@ function probeEightDirFootings(
     }
 
     if (isSolidSupportBlock(feet) || isSolidSupportBlock(head)) {
-      const wallH = measureWallClearHeight(bot, nx, cy, nz);
+      const wallH = measureWallClearHeight(readBlock, nx, cy, nz);
       const bar =
         (isSolidSupportBlock(feet) ? feet?.name : null) ??
         (isSolidSupportBlock(head) ? head?.name : null) ??
@@ -1154,7 +1336,7 @@ function probeEightDirFootings(
     // Deep drop-off scan (-2..-8)
     let dropDepth = 8;
     for (let dy = -3; dy >= -9; dy -= 1) {
-      const floor = safeReadBlockAt(bot, { x: nx, y: cy + dy, z: nz });
+      const floor = readBlock(nx, cy + dy, nz);
       if (isSolidSupportBlock(floor) || isFluidBlockName(floor?.name)) {
         dropDepth = -(dy + 1);
         break;
@@ -1177,14 +1359,14 @@ function probeEightDirFootings(
 }
 
 function probePitTopology(
-  bot: BotLike | McBotLike,
+  readBlock: CachedBlockReader,
   cx: number,
   cy: number,
   cz: number,
   overhead: LocalOverheadInfo,
 ): PitTopologySummary | null {
-  const selfFeet = safeReadBlockAt(bot, { x: cx, y: cy, z: cz });
-  const selfBelow = safeReadBlockAt(bot, { x: cx, y: cy - 1, z: cz });
+  const selfFeet = readBlock(cx, cy, cz);
+  const selfBelow = readBlock(cx, cy - 1, cz);
   if (selfFeet === null && selfBelow === null) return null;
 
   const hasOpenSkyOrigin = overhead.status === 'open_sky';
@@ -1226,12 +1408,12 @@ function probePitTopology(
     qIdx += 1;
 
     // 纵向攀爬（梯子/藤蔓/脚手架/洞穴藤蔓）纳入脱困路径
-    const curFeet = safeReadBlockAt(bot, { x: cur.x, y: cur.y, z: cur.z });
-    const curHead = safeReadBlockAt(bot, { x: cur.x, y: cur.y + 1, z: cur.z });
+    const curFeet = readBlock(cur.x, cur.y, cur.z);
+    const curHead = readBlock(cur.x, cur.y + 1, cur.z);
     if (isClimbableBlockName(curFeet?.name) || isClimbableBlockName(curHead?.name)) {
       const climbY = cur.y + 1;
       if (Math.abs(climbY - cy) <= 6) {
-        const up2 = safeReadBlockAt(bot, { x: cur.x, y: climbY + 1, z: cur.z });
+        const up2 = readBlock(cur.x, climbY + 1, cur.z);
         if (isPassableWalkBlock(up2)) {
           const ck = `${cur.x},${climbY},${cur.z}`;
           if (!visited.has(ck)) {
@@ -1246,27 +1428,36 @@ function probePitTopology(
       const nx = cur.x + dx;
       const nz = cur.z + dz;
 
-      const f0 = safeReadBlockAt(bot, { x: nx, y: cur.y, z: nz });
-      const h0 = safeReadBlockAt(bot, { x: nx, y: cur.y + 1, z: nz });
+      const f0 = readBlock(nx, cur.y, nz);
+      const h0 = readBlock(nx, cur.y + 1, nz);
       if (isPortalSample(f0) || isPortalSample(h0)) {
         sawDoor = true;
         break;
       }
 
-      for (const stepDy of [0, 1, -1] as const) {
+      for (const stepDy of [0, 1, -1, -2] as const) {
         const ny = cur.y + stepDy;
         if (Math.abs(ny - cy) > 6) continue;
         if (stepDy === 1) {
-          const curUp2 = safeReadBlockAt(bot, { x: cur.x, y: cur.y + 2, z: cur.z });
+          const curUp2 = readBlock(cur.x, cur.y + 2, cur.z);
           if (!isPassableWalkBlock(curUp2)) continue;
         } else if (stepDy === -1) {
           // 下走台阶时同样要求目的地头顶上方(cur.y+1)净空，防矮顶误判
-          const nextCurHead = safeReadBlockAt(bot, { x: nx, y: cur.y + 1, z: nz });
+          const nextCurHead = readBlock(nx, cur.y + 1, nz);
           if (!isPassableWalkBlock(nextCurHead)) continue;
+        } else if (stepDy === -2) {
+          // 2 格无摔伤落差下坡通行：途经纵列必须全净空，防穿顶或踩进矮缝
+          if (
+            !isPassableWalkBlock(readBlock(nx, cur.y + 1, nz)) ||
+            !isPassableWalkBlock(readBlock(nx, cur.y, nz)) ||
+            !isPassableWalkBlock(readBlock(nx, cur.y - 1, nz))
+          ) {
+            continue;
+          }
         }
-        const nf = safeReadBlockAt(bot, { x: nx, y: ny, z: nz });
-        const nh = safeReadBlockAt(bot, { x: nx, y: ny + 1, z: nz });
-        const nb = safeReadBlockAt(bot, { x: nx, y: ny - 1, z: nz });
+        const nf = readBlock(nx, ny, nz);
+        const nh = readBlock(nx, ny + 1, nz);
+        const nb = readBlock(nx, ny - 1, nz);
         if (
           (stepDy === 1 && isFenceOrWallTallName(nb?.name)) ||
           isWalkHazardSample(nf) ||
@@ -1283,16 +1474,16 @@ function probePitTopology(
           break;
         }
         if (ny >= cy + 4) {
-          const highOh = probeOverhead(bot, nx, ny, nz);
+          const highOh = probeOverhead(readBlock, nx, ny, nz);
           if (highOh.status === 'open_sky') {
             let outwardSteps = 0;
             for (const [odx, odz] of cardinals) {
               const ox = nx + odx;
               const oz = nz + odz;
               if (Math.hypot(ox - cx, oz - cz) < distHoriz) continue;
-              const of = safeReadBlockAt(bot, { x: ox, y: ny, z: oz });
-              const oh = safeReadBlockAt(bot, { x: ox, y: ny + 1, z: oz });
-              const ob = safeReadBlockAt(bot, { x: ox, y: ny - 1, z: oz });
+              const of = readBlock(ox, ny, oz);
+              const oh = readBlock(ox, ny + 1, oz);
+              const ob = readBlock(ox, ny - 1, oz);
               if (isPassableWalkBlock(of) && isPassableWalkBlock(oh) && isSolidSupportBlock(ob)) {
                 outwardSteps += 1;
               }
@@ -1344,6 +1535,7 @@ function probePitTopology(
   let lowestExitDist = Number.POSITIVE_INFINITY;
   let wallEdges = 0;
   let dropEdges = 0;
+  let openSkyDropEdges = 0;
   let minDropDepth = Number.POSITIVE_INFINITY;
   let maxDropDepth = 0;
   let safestDropDirCn: string | null = null;
@@ -1351,12 +1543,14 @@ function probePitTopology(
   let safestDropIsWater = false;
   let hasWaterLanding = false;
   const checkedPerimeterCols = new Set<string>();
+  const isNonLeafSolid = (s: RawBlockSample | null): boolean =>
+    isSolidSupportBlock(s) && !isLeafBlockName(s?.name);
 
   for (const tile of visited.values()) {
     if (!(tile.x === cx && tile.y === cy && tile.z === cz)) {
       const tileDist = Math.hypot(tile.x - cx, tile.z - cz);
       if (tileDist < bestSkyDist) {
-        const oh = probeOverhead(bot, tile.x, tile.y, tile.z);
+        const oh = probeOverhead(readBlock, tile.x, tile.y, tile.z);
         if (oh.status === 'open_sky') {
           hasOpenSkyColumn = true;
           bestSkyDist = tileDist;
@@ -1372,18 +1566,18 @@ function probePitTopology(
       if (visitedCols.has(colKey) || checkedPerimeterCols.has(colKey)) continue;
       checkedPerimeterCols.add(colKey);
 
-      const wf = safeReadBlockAt(bot, { x: rx, y: tile.y, z: rz });
-      const wh = safeReadBlockAt(bot, { x: rx, y: tile.y + 1, z: rz });
-      if (!isSolidSupportBlock(wf) && !isSolidSupportBlock(wh)) {
+      const wf = readBlock(rx, tile.y, rz);
+      const wh = readBlock(rx, tile.y + 1, rz);
+      if (!isNonLeafSolid(wf) && !isNonLeafSolid(wh)) {
         if (isPassableWalkBlock(wf) && isPassableWalkBlock(wh)) {
-          const drop1Floor = safeReadBlockAt(bot, { x: rx, y: tile.y - 1, z: rz });
-          const drop2Floor = safeReadBlockAt(bot, { x: rx, y: tile.y - 2, z: rz });
+          const drop1Floor = readBlock(rx, tile.y - 1, rz);
+          const drop2Floor = readBlock(rx, tile.y - 2, rz);
           if (!isSolidSupportBlock(drop1Floor) && !isSolidSupportBlock(drop2Floor)) {
             let foundDepth: number | null = null;
             let foundWater = false;
             let foundLava = false;
             for (let k = 2; k <= 12; k += 1) {
-              const probe = safeReadBlockAt(bot, { x: rx, y: tile.y - k, z: rz });
+              const probe = readBlock(rx, tile.y - k, rz);
               if (probe === null) break;
               if (isLavaBlockName(probe.name)) {
                 foundLava = true;
@@ -1401,6 +1595,9 @@ function probePitTopology(
             }
             if (!foundLava) {
               dropEdges += 1;
+              if (probeOverhead(readBlock, rx, tile.y, rz).status === 'open_sky') {
+                openSkyDropEdges += 1;
+              }
               const effDepth = foundDepth ?? 12;
               if (effDepth < minDropDepth) minDropDepth = effDepth;
               if (effDepth > maxDropDepth) maxDropDepth = effDepth;
@@ -1428,9 +1625,9 @@ function probePitTopology(
 
       let rimY: number | null = null;
       for (let ry = tile.y + 2; ry <= cy + 10; ry += 1) {
-        const floor = safeReadBlockAt(bot, { x: rx, y: ry - 1, z: rz });
-        const f = safeReadBlockAt(bot, { x: rx, y: ry, z: rz });
-        const h = safeReadBlockAt(bot, { x: rx, y: ry + 1, z: rz });
+        const floor = readBlock(rx, ry - 1, rz);
+        const f = readBlock(rx, ry, rz);
+        const h = readBlock(rx, ry + 1, rz);
         if (isSolidSupportBlock(floor) && isPassableWalkBlock(f) && isPassableWalkBlock(h)) {
           rimY = ry;
           break;
@@ -1461,11 +1658,17 @@ function probePitTopology(
   const onLeaves =
     typeof selfBelow?.name === 'string' && selfBelow.name.toLowerCase().includes('leaves');
 
+  const hasSafeDropOff =
+    dropEdges > 0 &&
+    (hasWaterLanding || (safestDropDepth !== null && safestDropDepth <= 3));
   const isPerch =
     dropEdges > 0 &&
     (wallEdges === 0 ||
-      (dropEdges >= wallEdges * 2 && !Number.isFinite(minWallHeight)) ||
-      (dropEdges > wallEdges && (!Number.isFinite(minWallHeight) || minWallHeight > 6)));
+      hasSafeDropOff ||
+      openSkyDropEdges >= 2 ||
+      dropEdges >= wallEdges ||
+      !Number.isFinite(minWallHeight) ||
+      minWallHeight > 6);
 
   if (isPerch) {
     return {
@@ -1703,9 +1906,10 @@ function buildLocalSpatialGrid(
   radiusRaw = 4,
   isBlockVisible?: (pos: BlockPos, sample: RawBlockSample) => boolean,
   originPos?: BodyPosition,
+  existingReader?: CachedBlockReader,
 ): LocalSpatialGrid {
   const radius = Math.min(5, Math.max(2, Math.floor(radiusRaw)));
-  const readBlock = createCachedBlockReader(bot);
+  const readBlock = existingReader ?? createCachedBlockReader(bot, { includeBiome: false });
   const eyeX = originPos?.x ?? cx + 0.5;
   const eyeY = originPos ? originPos.y + 1.62 : cy + 1.62;
   const eyeZ = originPos?.z ?? cz + 0.5;
@@ -1813,11 +2017,11 @@ function buildLocalSpatialGrid(
   };
 }
 
-function probeOverhead(bot: BotLike | McBotLike, cx: number, cy: number, cz: number): LocalOverheadInfo {
+function probeOverhead(readBlock: CachedBlockReader, cx: number, cy: number, cz: number): LocalOverheadInfo {
   let sawAnyLoaded = false;
   let sawLeaf: { readonly block: string; readonly clearance: number } | null = null;
   for (let dy = 2; dy <= 10; dy += 1) {
-    const blk = safeReadBlockAt(bot, { x: cx, y: cy + dy, z: cz });
+    const blk = readBlock(cx, cy + dy, cz);
     if (blk === null) continue;
     sawAnyLoaded = true;
     if (isHangingFixtureSample(blk)) continue;
@@ -1843,7 +2047,7 @@ function probeOverhead(bot: BotLike | McBotLike, cx: number, cy: number, cz: num
       ceilingBlock: sawLeaf.block,
     };
   }
-  const headBlk = safeReadBlockAt(bot, { x: cx, y: cy + 1, z: cz });
+  const headBlk = readBlock(cx, cy + 1, cz);
   if (headBlk !== null && headBlk.skyLight !== null) {
     if (headBlk.skyLight >= 12) {
       return { status: 'open_sky', clearanceBlocks: null, ceilingBlock: null };
@@ -1858,7 +2062,7 @@ function probeOverhead(bot: BotLike | McBotLike, cx: number, cy: number, cz: num
 }
 
 function probeLocalEdges(
-  bot: BotLike | McBotLike,
+  readCached: CachedBlockReader,
   cx: number,
   cy: number,
   cz: number,
@@ -1873,7 +2077,6 @@ function probeLocalEdges(
     }
   };
 
-  const readCached = createCachedBlockReader(bot);
   const selfFeet = readCached(cx, cy, cz);
   const selfBelow = readCached(cx, cy - 1, cz);
   const selfInWater = isWaterBlockName(selfFeet?.name) || isWaterBlockName(selfBelow?.name);
@@ -1886,9 +2089,9 @@ function probeLocalEdges(
       const prevZ = cz + dir.dz * (step - 1);
       const sx = cx + dir.dx * step;
       const sz = cz + dir.dz * step;
-      const feet = safeReadBlockAt(bot, { x: sx, y: walkY, z: sz });
-      const head = safeReadBlockAt(bot, { x: sx, y: walkY + 1, z: sz });
-      const below = safeReadBlockAt(bot, { x: sx, y: walkY - 1, z: sz });
+      const feet = readCached(sx, walkY, sz);
+      const head = readCached(sx, walkY + 1, sz);
+      const below = readCached(sx, walkY - 1, sz);
       if (feet === null && below === null) break;
 
       const dist = Number(Math.hypot(sx + 0.5 - origin.x, sz + 0.5 - origin.z).toFixed(1));
@@ -1930,8 +2133,8 @@ function probeLocalEdges(
       }
 
       // 1-step uphill gentle slope
-      const up2 = safeReadBlockAt(bot, { x: sx, y: walkY + 2, z: sz });
-      const prevHeadClear = safeReadBlockAt(bot, { x: prevX, y: walkY + 2, z: prevZ });
+      const up2 = readCached(sx, walkY + 2, sz);
+      const prevHeadClear = readCached(prevX, walkY + 2, prevZ);
       if (
         isSolidSupportBlock(feet) &&
         !isFenceOrWallTallName(feet?.name) &&
@@ -1944,7 +2147,7 @@ function probeLocalEdges(
       }
 
       // 1-step downhill gentle slope (check water/lava at y-2 before stepping down)
-      const down2 = safeReadBlockAt(bot, { x: sx, y: walkY - 2, z: sz });
+      const down2 = readCached(sx, walkY - 2, sz);
       if (isPassableWalkBlock(feet) && isPassableWalkBlock(head) && isPassableWalkBlock(below)) {
         if (isLavaBlockName(down2?.name)) {
           recordEdge({
@@ -1978,9 +2181,15 @@ function probeLocalEdges(
         }
       }
 
-      // doorway / still in water
+      // doorway / still in water (do not leak terrain behind closed doors/gates)
       if (isPortalSample(feet) || isPortalSample(head)) {
-        continue;
+        const portalSample = isPortalSample(feet) ? feet : head;
+        const portalProps = portalSample ? readRawBlockProps(portalSample.raw) : null;
+        const openVal = portalProps ? parseBoolBlockProp(portalProps['open']) : null;
+        if (openVal === true) {
+          continue;
+        }
+        break;
       }
       if (selfInWater && (isWaterBlockName(feet?.name) || isWaterBlockName(below?.name))) {
         continue;
@@ -1988,7 +2197,7 @@ function probeLocalEdges(
 
       // Not 1-step walkable from walkY: inspect for steep_rise or drop_off, then stop ray
       if (step <= 5) {
-        const up3 = safeReadBlockAt(bot, { x: sx, y: walkY + 3, z: sz });
+        const up3 = readCached(sx, walkY + 3, sz);
         if (
           (isSolidSupportBlock(feet) || isSolidSupportBlock(head)) &&
           (isSolidSupportBlock(up2) || isFenceOrWallTallName(feet?.name)) &&
@@ -2038,7 +2247,7 @@ function probeLocalEdges(
           !isSolidSupportBlock(below) &&
           !isFluidBlockName(below.name)
         ) {
-          const down3 = safeReadBlockAt(bot, { x: sx, y: walkY - 3, z: sz });
+          const down3 = readCached(sx, walkY - 3, sz);
           if (
             (down2 === null || (!isSolidSupportBlock(down2) && !isFluidBlockName(down2.name))) &&
             (down3 === null || (!isSolidSupportBlock(down3) && !isFluidBlockName(down3.name)))
@@ -2078,9 +2287,540 @@ export interface LocalGeometrySampleOptions {
   readonly includeGrid?: boolean | undefined;
   readonly gridRadius?: number | undefined;
   readonly includeFluids?: boolean | undefined;
+  readonly entities?: readonly PerceptionMapEntity[] | undefined;
   readonly isBlockVisible?: ((pos: BlockPos, sample: RawBlockSample) => boolean) | undefined;
   readonly isSelfPlacedBlock?: ((pos: BlockPos, blockName: string) => boolean) | undefined;
   readonly isBlockAllowedForResource?: ((pos: BlockPos, blk: McBlockView, kind: string) => boolean) | undefined;
+}
+
+const LIVESTOCK_SPECIES_LABELS: Readonly<Record<string, string>> = {
+  cow: '牛',
+  sheep: '羊',
+  pig: '猪',
+  chicken: '鸡',
+  horse: '马',
+  donkey: '驴',
+  mule: '骡',
+  llama: '羊驼',
+  goat: '山羊',
+  rabbit: '兔子',
+  camel: '骆驼',
+  mooshroom: '哞菇',
+  sniffer: '嗅探兽',
+};
+
+const LIVESTOCK_CN_EXACT_TO_SPECIES: Readonly<Record<string, string>> = {
+  牛: 'cow',
+  奶牛: 'cow',
+  羊: 'sheep',
+  绵羊: 'sheep',
+  猪: 'pig',
+  鸡: 'chicken',
+  马: 'horse',
+  驴: 'donkey',
+  骡: 'mule',
+  骡子: 'mule',
+  羊驼: 'llama',
+  山羊: 'goat',
+  兔: 'rabbit',
+  兔子: 'rabbit',
+  骆驼: 'camel',
+  哞菇: 'mooshroom',
+  嗅探兽: 'sniffer',
+};
+
+function isPenFenceOrGateName(rawName: string | null | undefined): boolean {
+  if (!rawName) return false;
+  return isFenceOrWallTallName(rawName) || isFenceGateBlockName(rawName);
+}
+
+function isRoofSolidNonFoliageBlock(sample: RawBlockSample | null): boolean {
+  if (sample === null) return false;
+  const n = normalizeMcBlockName(sample.name);
+  if (isAirBlockName(n)) return false;
+  if (sample.boundingBox !== 'block') return false;
+  if (n.endsWith('_leaves') || n.includes('glass')) return false;
+  return true;
+}
+
+function isWoodDeckFloorName(rawName: string | null | undefined): boolean {
+  if (!rawName) return false;
+  const n = normalizeMcBlockName(rawName);
+  return n.endsWith('_planks') || n.endsWith('_slab') || n.endsWith('_stairs');
+}
+
+function resolveLivestockSpeciesFromEntity(
+  rawName: string | null | undefined,
+  name: string | null | undefined,
+  displayName: string | null | undefined,
+): string | null {
+  for (const candidate of [rawName, name, displayName]) {
+    if (typeof candidate !== 'string' || candidate.trim() === '') continue;
+    const normEn = normalizeMcBlockName(candidate.trim().toLowerCase());
+    if (normEn in LIVESTOCK_SPECIES_LABELS) {
+      return normEn;
+    }
+    const cleanedCn = candidate
+      .trim()
+      .replace(/\(幼\)|（幼）|幼年/g, '')
+      .replace(/^小/, '')
+      .trim();
+    if (cleanedCn in LIVESTOCK_CN_EXACT_TO_SPECIES) {
+      return LIVESTOCK_CN_EXACT_TO_SPECIES[cleanedCn]!;
+    }
+  }
+  return null;
+}
+
+interface RawLivestockPos {
+  readonly species: string;
+  readonly labelCn: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+function collectCandidateLivestock(
+  bot: BotLike | McBotLike,
+  entitiesOpt: readonly PerceptionMapEntity[] | undefined,
+): readonly RawLivestockPos[] {
+  const out: RawLivestockPos[] = [];
+  if (entitiesOpt !== undefined) {
+    for (const ent of entitiesOpt) {
+      if (!ent || !ent.position) continue;
+      if (ent.bucket === 'player' || ent.bucket === 'item' || ent.bucket === 'hostile') continue;
+      const species = resolveLivestockSpeciesFromEntity(ent.rawName, ent.name, ent.displayName);
+      if (species === null) continue;
+      out.push({
+        species,
+        labelCn: LIVESTOCK_SPECIES_LABELS[species] ?? species,
+        x: ent.position.x,
+        y: ent.position.y,
+        z: ent.position.z,
+      });
+    }
+    return out;
+  }
+
+  const rawMap = Reflect.get(bot as object, 'entities');
+  if (rawMap && typeof rawMap === 'object') {
+    for (const raw of Object.values(rawMap as Record<string, unknown>)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const rec = raw as Record<string, unknown>;
+      const pos = rec['position'] as { x?: unknown; y?: unknown; z?: unknown } | undefined;
+      if (
+        !pos ||
+        typeof pos.x !== 'number' ||
+        typeof pos.y !== 'number' ||
+        typeof pos.z !== 'number' ||
+        !Number.isFinite(pos.x) ||
+        !Number.isFinite(pos.y) ||
+        !Number.isFinite(pos.z)
+      ) {
+        continue;
+      }
+      const species = resolveLivestockSpeciesFromEntity(
+        typeof rec['name'] === 'string' ? rec['name'] : null,
+        typeof rec['type'] === 'string' ? rec['type'] : null,
+        typeof rec['displayName'] === 'string' ? rec['displayName'] : null,
+      );
+      if (species === null) continue;
+      out.push({
+        species,
+        labelCn: LIVESTOCK_SPECIES_LABELS[species] ?? species,
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+      });
+    }
+  }
+  return out;
+}
+
+interface FenceSeedColumn {
+  readonly pos: BlockPos;
+  readonly isGate: boolean;
+  readonly name: string;
+  readonly distance: number;
+}
+
+type PenNeighborClass =
+  | { readonly kind: 'unloaded' }
+  | {
+      readonly kind: 'fence_barrier';
+      readonly pos: BlockPos;
+      readonly name: string;
+      readonly isGate: boolean;
+      readonly gateOpen: boolean;
+    }
+  | { readonly kind: 'interior'; readonly y: number; readonly floorName: string }
+  | { readonly kind: 'wall_barrier'; readonly isDoor: boolean };
+
+function classifyPenNeighborColumn(
+  readBlock: CachedBlockReader,
+  x: number,
+  curY: number,
+  z: number,
+): PenNeighborClass {
+  const curBlk = readBlock(x, curY, z);
+  const belowBlk = readBlock(x, curY - 1, z);
+  if (curBlk === null || belowBlk === null) {
+    return { kind: 'unloaded' };
+  }
+
+  // 1) 同高 / 上坡(+1) / 下坡(-1) 的栅栏、石墙或栅栏门（无论开关门都视为围栏边界）
+  if (isPenFenceOrGateName(curBlk.name)) {
+    const isGate = isFenceGateBlockName(curBlk.name);
+    const gateOpen = isGate && parseBoolBlockProp(readRawBlockProps(curBlk.raw)?.['open']) === true;
+    return {
+      kind: 'fence_barrier',
+      pos: { x, y: curY, z },
+      name: curBlk.name,
+      isGate,
+      gateOpen,
+    };
+  }
+
+  const upBlk = readBlock(x, curY + 1, z);
+  if (upBlk !== null && isPenFenceOrGateName(upBlk.name) && isSolidSupportBlock(curBlk)) {
+    const isGate = isFenceGateBlockName(upBlk.name);
+    const gateOpen = isGate && parseBoolBlockProp(readRawBlockProps(upBlk.raw)?.['open']) === true;
+    return {
+      kind: 'fence_barrier',
+      pos: { x, y: curY + 1, z },
+      name: upBlk.name,
+      isGate,
+      gateOpen,
+    };
+  }
+
+  if (
+    isPenFenceOrGateName(belowBlk.name) &&
+    isPassableWalkBlock(curBlk) &&
+    isSolidSupportBlock(readBlock(x, curY - 2, z))
+  ) {
+    const isGate = isFenceGateBlockName(belowBlk.name);
+    const gateOpen = isGate && parseBoolBlockProp(readRawBlockProps(belowBlk.raw)?.['open']) === true;
+    return {
+      kind: 'fence_barrier',
+      pos: { x, y: curY - 1, z },
+      name: belowBlk.name,
+      isGate,
+      gateOpen,
+    };
+  }
+
+  // 2) 可站立通行的圈内地面（支持 ±1 坡度）
+  for (const ny of [curY, curY + 1, curY - 1]) {
+    const ground = readBlock(x, ny - 1, z);
+    const feet = readBlock(x, ny, z);
+    const head = readBlock(x, ny + 1, z);
+    if (ground === null || feet === null || head === null) continue;
+    if (
+      isSolidSupportBlock(ground) &&
+      !isWalkHazardSample(ground) &&
+      !isPenFenceOrGateName(ground.name) &&
+      isPassableWalkBlock(feet) &&
+      !isWalkHazardSample(feet) &&
+      !isPenFenceOrGateName(feet.name) &&
+      isPassableWalkBlock(head) &&
+      !isPenFenceOrGateName(head.name)
+    ) {
+      return { kind: 'interior', y: ny, floorName: ground.name };
+    }
+  }
+
+  return { kind: 'wall_barrier', isDoor: isDoorBlockName(curBlk.name) };
+}
+
+function detectOpenAirFenceEnclosures(
+  bot: BotLike | McBotLike,
+  readBlock: CachedBlockReader,
+  origin: BodyPosition,
+  botFoot: BlockPos,
+  seeds: readonly FenceSeedColumn[],
+  entitiesOpt: readonly PerceptionMapEntity[] | undefined,
+  isSelfPlacedBlock?: (pos: BlockPos, blockName: string) => boolean,
+): readonly LocalFenceEnclosureSummary[] {
+  if (seeds.length < 3) return [];
+
+  const MAX_SEEDS = 40;
+  const MAX_ENCLOSURES = 3;
+  const MAX_INTERIOR_TILES = 360;
+  const MAX_SPAN = 26;
+  const DIRS: readonly [number, number][] = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  const orderedSeeds = [...seeds]
+    .sort((a, b) => Number(b.isGate) - Number(a.isGate) || a.distance - b.distance)
+    .slice(0, MAX_SEEDS);
+
+  const claimedInteriorKeys = new Set<string>();
+  const openWorldKeys = new Set<string>();
+  const enclosures: LocalFenceEnclosureSummary[] = [];
+  const allLivestock = collectCandidateLivestock(bot, entitiesOpt);
+
+  for (const seed of orderedSeeds) {
+    if (enclosures.length >= MAX_ENCLOSURES) break;
+
+    for (const [dx, dz] of DIRS) {
+      if (enclosures.length >= MAX_ENCLOSURES) break;
+      const sx = seed.pos.x + dx;
+      const sz = seed.pos.z + dz;
+      const sKey = `${sx},${sz}`;
+      if (claimedInteriorKeys.has(sKey) || openWorldKeys.has(sKey)) continue;
+
+      const startClass = classifyPenNeighborColumn(readBlock, sx, seed.pos.y, sz);
+      if (startClass.kind !== 'interior') continue;
+
+      const interior = new Map<string, { readonly x: number; readonly y: number; readonly z: number; readonly floorName: string }>();
+      const queue: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [
+        { x: sx, y: startClass.y, z: sz },
+      ];
+      interior.set(sKey, { x: sx, y: startClass.y, z: sz, floorName: startClass.floorName });
+
+      let minInX = sx;
+      let maxInX = sx;
+      let minInZ = sz;
+      let maxInZ = sz;
+      let minY = startClass.y;
+      let maxY = startClass.y;
+      let minOutX = sx;
+      let maxOutX = sx;
+      let minOutZ = sz;
+      let maxOutZ = sz;
+
+      const fenceCols = new Map<string, { readonly pos: BlockPos; readonly name: string }>();
+      const gateCols = new Map<string, LocalFenceEnclosureGate>();
+      const wallCols = new Set<string>();
+      let hasWallDoor = false;
+      let woodDeckTiles = 0;
+      let abortedOpen = false;
+      let abortedUnloaded = false;
+      let head = 0;
+
+      while (head < queue.length) {
+        const cur = queue[head]!;
+        head += 1;
+
+        for (const [nxDx, nxDz] of DIRS) {
+          const nx = cur.x + nxDx;
+          const nz = cur.z + nxDz;
+          const nKey = `${nx},${nz}`;
+          if (interior.has(nKey)) continue;
+          if (claimedInteriorKeys.has(nKey)) {
+            abortedUnloaded = true;
+            break;
+          }
+          if (openWorldKeys.has(nKey)) {
+            abortedOpen = true;
+            break;
+          }
+
+          const cls = classifyPenNeighborColumn(readBlock, nx, cur.y, nz);
+          if (cls.kind === 'unloaded') {
+            abortedUnloaded = true;
+            break;
+          }
+          if (cls.kind === 'fence_barrier') {
+            fenceCols.set(nKey, { pos: cls.pos, name: cls.name });
+            if (cls.isGate) {
+              gateCols.set(nKey, { position: cls.pos, open: cls.gateOpen });
+            }
+            if (nx < minOutX) minOutX = nx;
+            if (nx > maxOutX) maxOutX = nx;
+            if (nz < minOutZ) minOutZ = nz;
+            if (nz > maxOutZ) maxOutZ = nz;
+            if (cls.pos.y < minY) minY = cls.pos.y;
+            if (cls.pos.y > maxY) maxY = cls.pos.y;
+            continue;
+          }
+          if (cls.kind === 'wall_barrier') {
+            wallCols.add(nKey);
+            if (cls.isDoor) hasWallDoor = true;
+            if (nx < minOutX) minOutX = nx;
+            if (nx > maxOutX) maxOutX = nx;
+            if (nz < minOutZ) minOutZ = nz;
+            if (nz > maxOutZ) maxOutZ = nz;
+            continue;
+          }
+
+          const nextMinX = Math.min(minInX, nx);
+          const nextMaxX = Math.max(maxInX, nx);
+          const nextMinZ = Math.min(minInZ, nz);
+          const nextMaxZ = Math.max(maxInZ, nz);
+          if (
+            interior.size + 1 > MAX_INTERIOR_TILES ||
+            nextMaxX - nextMinX + 1 > MAX_SPAN ||
+            nextMaxZ - nextMinZ + 1 > MAX_SPAN
+          ) {
+            abortedOpen = true;
+            break;
+          }
+
+          minInX = nextMinX;
+          maxInX = nextMaxX;
+          minInZ = nextMinZ;
+          maxInZ = nextMaxZ;
+          if (nx < minOutX) minOutX = nx;
+          if (nx > maxOutX) maxOutX = nx;
+          if (nz < minOutZ) minOutZ = nz;
+          if (nz > maxOutZ) maxOutZ = nz;
+          if (cls.y < minY) minY = cls.y;
+          if (cls.y > maxY) maxY = cls.y;
+          interior.set(nKey, { x: nx, y: cls.y, z: nz, floorName: cls.floorName });
+          queue.push({ x: nx, y: cls.y, z: nz });
+        }
+
+        if (abortedOpen || abortedUnloaded) break;
+      }
+
+      if (abortedOpen) {
+        for (const k of interior.keys()) openWorldKeys.add(k);
+        continue;
+      }
+      if (abortedUnloaded) {
+        continue;
+      }
+
+      const innerWidth = maxInX - minInX + 1;
+      const innerDepth = maxInZ - minInZ + 1;
+      const fenceBlockCount = fenceCols.size;
+      const totalPerimeter = fenceBlockCount + wallCols.size;
+      if (
+        interior.size < 4 ||
+        innerWidth < 2 ||
+        innerDepth < 2 ||
+        fenceBlockCount < 6 ||
+        totalPerimeter === 0 ||
+        fenceBlockCount / totalPerimeter < 0.45
+      ) {
+        continue;
+      }
+
+      const tiles = [...interior.values()];
+      for (const t of tiles) {
+        if (isWoodDeckFloorName(t.floorName)) woodDeckTiles += 1;
+      }
+
+      // 露天检验：最多抽样 24 个内部格，要求 ≥ 65% 无非树叶/非玻璃实心顶棚
+      const sampleStep = Math.max(1, Math.floor(tiles.length / 24));
+      let sampledCount = 0;
+      let openSkyCount = 0;
+      let cantileveredCount = 0;
+      for (let i = 0; i < tiles.length && sampledCount < 24; i += sampleStep) {
+        const t = tiles[i]!;
+        sampledCount += 1;
+        let blockedRoof = false;
+        for (let dy = 2; dy <= 10; dy += 1) {
+          const roofBlk = readBlock(t.x, t.y + dy, t.z);
+          if (isRoofSolidNonFoliageBlock(roofBlk)) {
+            blockedRoof = true;
+            break;
+          }
+        }
+        if (!blockedRoof) openSkyCount += 1;
+        const underFloor = readBlock(t.x, t.y - 2, t.z);
+        if (underFloor === null || isAirBlockName(underFloor.name) || isPassableWalkBlock(underFloor)) {
+          cantileveredCount += 1;
+        }
+      }
+      if (sampledCount === 0 || openSkyCount / sampledCount < 0.65) {
+        continue;
+      }
+
+      const speciesCounts = new Map<string, number>();
+      let livestockTotal = 0;
+      for (const animal of allLivestock) {
+        const aKey = `${Math.floor(animal.x)},${Math.floor(animal.z)}`;
+        const tile = interior.get(aKey);
+        if (!tile) continue;
+        if (Math.abs(Math.floor(animal.y) - tile.y) > 2) continue;
+        speciesCounts.set(animal.species, (speciesCounts.get(animal.species) ?? 0) + 1);
+        livestockTotal += 1;
+      }
+
+      const woodDeckRatio = woodDeckTiles / tiles.length;
+      if (
+        woodDeckRatio > 0.6 &&
+        livestockTotal === 0 &&
+        (hasWallDoor || cantileveredCount / sampledCount >= 0.5)
+      ) {
+        continue;
+      }
+
+      for (const k of interior.keys()) claimedInteriorKeys.add(k);
+
+      let selfBuiltCount = 0;
+      if (isSelfPlacedBlock) {
+        for (const f of fenceCols.values()) {
+          if (isSelfPlacedBlock(f.pos, f.name)) selfBuiltCount += 1;
+        }
+      }
+      const selfBuiltRatio =
+        fenceBlockCount > 0 ? Number((selfBuiltCount / fenceBlockCount).toFixed(2)) : 0;
+
+      const center: BlockPos = {
+        x: Math.round((minOutX + maxOutX) / 2),
+        y: Math.round((minY + maxY) / 2),
+        z: Math.round((minOutZ + maxOutZ) / 2),
+      };
+      const botTile = interior.get(`${botFoot.x},${botFoot.z}`);
+      const botInside = botTile !== undefined && Math.abs(botFoot.y - botTile.y) <= 2;
+
+      const clampX = Math.max(minOutX, Math.min(maxOutX, origin.x));
+      const clampZ = Math.max(minOutZ, Math.min(maxOutZ, origin.z));
+      const distance = botInside ? 0 : Number(Math.hypot(origin.x - clampX, origin.z - clampZ).toFixed(2));
+      const directionCn = botInside
+        ? '原地'
+        : formatCompassShortCn(center.x + 0.5 - origin.x, center.z + 0.5 - origin.z);
+
+      const gates = [...gateCols.values()].sort(
+        (a, b) =>
+          Math.hypot(a.position.x + 0.5 - origin.x, a.position.z + 0.5 - origin.z) -
+          Math.hypot(b.position.x + 0.5 - origin.x, b.position.z + 0.5 - origin.z),
+      );
+      const livestock: LocalFenceEnclosureLivestock[] = [...speciesCounts.entries()]
+        .map(([species, count]) => ({
+          species,
+          labelCn: LIVESTOCK_SPECIES_LABELS[species] ?? species,
+          count,
+        }))
+        .sort((a, b) => b.count - a.count || a.species.localeCompare(b.species));
+
+      enclosures.push({
+        outerBounds: {
+          min: { x: minOutX, y: minY, z: minOutZ },
+          max: { x: maxOutX, y: maxY, z: maxOutZ },
+        },
+        center,
+        innerWidth,
+        innerDepth,
+        interiorTiles: interior.size,
+        distance,
+        directionCn,
+        botInside,
+        gates,
+        livestock,
+        livestockTotal,
+        fenceBlockCount,
+        selfBuiltRatio,
+      });
+    }
+  }
+
+  return enclosures
+    .sort(
+      (a, b) =>
+        Number(b.botInside) - Number(a.botInside) ||
+        a.distance - b.distance ||
+        b.interiorTiles - a.interiorTiles,
+    )
+    .slice(0, MAX_ENCLOSURES);
 }
 
 const PERCEPTION_CROP_SPECS: Readonly<
@@ -2247,16 +2987,6 @@ interface LocalBlockFarmState {
   readonly waterKind?: WaterFluidKind;
 }
 
-export interface LocalWaterSummary {
-  readonly waterTotal: number;
-  readonly sourceCount: number;
-  readonly flowingCount: number;
-  readonly fallingCount: number;
-  readonly unknownCount: number;
-  readonly nearestSourcePos: BlockPos | null;
-  readonly nearestFlowingPos: BlockPos | null;
-}
-
 function extractLocalBlockFarmState(blk: RawBlockSample): LocalBlockFarmState {
   if (blk.name === 'farmland') {
     const moisture = readFarmlandMoisture(blk.raw);
@@ -2376,7 +3106,7 @@ export function sampleLocalGeometry(
   const rawCx = Math.floor(origin.x);
   const rawCy = Math.floor(origin.y);
   const rawCz = Math.floor(origin.z);
-  const sharedReader = createCachedBlockReader(bot);
+  const sharedReader = createCachedBlockReader(bot, { includeBiome: false });
   const originSample = sharedReader(rawCx, rawCy, rawCz);
   const fracY = origin.y - rawCy;
   const footY =
@@ -2428,17 +3158,18 @@ export function sampleLocalGeometry(
     }
   }
 
-  const overhead = probeOverhead(bot, cx, cy, cz);
-  const edges = probeLocalEdges(bot, cx, cy, cz, origin);
-  const surroundings = probeEightDirFootings(bot, cx, cy, cz);
-  const pitTopology = probePitTopology(bot, cx, cy, cz, overhead);
+  const overhead = probeOverhead(sharedReader, cx, cy, cz);
+  const edges = probeLocalEdges(sharedReader, cx, cy, cz, origin);
+  const surroundings = probeEightDirFootings(sharedReader, cx, cy, cz);
+  const pitTopology = probePitTopology(sharedReader, cx, cy, cz, overhead);
   const localGrid =
     options.includeGrid === true || options.includeBlocks === true
-      ? buildLocalSpatialGrid(bot, cx, cy, cz, options.gridRadius ?? 4, options.isBlockVisible, origin)
+      ? buildLocalSpatialGrid(bot, cx, cy, cz, options.gridRadius ?? 4, options.isBlockVisible, origin, sharedReader)
       : undefined;
 
   const markerScanR = Math.min(LOCAL_GEOMETRY_MAX_RADIUS, Math.max(8, effectiveRadius));
   const markers: LocalMarkerHit[] = [];
+  const fenceSeedCols = new Map<string, FenceSeedColumn>();
   const visibleBlocks: LocalBlockHit[] = [];
   const blockLimit = Math.min(64, Math.max(1, Math.floor(options.blockLimit ?? 24)));
   const collectBlocks = options.includeBlocks === true;
@@ -2505,19 +3236,21 @@ export function sampleLocalGeometry(
         if (
           isIndoorsOrCovered &&
           dy === -1 &&
-          blk.light === 0 &&
           isSolidSupportBlock(blk) &&
           !isWalkHazardSample(blk)
         ) {
           const aboveFeet = sharedReader(pos.x, pos.y + 1, pos.z);
-          const aboveHead = sharedReader(pos.x, pos.y + 2, pos.z);
-          if (isPassableWalkBlock(aboveFeet) && isPassableWalkBlock(aboveHead) && isVisibleBlock(false)) {
-            const estLight = estimateLocalEmittedBlockLight(sharedReader, { x: pos.x, y: pos.y + 1, z: pos.z });
-            if (estLight === 0) {
-              darkSpotCount += 1;
-              if (d < nearestDarkSpotDist) {
-                nearestDarkSpotDist = d;
-                nearestDarkSpotPos = { x: pos.x, y: pos.y + 1, z: pos.z };
+          const effectiveAirLight = aboveFeet?.light ?? blk.light;
+          if (effectiveAirLight === 0) {
+            const aboveHead = sharedReader(pos.x, pos.y + 2, pos.z);
+            if (isPassableWalkBlock(aboveFeet) && isPassableWalkBlock(aboveHead) && isVisibleBlock(false)) {
+              const estLight = estimateLocalEmittedBlockLight(sharedReader, { x: pos.x, y: pos.y + 1, z: pos.z });
+              if (estLight === 0) {
+                darkSpotCount += 1;
+                if (d < nearestDarkSpotDist) {
+                  nearestDarkSpotDist = d;
+                  nearestDarkSpotPos = { x: pos.x, y: pos.y + 1, z: pos.z };
+                }
               }
             }
           }
@@ -2525,7 +3258,7 @@ export function sampleLocalGeometry(
 
         const marker = classifyMarkerBlock(blk.name);
         if (marker !== null) {
-          const richProps = extractRichBlockState(bot, pos, blk);
+          const richProps = extractRichBlockState(bot, pos, blk, sharedReader);
           const isUnlitCampfire =
             marker.kind === 'campfire' && richProps.lit === false;
           const isUpperDoor = marker.kind === 'door' && richProps.half === 'upper';
@@ -2541,6 +3274,15 @@ export function sampleLocalGeometry(
               selfPlaced: options.isSelfPlacedBlock?.(pos, blk.name) ?? false,
               ...richProps,
             });
+          }
+        }
+
+        if (isPenFenceOrGateName(blk.name) && isVisibleBlock(false)) {
+          const isGate = isFenceGateBlockName(blk.name);
+          const colKey = `${pos.x},${pos.z}`;
+          const prevSeed = fenceSeedCols.get(colKey);
+          if (!prevSeed || (isGate && !prevSeed.isGate) || (isGate === prevSeed.isGate && d < prevSeed.distance)) {
+            fenceSeedCols.set(colKey, { pos, isGate, name: blk.name, distance: d });
           }
         }
 
@@ -2682,20 +3424,75 @@ export function sampleLocalGeometry(
     {
       minDy: -5,
       maxDy: 6,
+      oreRadius: 22,
+      oreMinDy: -10,
+      oreMaxDy: 10,
+      maxOreClustersPerKind: 3,
       isBlockAllowed: resourceAllowed,
     },
   );
-  // 直接采用已通过可见性过滤的坐标（兼容仅返 dist/label 的替身时再用 enrichLocalResourceCoords 兜底）
-  const nearbyResources: LocalResourceHit[] = rawResources.map((r) => ({
-    kind: r.kind,
-    label: r.label,
-    distance: r.distance,
-    directionCn: r.position
+  // 严格区分 12 格内资源与 13–22 格较远可见矿脉，保留原有 nearbyResources（12 格内）契约
+  const nearbyResources: LocalResourceHit[] = [];
+  const distantOres: LocalResourceHit[] = [];
+  for (const r of rawResources) {
+    const dirCn = r.position
       ? formatCompassShortCn(r.position.x + 0.5 - origin.x, r.position.z + 0.5 - origin.z)
-      : '附近',
-    position: r.position ?? null,
-    ...(r.visibleCount !== undefined ? { visibleCount: r.visibleCount } : {}),
-  }));
+      : '附近';
+    const isExtended = r.kind.endsWith('_ore') || r.kind === 'bamboo' || r.kind === 'sugar_cane';
+    if (r.distance <= 12 || !isExtended) {
+      const nearOtherVeins: LocalResourceOreVein[] = [];
+      for (const v of r.otherVeins ?? []) {
+        const vDirCn = formatCompassShortCn(v.position.x + 0.5 - origin.x, v.position.z + 0.5 - origin.z);
+        if (v.distance <= 12) {
+          nearOtherVeins.push({
+            position: v.position,
+            distance: v.distance,
+            directionCn: vDirCn,
+            visibleCount: v.visibleCount,
+          });
+        } else if (isExtended) {
+          distantOres.push({
+            kind: r.kind,
+            label: r.label,
+            distance: v.distance,
+            directionCn: vDirCn,
+            position: v.position,
+            visibleCount: v.visibleCount,
+          });
+        }
+      }
+      nearbyResources.push({
+        kind: r.kind,
+        label: r.label,
+        distance: r.distance,
+        directionCn: dirCn,
+        position: r.position ?? null,
+        ...(r.visibleCount !== undefined ? { visibleCount: r.visibleCount } : {}),
+        ...(nearOtherVeins.length > 0 ? { otherVeins: nearOtherVeins } : {}),
+      });
+    } else {
+      distantOres.push({
+        kind: r.kind,
+        label: r.label,
+        distance: r.distance,
+        directionCn: dirCn,
+        position: r.position ?? null,
+        ...(r.visibleCount !== undefined ? { visibleCount: r.visibleCount } : {}),
+      });
+      for (const v of r.otherVeins ?? []) {
+        distantOres.push({
+          kind: r.kind,
+          label: r.label,
+          distance: v.distance,
+          directionCn: formatCompassShortCn(v.position.x + 0.5 - origin.x, v.position.z + 0.5 - origin.z),
+          position: v.position,
+          visibleCount: v.visibleCount,
+        });
+      }
+    }
+  }
+  distantOres.sort((a, b) => a.distance - b.distance);
+  const cappedDistantOres = distantOres.slice(0, 6);
   const needsFallbackCoords = nearbyResources.some((r) => r.position === null);
   const enhancedResources = needsFallbackCoords
     ? enrichLocalResourceCoords(sharedReader, origin, nearbyResources, resourceAllowed)
@@ -2787,6 +3584,16 @@ export function sampleLocalGeometry(
         }
       : undefined;
 
+  const fenceEnclosures = detectOpenAirFenceEnclosures(
+    bot,
+    sharedReader,
+    origin,
+    { x: cx, y: cy, z: cz },
+    [...fenceSeedCols.values()],
+    options.entities,
+    options.isSelfPlacedBlock,
+  );
+
   return {
     known: true,
     effectiveRadius,
@@ -2797,9 +3604,11 @@ export function sampleLocalGeometry(
     ...(localGrid !== undefined ? { localGrid } : {}),
     artificialMarkers: markers.slice(0, 8),
     nearbyResources: enhancedResources,
+    ...(cappedDistantOres.length > 0 ? { distantOres: cappedDistantOres } : {}),
     visibleBlocks: visibleBlocks.slice(0, blockLimit),
     ...(farmSummary !== undefined ? { farmSummary } : {}),
     ...(waterSummary !== undefined ? { waterSummary } : {}),
+    ...(fenceEnclosures.length > 0 ? { fenceEnclosures } : {}),
     ...(darkSpotCount > 0 ? { darkSpots: { count: darkSpotCount, nearestPos: nearestDarkSpotPos } } : {}),
   };
 }
@@ -2864,7 +3673,7 @@ function classifyResourceKind(rawName: string): string | null {
   if (n === 'emerald_ore' || n === 'deepslate_emerald_ore') return 'emerald_ore';
   if (n === 'nether_quartz_ore') return 'nether_quartz_ore';
   if (n.endsWith('_log') || n === 'bamboo_block') return 'log';
-  if (n === 'stone' || n === 'cobblestone' || n === 'deepslate' || n === 'cobbled_deepslate') {
+  if (n === 'stone' || n === 'deepslate') {
     return 'stone';
   }
   return null;
@@ -2880,7 +3689,11 @@ function formatPerchFallRiskText(depth: number, _health?: number | null): string
 /** 生成 `mc-world-view` 使用的脚边八向地形与陷坑拓扑单行摘要（未知或无显著障碍/仅常规全通时保持精简）。 */
 export function formatLocalSurroundingsViewLine(
   snap: LocalGeometrySnapshot,
-  options?: { readonly enclosedSheltered?: boolean; readonly health?: number | null },
+  options?: {
+    readonly enclosedSheltered?: boolean;
+    readonly hasIndoorOpenExit?: boolean;
+    readonly health?: number | null;
+  },
 ): string | null {
   if (!snap.known || snap.surroundings.length === 0) return null;
 
@@ -2888,7 +3701,12 @@ export function formatLocalSurroundingsViewLine(
     s.status === 'open_flat' || s.status === 'step_up' || s.status === 'step_down';
 
   const formatDirItem = (s: DirectionFootingSummary): string => {
-    if (s.stopKind === 'wall' && s.aheadHeightDelta !== undefined) {
+    if (
+      (s.stopKind === 'wall' && s.aheadHeightDelta !== undefined) ||
+      s.stopKind === 'drop_off' ||
+      s.stopKind === 'fluid' ||
+      s.stopKind === 'door'
+    ) {
       return `${s.directionCn}(${s.labelCn})`;
     }
     if (s.status === 'open_flat') return `${s.directionCn}(平)`;
@@ -2900,7 +3718,12 @@ export function formatLocalSurroundingsViewLine(
 
   if (snap.pitTopology?.trapped === true) {
     if (options?.enclosedSheltered === true) {
-      return '- 脚边八向地形：封闭室内空间（四周墙体封闭）';
+      const dirSummary = snap.surroundings.map(formatDirItem).join('、');
+      return `- 脚边八向地形：封闭室内空间（四周墙体封闭，室内约${snap.pitTopology.basinTiles}格）｜八向：${dirSummary}`;
+    }
+    if (options?.hasIndoorOpenExit === true) {
+      const dirSummary = snap.surroundings.map(formatDirItem).join('、');
+      return `- 脚边八向地形：有顶半封闭空间（约${snap.pitTopology.basinTiles}格，存在通向外部的敞口/门洞，详见室内外状态，勿盲目拆墙）｜八向：${dirSummary}`;
     }
     const pit = snap.pitTopology;
     const exitText =
@@ -2982,12 +3805,22 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
     ) {
       parts.push('头顶仅有树叶（露天，非屋顶）');
     } else if (snap.overhead.status === 'tight_ceiling') {
-      parts.push('头顶低矮封顶');
+      const matTag =
+        ceilingBare !== '' && ceilingBare !== 'high_ceiling'
+          ? `(${formatBlockReadableCn(ceilingBare)})`
+          : '';
+      parts.push(`头顶低矮封顶${matTag}`);
     } else {
+      const matTag =
+        ceilingBare !== '' && ceilingBare !== 'high_ceiling'
+          ? `${formatBlockReadableCn(ceilingBare)}，`
+          : '';
       parts.push(
         snap.overhead.clearanceBlocks !== null
-          ? `头顶有遮挡（净空 ${snap.overhead.clearanceBlocks} 格）`
-          : '头顶有遮挡',
+          ? `头顶有遮挡（${matTag}净空 ${snap.overhead.clearanceBlocks} 格）`
+          : matTag !== ''
+            ? `头顶有遮挡（${matTag.slice(0, -1)}）`
+            : '头顶有遮挡',
       );
     }
   } else if (snap.overhead.status === 'open_sky') {
@@ -3009,27 +3842,35 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
         m.kind === 'furnace' ||
         m.kind === 'crafting_table' ||
         m.kind === 'door' ||
-        m.kind === 'sign',
+        m.kind === 'sign' ||
+        m.kind === 'utility' ||
+        m.kind === 'portal',
     );
     const lightMarkers = snap.artificialMarkers.filter(
       (m) => m.kind === 'torch' || m.kind === 'lantern' || m.kind === 'campfire',
     );
     const shown: LocalMarkerHit[] = [];
     for (const m of functionalUtilities) {
-      if (shown.length >= 2) break;
+      if (shown.length >= 4) break;
       shown.push(m);
     }
+    let lightAdded = 0;
     for (const m of lightMarkers) {
-      if (shown.length >= 3) break;
+      if (shown.length >= 6 || lightAdded >= 2) break;
       shown.push(m);
+      lightAdded += 1;
     }
     if (shown.length === 0) {
-      shown.push(...snap.artificialMarkers.slice(0, 2));
+      shown.push(...snap.artificialMarkers.slice(0, 3));
     }
     const hasSignText = shown.some((m) => Boolean(m.signText));
     const markerText = shown
       .map((m) => {
         const signPart = m.signText ? `[不可信外部牌面文本:「${m.signText}」]` : '';
+        const bedFacingCn =
+          m.kind === 'bed' && m.facing
+            ? ({ north: '北', south: '南', east: '东', west: '西' } as Record<string, string>)[m.facing] ?? ''
+            : '';
         const extra =
           m.chestBlockedTop === true
             ? '[顶部被封]'
@@ -3037,7 +3878,11 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
               ? m.open
                 ? '[开]'
                 : '[关]'
-              : '';
+              : m.kind === 'bed' && bedFacingCn !== ''
+                ? m.bedHeadFacingOutward === true
+                  ? `[床头朝${bedFacingCn}·床头朝外]`
+                  : `[床头朝${bedFacingCn}]`
+                : '';
         return `${m.label}${extra}${signPart}(${m.directionCn}约${Math.max(1, Math.round(m.distance))}格@${m.position.x},${m.position.y},${m.position.z})`;
       })
       .join('、');
@@ -3101,7 +3946,7 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
       const waterParts: string[] = [];
       if (ws.sourceCount > 0) {
         const coordHint =
-          (ws.flowingCount > 0 || ws.fallingCount > 0) && ws.nearestSourcePos !== null
+          ws.nearestSourcePos !== null
             ? `(最近@${ws.nearestSourcePos.x},${ws.nearestSourcePos.y},${ws.nearestSourcePos.z})`
             : '';
         waterParts.push(`完整水源${ws.sourceCount}格${coordHint}`);
@@ -3118,6 +3963,31 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
       const noSourceSuffix = ws.sourceCount === 0 ? '(无完整水源)' : '';
       parts.push(`近处水体：${waterParts.join('/')}${noSourceSuffix}`);
     }
+  }
+
+  if (snap.fenceEnclosures !== undefined && snap.fenceEnclosures.length > 0) {
+    const penTexts = snap.fenceEnclosures.slice(0, 2).map((pen) => {
+      const loc = pen.botInside
+        ? '你正位于圈内'
+        : `${pen.directionCn}约${Math.max(1, Math.round(pen.distance))}格`;
+      const boundsText = `x=${pen.outerBounds.min.x}~${pen.outerBounds.max.x},z=${pen.outerBounds.min.z}~${pen.outerBounds.max.z},内空约${pen.innerWidth}×${pen.innerDepth}格`;
+      const gateText =
+        pen.gates.length > 0
+          ? pen.gates
+              .slice(0, 2)
+              .map(
+                (g) =>
+                  `门@${g.position.x},${g.position.y},${g.position.z}[${g.open ? '开' : '关'}]`,
+              )
+              .join('/')
+          : '无栅栏门';
+      const stockText =
+        pen.livestockTotal > 0
+          ? `圈内:${pen.livestock.map((l) => `${l.labelCn}×${l.count}`).join('、')}`
+          : '圈内暂无牲畜';
+      return `${loc}(${boundsText},${gateText},${stockText})`;
+    });
+    parts.push(`近处露天围栏圈：${penTexts.join('；')}`);
   }
 
   if (parts.length === 0) return null;
@@ -3201,6 +4071,7 @@ export type CachedBlockReader = (x: number, y: number, z: number) => RawBlockSam
 
 export function createCachedBlockReader(
   bot: BotLike | McBotLike | null | undefined,
+  options?: SafeReadBlockOptions,
 ): CachedBlockReader {
   if (
     bot === null ||
@@ -3214,7 +4085,7 @@ export function createCachedBlockReader(
     const key = `${x},${y},${z}`;
     const existing = cache.get(key);
     if (existing !== undefined) return existing;
-    const sample = safeReadBlockAt(bot, { x, y, z });
+    const sample = safeReadBlockAt(bot, { x, y, z }, options);
     cache.set(key, sample);
     return sample;
   };
@@ -3864,24 +4735,64 @@ export function hasBlockExposedFaceLos(
     }
     if (!allowExposed) return false;
 
-    if (ey > fty + 1.0) {
+    if (ey > fty + 0.95) {
       const up = readBlock(ftx, fty + 1, ftz);
-      if (
-        up !== null &&
-        !isOpaqueVisualOccluder(up) &&
-        hasSingleRayToPointLos(readBlock, ex, ey, ez, ftx + 0.5, fty + 0.95, ftz + 0.5, ftx, fty, ftz, ignorePositions)
-      ) {
-        return true;
+      if (up !== null && !isOpaqueVisualOccluder(up)) {
+        for (const [oxTop, ozTop] of [
+          [0.5, 0.5],
+          [0.2, 0.5],
+          [0.8, 0.5],
+          [0.5, 0.2],
+          [0.5, 0.8],
+        ] as const) {
+          if (
+            hasSingleRayToPointLos(
+              readBlock,
+              ex,
+              ey,
+              ez,
+              ftx + oxTop,
+              fty + 0.95,
+              ftz + ozTop,
+              ftx,
+              fty,
+              ftz,
+              ignorePositions,
+            )
+          ) {
+            return true;
+          }
+        }
       }
     }
-    if (ey < fty) {
+    if (ey < fty + 0.05) {
       const down = readBlock(ftx, fty - 1, ftz);
-      if (
-        down !== null &&
-        !isOpaqueVisualOccluder(down) &&
-        hasSingleRayToPointLos(readBlock, ex, ey, ez, ftx + 0.5, fty + 0.05, ftz + 0.5, ftx, fty, ftz, ignorePositions)
-      ) {
-        return true;
+      if (down !== null && !isOpaqueVisualOccluder(down)) {
+        for (const [oxBot, ozBot] of [
+          [0.5, 0.5],
+          [0.2, 0.5],
+          [0.8, 0.5],
+          [0.5, 0.2],
+          [0.5, 0.8],
+        ] as const) {
+          if (
+            hasSingleRayToPointLos(
+              readBlock,
+              ex,
+              ey,
+              ez,
+              ftx + oxBot,
+              fty + 0.05,
+              ftz + ozBot,
+              ftx,
+              fty,
+              ftz,
+              ignorePositions,
+            )
+          ) {
+            return true;
+          }
+        }
       }
     }
     for (const [ox, oz] of [
@@ -3899,6 +4810,16 @@ export function hasBlockExposedFaceLos(
       for (const yOff of [0.5, 0.15, 0.85] as const) {
         if (hasSingleRayToPointLos(readBlock, ex, ey, ez, fx, fty + yOff, fz, ftx, fty, ftz, ignorePositions)) {
           return true;
+        }
+      }
+      // 拐角/岩壁斜视补偿：当暴露面中心被角柱微挡时，测试同暴露面内侧边缘点（严格留在暴露面 [0.18..0.82] 内）
+      for (const tOff of [0.18, 0.82] as const) {
+        const px = ox !== 0 ? fx : ftx + tOff;
+        const pz = oz !== 0 ? fz : ftz + tOff;
+        for (const yOff of [0.5, 0.18, 0.82] as const) {
+          if (hasSingleRayToPointLos(readBlock, ex, ey, ez, px, fty + yOff, pz, ftx, fty, ftz, ignorePositions)) {
+            return true;
+          }
         }
       }
     }
@@ -4124,7 +5045,7 @@ export function buildNearMinimap(
   const cx = Math.floor(origin.x);
   const cy = Math.floor(origin.y);
   const cz = Math.floor(origin.z);
-  const readBlock = createCachedBlockReader(bot);
+  const readBlock = createCachedBlockReader(bot, { includeBiome: false });
 
   const grid: (ProbedColumnSurface & { readonly visible: boolean })[][] = [];
   const zCoords: number[] = [];
@@ -4399,7 +5320,7 @@ export function buildDirectionalFineView(
   const oddWidth = Math.max(5, Math.min(15, Math.floor(options.width) | 1));
   const halfW = Math.floor(oddWidth / 2);
   const { dir } = options;
-  const readBlock = createCachedBlockReader(bot);
+  const readBlock = createCachedBlockReader(bot, { includeBiome: false });
   const isIndoors = options.isIndoors === true;
 
   const grid: (ProbedColumnSurface & { readonly visible: boolean })[][] = [];
@@ -5037,8 +5958,11 @@ export function inspectVisibleBlocks(
   const eyeX = selfPos.x;
   const eyeY = selfPos.y + 1.62;
   const eyeZ = selfPos.z;
-  const readBlock = createCachedBlockReader(bot);
-  const maxRadius = Math.min(16, Math.max(1, Math.floor(options.radius ?? 12)));
+  const readBlock = createCachedBlockReader(bot, { includeBiome: false });
+  const rawFilter = typeof options.blockName === 'string' ? options.blockName.trim() : '';
+  const normFilter = rawFilter !== '' ? normalizeMcBlockName(rawFilter) : '';
+  const hasBlockFilter = normFilter !== '' && options.crossSection === undefined;
+  const maxRadius = Math.min(hasBlockFilter ? 24 : 16, Math.max(1, Math.floor(options.radius ?? 12)));
 
   if (options.crossSection !== undefined) {
     const target =
@@ -5237,9 +6161,149 @@ export function inspectVisibleBlocks(
   }
 
   const limit = Math.min(128, Math.max(1, Math.floor(options.limit ?? 48)));
-  const rawFilter = typeof options.blockName === 'string' ? options.blockName.trim() : '';
-  const normFilter = rawFilter !== '' ? normalizeMcBlockName(rawFilter) : '';
   const wantAir = normFilter === 'air' || normFilter === 'cave_air' || normFilter === 'void_air';
+
+  if (hasBlockFilter) {
+    let x1: number;
+    let x2: number;
+    let y1: number;
+    let y2: number;
+    let z1: number;
+    let z2: number;
+    if (options.from !== undefined && options.to !== undefined) {
+      x1 = Math.floor(Math.min(options.from.x, options.to.x));
+      x2 = Math.floor(Math.max(options.from.x, options.to.x));
+      y1 = Math.floor(Math.min(options.from.y, options.to.y));
+      y2 = Math.floor(Math.max(options.from.y, options.to.y));
+      z1 = Math.floor(Math.min(options.from.z, options.to.z));
+      z2 = Math.floor(Math.max(options.from.z, options.to.z));
+      const volume = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
+      if (volume > 32_768) {
+        return {
+          ok: false,
+          mode: 'search',
+          origin: { x: cx, y: cy, z: cz },
+          radius: maxRadius,
+          reason: 'volume_too_large',
+          scannedCells: 0,
+          loadedCells: 0,
+          occludedCount: 0,
+          unloadedCount: 0,
+          truncated: false,
+          totalMatches: 0,
+          matches: [],
+          materialCounts: {},
+        };
+      }
+    } else {
+      const rHoriz = maxRadius;
+      const defaultHalfY = Math.min(12, maxRadius);
+      const yLo = options.yMin !== undefined ? Math.floor(options.yMin) : cy - defaultHalfY;
+      const yHi = options.yMax !== undefined ? Math.floor(options.yMax) : cy + defaultHalfY;
+      x1 = cx - rHoriz;
+      x2 = cx + rHoriz;
+      y1 = Math.min(yLo, yHi);
+      y2 = Math.min(y1 + 24, Math.max(yLo, yHi));
+      z1 = cz - rHoriz;
+      z2 = cz + rHoriz;
+    }
+
+    let scannedCells = 0;
+    let loadedCells = 0;
+    let occludedCount = 0;
+    let unloadedCount = 0;
+    const nameMatchCache = new Map<string, boolean>();
+    const visibleHits: { readonly pos: BlockPos; readonly sample: RawBlockSample; readonly dist: number }[] = [];
+    const materialCounts: Record<string, number> = {};
+
+    for (let x = x1; x <= x2; x += 1) {
+      for (let z = z1; z <= z2; z += 1) {
+        for (let y = y1; y <= y2; y += 1) {
+          scannedCells += 1;
+          const dist = Math.hypot(x + 0.5 - eyeX, y + 0.5 - eyeY, z + 0.5 - eyeZ);
+          if (dist > maxRadius + 0.8) continue;
+          const sample = readBlock(x, y, z);
+          if (sample === null) {
+            unloadedCount += 1;
+            continue;
+          }
+          loadedCells += 1;
+          if (!wantAir && isAirBlockName(sample.name)) {
+            continue;
+          }
+          let matched = nameMatchCache.get(sample.name);
+          if (matched === undefined) {
+            const cn = formatMcReadableName(sample.name, 'block');
+            matched = sample.name === normFilter || sample.name.includes(normFilter) || cn.includes(rawFilter);
+            nameMatchCache.set(sample.name, matched);
+          }
+          if (!matched) {
+            continue;
+          }
+          const visible = checkBlockVisibleStrictLos(
+            readBlock,
+            eyeX,
+            eyeY,
+            eyeZ,
+            cx,
+            cy,
+            cz,
+            x,
+            y,
+            z,
+            sample,
+            options,
+          );
+          if (!visible) {
+            occludedCount += 1;
+            continue;
+          }
+          materialCounts[sample.name] = (materialCounts[sample.name] ?? 0) + 1;
+          visibleHits.push({ pos: { x, y, z }, sample, dist });
+        }
+      }
+    }
+
+    visibleHits.sort(
+      (a, b) =>
+        a.dist - b.dist ||
+        a.pos.x - b.pos.x ||
+        a.pos.y - b.pos.y ||
+        a.pos.z - b.pos.z,
+    );
+    const totalMatches = visibleHits.length;
+    const matches = visibleHits
+      .slice(0, limit)
+      .map((h) =>
+        buildInspectVisibleBlockEntry(
+          bot,
+          readBlock,
+          eyeX,
+          eyeY,
+          eyeZ,
+          h.pos,
+          h.sample,
+          options.isSelfPlacedBlock?.(h.pos, h.sample.name) === true,
+          false,
+        ),
+      );
+    const hasSignText = matches.some((m) => m.signText !== undefined);
+    return {
+      ok: true,
+      mode: 'search',
+      origin: { x: cx, y: cy, z: cz },
+      radius: maxRadius,
+      scannedCells,
+      loadedCells,
+      occludedCount,
+      unloadedCount,
+      truncated: totalMatches > matches.length,
+      totalMatches,
+      matches,
+      materialCounts,
+      ...(hasSignText ? { untrustedSignTextNotice: UNTRUSTED_SIGN_TEXT_NOTICE } : {}),
+    };
+  }
 
   const coordsToScan: BlockPos[] = [];
   if (options.from !== undefined && options.to !== undefined) {

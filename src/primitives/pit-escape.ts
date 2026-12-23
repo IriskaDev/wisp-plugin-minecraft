@@ -253,7 +253,30 @@ export function resolvePitSupportCell(bot: McBotLike, pos: BlockPos): BlockPos |
       }
     }
   }
-  return best;
+  if (best !== null) {
+    return best;
+  }
+  // 贴墙底微沿悬空（如 ±0.3 碰撞箱挂在邻格实墙底砖边缘，中心脚下 1 格为空气、再下 1 格为坑底实心地面）
+  let hasWallBaseOverhang = false;
+  for (let cx = minCx; cx <= maxCx && !hasWallBaseOverhang; cx += 1) {
+    for (let cz = minCz; cz <= maxCz; cz += 1) {
+      if (cx === fx && cz === fz) continue;
+      if (isSolidFloor(bot, { x: cx, y: fy - 1, z: cz }) === true) {
+        hasWallBaseOverhang = true;
+        break;
+      }
+    }
+  }
+  if (
+    hasWallBaseOverhang &&
+    isPassable(bot, { x: fx, y: fy, z: fz }) === true &&
+    isPassable(bot, { x: fx, y: fy + 1, z: fz }) === true &&
+    canStandAtPitCell(bot, fx, fy - 1, fz) &&
+    !isInWaterBody(bot, { x: fx, y: fy - 1, z: fz })
+  ) {
+    return { x: fx, y: fy - 1, z: fz };
+  }
+  return null;
 }
 
 /**

@@ -1,11 +1,11 @@
 export const meta = {
   name: 'smelt_item',
-  description: '使用附近或指定熔炉/高炉/烟熏炉查看、装料烧炼并可中断地回收成品（默认保护工具/武器/护甲/食物/贵重物品不被误作燃料或原料）。',
+  description: '使用附近或指定熔炉/高炉/烟熏炉查看、装料点火或回收成品（默认装好原料与燃料后立即返回，让熔炉后台自动烧炼，过会儿用 mode:"take_output" 一次取回；仅在显式传 maxWaitMs > 0 时才原地等待）。',
   params: {
     mode: {
       type: 'string',
       default: 'smelt',
-      description: '操作模式：smelt（装料烧炼并收取成品）/ inspect（查看槽位与进度）/ take_output（仅收集现有成品）/ take_all（清空并取回炉内成品、原料与燃料）',
+      description: '操作模式：smelt（装料烧炼并收取成品）/ inspect（查看槽位与进度）/ take_output（仅收集现有成品）/ take_fuel（仅取回燃料槽剩余燃料，不影响原料与成品）/ take_all（清空并取回炉内成品、原料与燃料）',
     },
     inputItem: {
       type: 'string',
@@ -39,13 +39,13 @@ export const meta = {
     },
     maxWaitMs: {
       type: 'number',
-      default: 20000,
-      description: '装料后最长轮询等待烧炼成品时间（毫秒，0–120000；0 表示装好即返回）',
+      default: 0,
+      description: '装料后最长等待烧炼成品时间（毫秒，0–120000；默认 0 表示装好点火即返回，不用干等；需要原地等烤完时再显式传入正数）',
     },
     pollSliceMs: {
       type: 'number',
-      default: 800,
-      description: '等待成品之间的分段休眠检查间隔（毫秒，150–3000）',
+      default: 2500,
+      description: '显式等待成品时的轮询检查间隔（毫秒，150–5000，默认 2500）',
     },
   },
 };
@@ -196,7 +196,7 @@ export async function run(api, params) {
   }
 
   const rawMode = String(params?.mode ?? params?.action ?? 'smelt').trim().toLowerCase();
-  if (rawMode !== 'smelt' && rawMode !== 'inspect' && rawMode !== 'take_output' && rawMode !== 'take_all') {
+  if (rawMode !== 'smelt' && rawMode !== 'inspect' && rawMode !== 'take_output' && rawMode !== 'take_fuel' && rawMode !== 'take_all') {
     return {
       ok: false,
       outcome: 'failure',
@@ -369,6 +369,48 @@ export async function run(api, params) {
       };
     }
 
+    if (rawMode === 'take_fuel') {
+      const res = await api.actions.useFurnace({ position: targetPos, action: 'take_fuel' });
+      if (api.aborted || res?.outcome === 'interrupted') {
+        const abortFurnace = res?.furnace ?? res?.output?.furnace ?? null;
+        return {
+          ok: false,
+          outcome: 'interrupted',
+          reason: res?.reason ?? 'aborted',
+          mode: 'take_fuel',
+          position: targetPos,
+          ...(abortFurnace !== null ? { furnace: abortFurnace } : {}),
+        };
+      }
+      if (!isActionOk(res)) {
+        const failFurnace = res?.furnace ?? res?.output?.furnace ?? null;
+        return {
+          ok: false,
+          outcome: res?.outcome ?? 'failure',
+          reason: res?.reason ?? 'furnace_take_failed',
+          ...(typeof res?.detail === 'string' && res.detail.trim() !== '' ? { detail: res.detail.trim() } : {}),
+          mode: 'take_fuel',
+          position: targetPos,
+          ...(res?.containerType ? { containerType: res.containerType } : {}),
+          ...(failFurnace !== null ? { furnace: failFurnace } : {}),
+        };
+      }
+      const out = res.output ?? res;
+      const takenFuel = out.takenFuel ?? null;
+      const tookCount = out.tookCount ?? takenFuel?.count ?? 0;
+      return {
+        ok: true,
+        outcome: 'success',
+        status: tookCount > 0 ? 'taken_fuel' : 'empty_fuel',
+        mode: 'take_fuel',
+        position: out.position ?? targetPos,
+        containerType: out.containerType ?? 'furnace',
+        ...(takenFuel ? { takenFuel, fuelItem: takenFuel.itemName } : {}),
+        tookCount,
+        furnace: out.furnace ?? null,
+      };
+    }
+
     if (rawMode === 'take_all') {
       const res = await api.actions.useFurnace({ position: targetPos, action: 'take_all' });
       if (api.aborted || res?.outcome === 'interrupted') {
@@ -480,12 +522,12 @@ export async function run(api, params) {
     const maxWaitMs =
       typeof maxWaitRaw === 'number' && Number.isFinite(maxWaitRaw)
         ? Math.max(0, Math.min(120_000, Math.floor(maxWaitRaw)))
-        : 20_000;
+        : 0;
     const pollSliceRaw = params?.pollSliceMs;
     const pollSliceMs =
       typeof pollSliceRaw === 'number' && Number.isFinite(pollSliceRaw)
-        ? Math.max(150, Math.min(3000, Math.floor(pollSliceRaw)))
-        : 800;
+        ? Math.max(150, Math.min(5000, Math.floor(pollSliceRaw)))
+        : 2500;
 
     const deadline = Date.now() + maxWaitMs;
     while (smeltedCount < desiredCount && Date.now() < deadline && !api.aborted) {
@@ -508,7 +550,7 @@ export async function run(api, params) {
 
       const pollRes = await api.actions.useFurnace({
         position: targetPos,
-        action: 'take_output',
+        action: 'inspect',
       });
       if (api.aborted || pollRes?.outcome === 'interrupted') {
         return {
@@ -539,16 +581,65 @@ export async function run(api, params) {
         };
       }
       const pollOut = pollRes.output ?? pollRes;
-      if (pollOut.takenOutput && (pollOut.takenOutput.count ?? 0) > 0) {
-        smeltedCount += pollOut.takenOutput.count;
-        outputItemName = pollOut.takenOutput.itemName ?? outputItemName;
+      const f = pollOut.furnace ?? null;
+      if (f) {
+        lastFurnaceSnap = f;
       }
-      if (pollOut.furnace) {
-        lastFurnaceSnap = pollOut.furnace;
-        const f = pollOut.furnace;
-        if ((!f.input && !f.output) || (f.input && !f.output && !f.burning && !f.fuel)) {
+
+      const readyOutCount = f?.output?.count ?? 0;
+      const noInputLeft = !f?.input;
+      const fuelExhausted = Boolean(f?.input && !f?.burning && !f?.fuel);
+      const reachedDeadline = Date.now() >= deadline;
+      const targetReady = readyOutCount >= desiredCount - smeltedCount || readyOutCount >= 64;
+      const shouldTakeNow =
+        readyOutCount > 0 && (targetReady || noInputLeft || fuelExhausted || reachedDeadline);
+
+      if (shouldTakeNow) {
+        const takeRes = await api.actions.useFurnace({
+          position: targetPos,
+          action: 'take_output',
+        });
+        if (api.aborted || takeRes?.outcome === 'interrupted') {
+          return {
+            ok: false,
+            outcome: 'interrupted',
+            reason: takeRes?.reason ?? 'aborted',
+            position: targetPos,
+            containerType: furnaceType,
+            inputItem: resolvedInputName,
+            outputItem: outputItemName,
+            smeltedCount,
+            loadedInputCount,
+            ...(previousOutput !== null ? { previousOutput } : {}),
+          };
+        }
+        if (!isActionOk(takeRes)) {
+          return {
+            ok: false,
+            outcome: takeRes?.outcome ?? 'failure',
+            reason: takeRes?.reason ?? 'furnace_take_failed',
+            position: targetPos,
+            containerType: furnaceType,
+            inputItem: resolvedInputName,
+            outputItem: outputItemName,
+            smeltedCount,
+            loadedInputCount,
+            ...(previousOutput !== null ? { previousOutput } : {}),
+          };
+        }
+        const takeOut = takeRes.output ?? takeRes;
+        if (takeOut.takenOutput && (takeOut.takenOutput.count ?? 0) > 0) {
+          smeltedCount += takeOut.takenOutput.count;
+          outputItemName = takeOut.takenOutput.itemName ?? outputItemName;
+        }
+        if (takeOut.furnace) {
+          lastFurnaceSnap = takeOut.furnace;
+        }
+        if (smeltedCount >= desiredCount || noInputLeft || fuelExhausted || reachedDeadline) {
           break;
         }
+      } else if ((!f?.input && !f?.output) || fuelExhausted) {
+        break;
       }
     }
 
@@ -567,6 +658,11 @@ export async function run(api, params) {
       };
     }
 
+    const stillSmelting = Boolean(
+      lastFurnaceSnap?.input && (lastFurnaceSnap.burning || lastFurnaceSnap.fuel),
+    );
+    const remainingInputCount = lastFurnaceSnap?.input?.count ?? 0;
+
     return {
       ok: true,
       outcome: 'success',
@@ -577,6 +673,8 @@ export async function run(api, params) {
       outputItem: outputItemName,
       smeltedCount,
       loadedInputCount,
+      stillSmelting,
+      remainingInputCount,
       ...(previousOutput !== null ? { previousOutput } : {}),
       ...(loadedFuelItem !== null ? { fuelItem: loadedFuelItem } : {}),
       ...(loadedFuelCount > 0 ? { loadedFuelCount } : {}),

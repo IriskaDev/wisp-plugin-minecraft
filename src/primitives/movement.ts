@@ -1246,9 +1246,10 @@ async function navigateByCerebellum(
       const planCapMs = activeTier.isExact && tierIdx + 1 < tiers.length ? 800 : 1500;
       const planScale = activeTier.isExact && tierIdx + 1 < tiers.length ? 0.35 : 0.4;
       const planTimeoutMs = Math.min(planCapMs, Math.max(150, Math.floor(remBudget * planScale)));
+      const minVertIterFloor = Math.abs(ty - curPos.y) >= 3 ? 7_000 : 4_000;
       const dynamicMaxIterations =
         basePlannerOpts.maxIterations ??
-        Math.min(12_000, Math.max(4_000, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 160)));
+        Math.min(12_000, Math.max(minVertIterFloor, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 160)));
       const plan: MovePlan = planner.plan(mcBot, curPos, goal, {
         ...basePlannerOpts,
         maxIterations: dynamicMaxIterations,
@@ -2097,8 +2098,7 @@ async function followEntityByCerebellum(
     return true;
   };
 
-  const horizShiftThreshold = Math.max(1.5, distance * 0.5);
-  const vertShiftThreshold = 1.0;
+  const vertShiftThreshold = Math.max(1.6, verticalTolerance);
   let iterations = 0;
   let partialAttempts = 0;
   let lastAttemptPos: { x: number; y: number; z: number } | null = start;
@@ -2323,6 +2323,23 @@ async function followEntityByCerebellum(
         }
       }
 
+      let activeGoalPos = { ...goalPos };
+      let lastTargetShiftPlanAtMs = Date.now();
+      const hasTargetShifted = (
+        curSelf: { readonly x: number; readonly y: number; readonly z: number },
+        curTargetPos: { readonly x: number; readonly y: number; readonly z: number },
+      ): boolean => {
+        const distToTarget = horizontalDistance(curSelf, curTargetPos);
+        const effectiveHorizShift = Math.max(2.5, distance * 0.75, Math.min(8.0, distToTarget * 0.35));
+        const movedH = horizontalDistance(curTargetPos, activeGoalPos);
+        const movedV = Math.abs(curTargetPos.y - activeGoalPos.y);
+        const sinceLastMs = Date.now() - lastTargetShiftPlanAtMs;
+        if (sinceLastMs < 650 && movedH < Math.max(6.0, effectiveHorizShift * 1.6)) {
+          return false;
+        }
+        return movedH >= effectiveHorizShift || movedV >= vertShiftThreshold;
+      };
+
       const watchHandle = setInterval(() => {
         if (segmentAbort.signal.aborted) return;
         const aliveNow = ctx.checkAlive();
@@ -2346,13 +2363,6 @@ async function followEntityByCerebellum(
         if (!continuous && curSelf !== null && isTargetInRange(curSelf, curTarget.position)) {
           abortState.reason = 'reached_early';
           segmentAbort.abort();
-          return;
-        }
-        const targetMovedHoriz = horizontalDistance(curTarget.position, goalPos);
-        const targetMovedVert = Math.abs(curTarget.position.y - goalPos.y);
-        if (targetMovedHoriz >= horizShiftThreshold || targetMovedVert >= vertShiftThreshold) {
-          abortState.reason = 'target_shifted';
-          segmentAbort.abort();
         }
       }, 80);
       (watchHandle as { unref?: () => void }).unref?.();
@@ -2363,6 +2373,32 @@ async function followEntityByCerebellum(
           timeoutMs: execBudget,
           maxReplans: 2,
           signal: segmentAbort.signal,
+          checkTargetShiftReplan: (curPos) => {
+            if (segmentAbort.signal.aborted || ctx.signal?.aborted) return null;
+            const c = ctx.checkAlive();
+            if (!c.ok || ctx.isRecovering?.() === true) return null;
+            const curTarget = resolveEntity(targetRef);
+            if (curTarget === null) return null;
+            if (!hasTargetShifted(curPos, curTarget.position)) return null;
+            const left = Math.min(ctx.remainingMs, deadlineMs - (Date.now() - started));
+            if (left < 120) return null;
+            lastTargetShiftPlanAtMs = Date.now();
+            const nextGoal = buildGoal({
+              x: curTarget.position.x,
+              y: curTarget.position.y,
+              z: curTarget.position.z,
+            });
+            const nextPlan = planner.plan(mcBot, curPos, nextGoal, {
+              ...basePlannerOpts,
+              ...(navBlockedEdges.size > 0 ? { blockedEdges: navBlockedEdges } : {}),
+              timeoutMs: Math.min(600, Math.max(120, Math.floor(left * 0.3))),
+            });
+            if (nextPlan.moves.length > 0 || nextPlan.status === 'success') {
+              activeGoalPos = { ...curTarget.position };
+              return { plan: nextPlan, goal: nextGoal };
+            }
+            return null;
+          },
           replan: (replanPos, replanCtx) => {
             if (replanCtx?.reason === 'step_timeout' && replanCtx.failedStep !== undefined) {
               const edgeKey = formatDirectedMoveEdgeKey(replanCtx.failedStep.from, replanCtx.failedStep.to);
@@ -3423,16 +3459,48 @@ export function emote(bot: MovableBot) {
         ? (args as Record<string, Json>)
         : {};
     const rawKind = typeof a['kind'] === 'string' ? a['kind'].trim() : 'crouch_nod';
-    const kind: 'crouch_nod' | 'crouch' | 'nod' | 'jump_cheer' =
-      rawKind === 'crouch' || rawKind === 'nod' || rawKind === 'jump_cheer'
+    const kind: 'crouch_nod' | 'crouch' | 'nod' | 'jump_cheer' | 'snuggle' =
+      rawKind === 'crouch' || rawKind === 'nod' || rawKind === 'jump_cheer' || rawKind === 'snuggle'
         ? rawKind
         : 'crouch_nod';
+    const rawDurationMs =
+      typeof a['durationMs'] === 'number' && Number.isFinite(a['durationMs'])
+        ? a['durationMs']
+        : undefined;
+    const crouchDurationMs = Math.min(8000, Math.max(120, Math.floor(rawDurationMs ?? 280)));
+    const snuggleDurationMs = Math.min(8000, Math.max(400, Math.floor(rawDurationMs ?? 3500)));
+
+    const staticTargetPos: { readonly x: number; readonly y: number; readonly z: number } | null = (() => {
+      const p = a['position'];
+      if (p === null || p === undefined || typeof p !== 'object' || Array.isArray(p)) return null;
+      const rec = p as Record<string, Json>;
+      const x = Number(rec['x']);
+      const y = Number(rec['y']);
+      const z = Number(rec['z']);
+      return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? { x, y, z } : null;
+    })();
+    const targetHandle =
+      typeof a['handle'] === 'number' || typeof a['handle'] === 'string' ? String(a['handle']) : null;
+    const readLiveTargetPos = (): { readonly x: number; readonly y: number; readonly z: number } | null => {
+      if (targetHandle !== null && typeof ctx.resolveEntityPosition === 'function') {
+        const resolved = ctx.resolveEntityPosition(targetHandle);
+        if (
+          resolved !== null &&
+          Number.isFinite(resolved.x) &&
+          Number.isFinite(resolved.y) &&
+          Number.isFinite(resolved.z)
+        ) {
+          return { x: resolved.x, y: resolved.y, z: resolved.z };
+        }
+      }
+      return staticTargetPos;
+    };
 
     let baseYaw = typeof bot.entity?.yaw === 'number' && Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0;
     let basePitch =
       typeof bot.entity?.pitch === 'number' && Number.isFinite(bot.entity.pitch) ? bot.entity.pitch : 0;
 
-    if (a['position'] !== undefined || a['handle'] !== undefined) {
+    if (kind !== 'snuggle' && (a['position'] !== undefined || a['handle'] !== undefined)) {
       const lookRes = await faceTarget(
         {
           ...(a['position'] !== undefined ? { position: a['position'] } : {}),
@@ -3468,6 +3536,9 @@ export function emote(bot: MovableBot) {
       return null;
     };
 
+    let snuggleHeldMs = 0;
+    let snuggledClose = false;
+
     try {
       if (kind === 'crouch' || kind === 'crouch_nod') {
         bot.setControlState?.('sneak', true);
@@ -3491,7 +3562,53 @@ export function emote(bot: MovableBot) {
         }
       };
 
-      if (kind === 'nod' || kind === 'crouch_nod') {
+      if (kind === 'snuggle') {
+        let sliceIdx = 0;
+        let movingForward = false;
+        while (snuggleHeldMs < snuggleDurationMs) {
+          const self = positionOf(bot);
+          const targetPos = readLiveTargetPos();
+          if (self !== null && targetPos !== null) {
+            const dx = targetPos.x - self.x;
+            const dz = targetPos.z - self.z;
+            const horiz = Math.hypot(dx, dz);
+            const dy = Math.abs(targetPos.y - self.y);
+            if (sliceIdx % 3 === 0) {
+              const nodRatio = snuggleHeldMs / snuggleDurationMs;
+              // 低头贴近并伴随轻柔蹭蹭起伏（mineflayer 中负 pitch 为低头，约 -26° ~ -36°）
+              const nuzzleWave = Math.sin(nodRatio * Math.PI * 2) * 0.08;
+              const aimYaw = Math.atan2(-dx, -dz);
+              const aimPitch = Math.max(-Math.PI / 2 + 0.1, Math.min(-0.35, -0.54 - nuzzleWave));
+              const lookErr = await safeLook(aimYaw, aimPitch);
+              if (lookErr !== null) return lookErr;
+            }
+
+            const shouldShuffleCloser = horiz > 0.95 && horiz <= 3.5 && dy <= 1.25;
+            if (shouldShuffleCloser && !movingForward) {
+              bot.setControlState?.('forward', true);
+              movingForward = true;
+            } else if (!shouldShuffleCloser && movingForward) {
+              bot.setControlState?.('forward', false);
+              movingForward = false;
+            }
+            if (horiz <= 1.5 && dy <= 1.25) {
+              snuggledClose = true;
+            }
+          } else if (movingForward) {
+            bot.setControlState?.('forward', false);
+            movingForward = false;
+          }
+
+          const step = Math.min(50, snuggleDurationMs - snuggleHeldMs);
+          await sleep(step);
+          snuggleHeldMs += step;
+          sliceIdx += 1;
+          const still = ctx.checkAlive();
+          if (!still.ok) {
+            return { outcome: 'interrupted', reason: still.reason ?? '被中断', output: { kind } };
+          }
+        }
+      } else if (kind === 'nod' || kind === 'crouch_nod') {
         // mineflayer physics.js: 负 pitch 为低头点头，不超过 -pi/2 + 0.1
         const nodPitch = Math.max(-Math.PI / 2 + 0.1, basePitch - 0.35);
         const lookErr1 = await safeLook(baseYaw, nodPitch);
@@ -3513,11 +3630,16 @@ export function emote(bot: MovableBot) {
         const intSettle = await sleepSliced(180);
         if (intSettle !== null) return intSettle;
       } else {
-        const intCrouch = await sleepSliced(280);
+        const intCrouch = await sleepSliced(crouchDurationMs);
         if (intCrouch !== null) return intCrouch;
       }
     } finally {
-      bot.setControlState?.('sneak', false);
+      if (kind === 'snuggle') {
+        bot.setControlState?.('forward', false);
+      }
+      if (kind === 'crouch' || kind === 'crouch_nod') {
+        bot.setControlState?.('sneak', false);
+      }
       if (kind === 'jump_cheer') {
         bot.setControlState?.('jump', false);
       }
@@ -3526,6 +3648,9 @@ export function emote(bot: MovableBot) {
     const after = ctx.checkAlive();
     if (!after.ok) {
       return { outcome: 'interrupted', reason: after.reason ?? '被中断', output: null };
+    }
+    if (kind === 'snuggle') {
+      return { outcome: 'success', output: { kind, heldMs: snuggleHeldMs, snuggledClose } };
     }
     return { outcome: 'success', output: { kind } };
   };

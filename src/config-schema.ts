@@ -10,9 +10,16 @@
 import type { JsonSchema } from '@wisp/plugin-api';
 import type { BotFactory } from './connection/bot-session.js';
 import type { CerebellumMovementBackend } from './primitives/movement.js';
+import type { VisionConfig } from './vision/types.js';
+
+/** 可序列化的 RGB-D 视觉与 OpenCV 快速识别配置。 */
+export type McVisionConfig = VisionConfig;
 
 /** 实体在 Minecraft 中死亡时的生命周期恢复策略。 */
 export type McDeathRecoveryPolicy = 'teardown' | 'respawn';
+
+/** 后台建筑蓝图设计的思考强度策略（`inherit` 表示跟随伙伴主思考强度）。 */
+export type McBlueprintReasoningEffort = 'inherit' | 'none' | 'low' | 'medium' | 'high' | 'max';
 
 /** 单个伙伴的 YSM 外观绑定规则对象。 */
 export interface McEntityAppearanceRule {
@@ -54,14 +61,18 @@ export interface McPluginJsonConfig {
   readonly autonomyRadiusBlocks?: number | null;
   /** 可选：YSM 模型目录清单 `wisp-ysm-catalog.json`（或包含该文件的目录）路径。 */
   readonly ysmCatalogPath?: string;
-  /** 可选：按伙伴配置 YSM 默认外观模型与衣柜白名单。 */
-  readonly ysmEntityModels?: McEntityAppearanceMap;
   /** 死亡恢复策略：`'teardown'` 立即销毁身体并上报 `died`；`'respawn'` 保持会话自动重生（默认 `'respawn'`）。 */
   readonly deathRecovery?: McDeathRecoveryPolicy;
+  /** 后台建筑蓝图设计的思考强度（默认 `'max'`；设为 `'inherit'` 跟随伙伴主思考强度）。 */
+  readonly blueprintReasoningEffort?: McBlueprintReasoningEffort;
+  /** 可选：双轨视觉系统配置（真实 3D WebGL 渲染 + OpenCV WASM 景深快速识别）。 */
+  readonly vision?: McVisionConfig;
 }
 
 /** 插件运行时完整配置（在 JSON 配置之外支持测试/宿主程序化注入依赖）。 */
 export interface McPluginConfig extends McPluginJsonConfig {
+  /** 可选（仅程序化/兼容旧配置）：按伙伴配置 YSM 默认外观模型与衣柜白名单；桌面端请改用伙伴级「游玩插件配置」。 */
+  readonly ysmEntityModels?: McEntityAppearanceMap;
   /** 可选：外观切模指令最小间隔（毫秒，0–60000，默认 1500）。 */
   readonly appearanceMinIntervalMs?: number;
   /** 可选：YSM 动作轮盘触发最小间隔（毫秒，0–60000，默认 1000；stop 免冷却）。 */
@@ -109,8 +120,10 @@ export interface ResolvedMcPluginConfig {
   readonly ysmEntityModels: Readonly<Record<string, ResolvedEntityAppearanceRule>>;
   readonly appearanceMinIntervalMs: number;
   readonly deathRecovery: McDeathRecoveryPolicy;
+  readonly blueprintReasoningEffort: McBlueprintReasoningEffort;
   readonly deathRespawnTimeoutMs: number;
   readonly emoteMinIntervalMs: number;
+  readonly vision: McVisionConfig & { readonly enabled: boolean };
   readonly now: () => number;
   readonly botFactory?: BotFactory;
   readonly cerebellumBackend?: CerebellumMovementBackend | null;
@@ -130,6 +143,7 @@ export const DEFAULT_HOSTILE_NEARBY_RADIUS = 8;
 export const DEFAULT_NO_SAFE_FOOD_COOLDOWN_MS = 240_000;
 export const DEFAULT_APPEARANCE_MIN_INTERVAL_MS = 1_500;
 export const DEFAULT_DEATH_RECOVERY: McDeathRecoveryPolicy = 'respawn';
+export const DEFAULT_BLUEPRINT_REASONING_EFFORT: McBlueprintReasoningEffort = 'max';
 export const DEFAULT_DEATH_RESPAWN_TIMEOUT_MS = 15_000;
 export const DEFAULT_EMOTE_MIN_INTERVAL_MS = 1_000;
 
@@ -182,46 +196,9 @@ export const MC_PLUGIN_CONFIG_SCHEMA: JsonSchema = {
       type: 'string',
       title: 'YSM 模型目录清单路径',
       description:
-        '可选：YSM wisp-ysm-catalog.json（或包含该文件的目录）路径；配置后实体可查看可选模型并在匹配自身形象时主动切换（留空关闭）',
+        '可选：YSM wisp-ysm-catalog.json（或包含该文件的目录）路径；配置后实体可查看可选模型并自由切换，亦可在各伙伴单独的「游玩插件配置」中指定默认模型或衣柜（留空关闭）',
       maxLength: 512,
       default: '',
-    },
-    ysmEntityModels: {
-      type: 'object',
-      title: '按伙伴绑定 YSM 外观模型',
-      description:
-        '可选：按伙伴名/entityId/游戏用户名（支持末尾 * 前缀通配）绑定固定模型或衣柜。示例：{"DeepSeekChan_1号机":"大肥鱼_大号V1.1.ysm","DeepSeekChan_*":{"defaultModel":"D蓝色大肥鱼.ysm","wardrobe":["D蓝色大肥鱼.ysm","蓝色大肥鱼(冬装)_1.2.ysm"]}}',
-      additionalProperties: {
-        oneOf: [
-          {
-            type: 'string',
-            minLength: 1,
-            maxLength: 128,
-          },
-          {
-            type: 'object',
-            properties: {
-              defaultModel: {
-                type: 'string',
-                minLength: 1,
-                maxLength: 128,
-              },
-              wardrobe: {
-                type: 'array',
-                items: {
-                  type: 'string',
-                  minLength: 1,
-                  maxLength: 128,
-                },
-                minItems: 1,
-                maxItems: 32,
-              },
-            },
-            additionalProperties: false,
-          },
-        ],
-      },
-      default: {},
     },
     deathRecovery: {
       type: 'string',
@@ -229,6 +206,101 @@ export const MC_PLUGIN_CONFIG_SCHEMA: JsonSchema = {
       description: '实体在游戏中死亡后的会话处理方式：respawn 保持连接自动重生（默认）；teardown 上报死亡并卸载身体',
       enum: ['teardown', 'respawn'],
       default: DEFAULT_DEATH_RECOVERY,
+    },
+    blueprintReasoningEffort: {
+      type: 'string',
+      title: '蓝图设计思考强度',
+      description:
+        '建筑蓝图后台设计的思考强度：max 最高（默认）、inherit 跟随伙伴档案主设置，或显式指定 none / low / medium / high / max',
+      enum: ['inherit', 'none', 'low', 'medium', 'high', 'max'],
+      default: DEFAULT_BLUEPRINT_REASONING_EFFORT,
+    },
+    vision: {
+      type: 'object',
+      title: 'RGB-D 图像视觉与 OpenCV 快速识别',
+      description:
+        '可选：启用后向实体挂载 mc_vision_look（慢速真看图）、mc_vision_cv（快速 OpenCV+景深）与 mc_vision_pattern（自编视觉模式管理）工具。',
+      properties: {
+        enabled: {
+          type: 'boolean',
+          title: '启用视觉工具',
+          description: '是否挂载 RGB-D 视觉与 OpenCV 快速识别工具（默认关闭）',
+          default: false,
+        },
+        clientJarPath: {
+          type: 'string',
+          title: 'MC 客户端 JAR 路径',
+          description: '用于读取原版方块模型与纹理的客户端 JAR 路径（同时自动探测同级启用材质包与 mods 贴图）',
+          maxLength: 512,
+          default: '',
+        },
+        resourcePackPaths: {
+          type: 'array',
+          title: '附加材质包路径列表（可选）',
+          description: '可选：自定义资源包 ZIP 或目录路径列表（优先级高于原版 JAR，留空自动读取同目录 options.txt 中启用的材质包）',
+          items: { type: 'string', maxLength: 512 },
+          maxItems: 16,
+          default: [],
+        },
+        modsDir: {
+          type: 'string',
+          title: 'Mod 目录路径（可选）',
+          description: '可选：存放 Mod JAR 的目录，用于加载 Mod 方块模型与贴图（留空自动探测客户端 JAR 同级 mods 目录）',
+          maxLength: 512,
+          default: '',
+        },
+        electronPath: {
+          type: 'string',
+          title: 'Electron 可执行文件路径',
+          description: '用于离屏 WebGL2 三维渲染的 Electron 路径（留空时自动探测，不可用时回退软件光追）',
+          maxLength: 512,
+          default: '',
+        },
+        companionCameraUrl: {
+          type: 'string',
+          title: '伴生相机 Mod HTTP 地址（可选）',
+          description: '可选：NeoForge 伴生相机 Mod 地址（如 http://127.0.0.1:25580），用于直接抓取含加密 YSM 与光影的实机画面',
+          maxLength: 512,
+          default: '',
+        },
+        ysmPacksDir: {
+          type: 'string',
+          title: '未加密 YSM 模型包目录（可选）',
+          description: '可选：存放未加密 Bedrock .geo.json + .png YSM 模型的目录，用于在离屏渲染器中直接绘制模型几何',
+          maxLength: 512,
+          default: '',
+        },
+        defaultWidth: {
+          type: 'integer',
+          title: '默认图像宽度 (px)',
+          minimum: 160,
+          maximum: 960,
+          default: 640,
+        },
+        defaultHeight: {
+          type: 'integer',
+          title: '默认图像高度 (px)',
+          minimum: 120,
+          maximum: 540,
+          default: 360,
+        },
+        maxViewDistance: {
+          type: 'integer',
+          title: '最大渲染视野距离 (格)',
+          minimum: 12,
+          maximum: 160,
+          default: 96,
+        },
+        idleShutdownMs: {
+          type: 'integer',
+          title: '渲染进程空闲自动回收时长 (ms)',
+          minimum: 0,
+          maximum: 3600000,
+          default: 180000,
+        },
+      },
+      additionalProperties: false,
+      default: { enabled: false },
     },
   },
   additionalProperties: false,
@@ -269,6 +341,20 @@ function resolveAutonomyRadius(raw: unknown): number | null {
 function resolveDeathRecovery(raw: unknown): McDeathRecoveryPolicy {
   if (raw === 'teardown' || raw === 'respawn') return raw;
   return DEFAULT_DEATH_RECOVERY;
+}
+
+function resolveBlueprintReasoningEffort(raw: unknown): McBlueprintReasoningEffort {
+  if (
+    raw === 'inherit' ||
+    raw === 'none' ||
+    raw === 'low' ||
+    raw === 'medium' ||
+    raw === 'high' ||
+    raw === 'max'
+  ) {
+    return raw;
+  }
+  return DEFAULT_BLUEPRINT_REASONING_EFFORT;
 }
 
 const UNSAFE_APPEARANCE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -430,6 +516,110 @@ export function resolveEntityAppearancePolicy(
   return best !== null ? { matchedKey: best.key, ...best.rule } : null;
 }
 
+/** 构造伙伴级 Minecraft 游玩配置 Schema 所需的精简 YSM 模型选项。 */
+export interface McEntityConfigModelOption {
+  readonly modelId: string;
+  readonly name?: string;
+}
+
+/**
+ * 依据当前已加载的 YSM 模型目录构造伙伴级游玩插件配置 Schema（供 `GameAdapter.getEntityConfigSchema` 返回）。
+ *
+ * 使用受限 JSON Schema 的 `oneOf: [{ const, title }]`（单选下拉）与 `array + items.oneOf`（多选勾选框），
+ * 全留空时伙伴进服后可从完整目录中自由选模。
+ */
+export function buildMcEntityConfigSchema(
+  models: readonly McEntityConfigModelOption[],
+): JsonSchema | null {
+  const seen = new Set<string>();
+  const branches: Array<{ readonly const: string; readonly title: string }> = [];
+  for (const model of models) {
+    const id = normalizeAppearanceRef(model.modelId);
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    const displayName = typeof model.name === 'string' ? model.name.trim() : '';
+    const title = displayName !== '' && displayName !== id ? `${displayName}（${id}）` : id;
+    branches.push({ const: id, title });
+  }
+  if (branches.length === 0) return null;
+
+  return {
+    type: 'object',
+    title: 'Minecraft 伙伴外观配置',
+    description: '为当前伙伴单独设置 YSM 外观模型或衣柜；全部留空则进服后由伙伴自由挑选。',
+    properties: {
+      ysmDefaultModel: {
+        type: 'string',
+        title: '默认 YSM 外观模型',
+        description: '可选：留空则由伙伴进服后自由挑选；选择后入服自动穿戴该模型。',
+        oneOf: branches,
+      },
+      ysmWardrobe: {
+        type: 'array',
+        title: '允许切换的 YSM 衣柜',
+        description:
+          '可选：全不勾选时，若已选默认模型则固定单模，否则开放目录全部模型；勾选多项则限定该伙伴仅可在所选模型间切换。',
+        items: {
+          type: 'string',
+          oneOf: branches,
+        },
+        maxItems: MAX_ENTITY_APPEARANCE_WARDROBE_ITEMS,
+      },
+    },
+    additionalProperties: false,
+  };
+}
+
+/**
+ * 从伙伴级 `entityConfig` 解析该实体的 YSM 外观策略。
+ *
+ * 未配置 `ysmDefaultModel` 且未勾选 `ysmWardrobe` 时返回 `null`（交由伙伴自由选模）。
+ */
+export function resolveAppearancePolicyFromEntityConfig(
+  entityConfig: unknown,
+): ResolvedEntityAppearancePolicy | null {
+  if (entityConfig === null || typeof entityConfig !== 'object' || Array.isArray(entityConfig)) {
+    return null;
+  }
+  const obj = entityConfig as Record<string, unknown>;
+  const rule = normalizeSingleAppearanceRule({
+    defaultModel: obj['ysmDefaultModel'],
+    wardrobe: obj['ysmWardrobe'],
+  });
+  if (rule === null) return null;
+  return {
+    matchedKey: 'entityConfig',
+    ...rule,
+  };
+}
+
+function resolveVisionConfig(raw: McVisionConfig | undefined): McVisionConfig & { readonly enabled: boolean } {
+  const clientJarPath = resolveOptionalTrimmedString(raw?.clientJarPath);
+  const resourcePackPaths = Array.isArray(raw?.resourcePackPaths)
+    ? raw.resourcePackPaths
+        .filter((p): p is string => typeof p === 'string' && p.trim() !== '')
+        .map((p) => p.trim())
+        .slice(0, 16)
+    : [];
+  const modsDir = resolveOptionalTrimmedString(raw?.modsDir);
+  const electronPath = resolveOptionalTrimmedString(raw?.electronPath);
+  const companionCameraUrl = resolveOptionalTrimmedString(raw?.companionCameraUrl);
+  const ysmPacksDir = resolveOptionalTrimmedString(raw?.ysmPacksDir);
+  return {
+    enabled: raw?.enabled === true,
+    ...(clientJarPath !== null ? { clientJarPath } : {}),
+    ...(resourcePackPaths.length > 0 ? { resourcePackPaths } : {}),
+    ...(modsDir !== null ? { modsDir } : {}),
+    ...(electronPath !== null ? { electronPath } : {}),
+    ...(companionCameraUrl !== null ? { companionCameraUrl } : {}),
+    ...(ysmPacksDir !== null ? { ysmPacksDir } : {}),
+    defaultWidth: clampInt(raw?.defaultWidth, 640, 160, 960),
+    defaultHeight: clampInt(raw?.defaultHeight, 360, 120, 540),
+    maxViewDistance: clampInt(raw?.maxViewDistance, 96, 12, 160),
+    idleShutdownMs: clampInt(raw?.idleShutdownMs, 180_000, 0, 3_600_000),
+  };
+}
+
 /** 规范化用户/宿主传入的插件配置并补齐安全默认值。 */
 export function resolveMcPluginConfig(raw?: McPluginConfig): ResolvedMcPluginConfig {
   return {
@@ -467,6 +657,7 @@ export function resolveMcPluginConfig(raw?: McPluginConfig): ResolvedMcPluginCon
       60_000,
     ),
     deathRecovery: resolveDeathRecovery(raw?.deathRecovery),
+    blueprintReasoningEffort: resolveBlueprintReasoningEffort(raw?.blueprintReasoningEffort),
     deathRespawnTimeoutMs: clampInt(
       raw?.deathRespawnTimeoutMs,
       DEFAULT_DEATH_RESPAWN_TIMEOUT_MS,
@@ -479,6 +670,7 @@ export function resolveMcPluginConfig(raw?: McPluginConfig): ResolvedMcPluginCon
       0,
       60_000,
     ),
+    vision: resolveVisionConfig(raw?.vision),
     now: raw?.now ?? (() => Date.now()),
     ...(raw?.botFactory !== undefined ? { botFactory: raw.botFactory } : {}),
     ...(raw?.cerebellumBackend !== undefined ? { cerebellumBackend: raw.cerebellumBackend } : {}),

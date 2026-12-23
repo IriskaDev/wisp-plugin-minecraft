@@ -8,7 +8,7 @@
  *   - Case 3: 全封顶自然冰（ice / frosted_ice）敲开 1×1 洞并稳定爬上冰面（>= 2 切片）
  *   - Case 4: 低氧露头 y=62.05（oxygen < 18）绝不松 jump 早退，也不按 sneak 沉底；推进干岸或等待氧恢复 >= 18
  *   - Case 5: oxygenLevel === null 防误判（水中水草/水不误判出水，y=62.05 水面不早退）
- *   - Case 6: ProtectedZones 保护区、功能锚点（chest/torch）及 dense_ice 下严禁破冰（surface_ceiling_blocked）
+ *   - Case 6: ProtectedZones 保护区、功能锚点（chest/lantern）及 dense_ice 下严禁破冰（surface_ceiling_blocked）
  *   - Case 7: ProgressWatchdog（吃食/高优脱困暂停、挖矿进展监控与目标切换复位、双锚点防乒乓升级 stuck）
  *   - Case 8: pit-escape 4 种含水植物识水、isTrappedInPit=false、escapePit 返回 reason='in_water_not_pit'
  *   - Case 9: ProgressiveUnstuck 4 级渐进升级（门开启/黑名单/ProtectedZones 下禁清树叶/水中脱困/checkAlive 即时急停）
@@ -781,14 +781,14 @@ await test('Case 6：ProtectedZones 保护区、功能锚点邻格与 dense_ice 
     protectedBot._dispose();
   }
 
-  // 6b. 自然冰邻接功能锚点（chest / torch）即使未注册 ProtectedZone 也严禁破坏
+  // 6b. 自然冰邻接功能锚点（chest / lantern）即使未注册 ProtectedZone 也严禁破坏
   const anchorBot = makeSimBot({
     x: 0.5,
     y: 63,
     z: 0.5,
     oxygenLevel: 5,
     isInWater: true,
-    blocks: makeIcePoolBlocks([['0,66,0', 'torch']]),
+    blocks: makeIcePoolBlocks([['0,66,0', 'lantern']]),
   });
   try {
     const machine = new WaterEscapeMachine({ allowIceBreak: true });

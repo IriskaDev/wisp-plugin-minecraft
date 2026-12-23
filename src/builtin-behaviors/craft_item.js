@@ -1,16 +1,21 @@
 export const meta = {
   name: 'craft_item',
-  description: '在背包或工作台合成指定物品（支持原木自动展开与工作台自动靠近或临时放置）。',
+  description: '在背包或工作台合成指定物品（支持原木自动展开与工作台自动靠近或临时放置；mode:"repair" 支持背包 2×2 免费二合一无附魔受损工具）。',
   params: {
     itemName: {
       type: 'string',
       default: '',
-      description: '目标物品 ID（兼容 item / name / target 别名），例如 crafting_table / stone_pickaxe / torch / chest',
+      description: '目标物品 ID（兼容 item / name / target 别名），例如 crafting_table / stone_pickaxe / torch / chest；repair 模式下可留空自动挑最旧同类工具',
     },
     count: {
       type: 'number',
       default: 1,
       description: '目标产出份数（1–64，默认 1）',
+    },
+    mode: {
+      type: 'string',
+      default: 'craft',
+      description: '操作模式：craft（合成物品，默认）/ repair（背包 2×2 合并两件同类无附魔受损工具并+5%耐久，绝不合并附魔装备）',
     },
     autoExpandBase: {
       type: 'boolean',
@@ -232,9 +237,62 @@ async function safeReclaimTempTable(api, tempTable) {
 
 export async function run(api, params) {
   const p = params && typeof params === 'object' ? params : {};
+  const mode =
+    String(p.mode ?? p.action ?? 'craft')
+      .trim()
+      .toLowerCase() || 'craft';
   const itemName = [p.itemName, p.item, p.name, p.target, p.targetItem, p.recipe]
     .find((v) => typeof v === 'string' && v.trim() !== '')
     ?.trim() ?? '';
+
+  if (typeof api.actions.craft !== 'function') {
+    return {
+      ok: false,
+      outcome: 'failure',
+      reason: 'craft_primitive_unavailable',
+      ...(itemName ? { itemName } : {}),
+    };
+  }
+
+  if (mode === 'repair') {
+    const repairRes = await api.actions.craft({
+      mode: 'repair',
+      ...(itemName ? { itemName } : {}),
+    });
+    if (api.aborted || repairRes?.outcome === 'interrupted') {
+      return {
+        ok: false,
+        outcome: 'aborted',
+        mode: 'repair',
+        reason: repairRes?.reason ?? 'aborted',
+        ...(itemName ? { itemName } : {}),
+      };
+    }
+    if (isActionOk(repairRes)) {
+      return {
+        ok: true,
+        outcome: 'success',
+        mode: 'repair',
+        itemName: repairRes?.itemName ?? itemName,
+        mergedCount: repairRes?.mergedCount ?? 2,
+        ...(typeof repairRes?.resultRemainingDurability === 'number'
+          ? { resultRemainingDurability: repairRes.resultRemainingDurability }
+          : {}),
+        ...(typeof repairRes?.maxDurability === 'number'
+          ? { maxDurability: repairRes.maxDurability }
+          : {}),
+      };
+    }
+    return {
+      ok: false,
+      outcome: 'failure',
+      mode: 'repair',
+      reason: repairRes?.reason ?? 'repair_failed',
+      ...(repairRes?.itemName || itemName ? { itemName: repairRes?.itemName ?? itemName } : {}),
+      ...(repairRes?.detail ? { detail: repairRes.detail } : {}),
+    };
+  }
+
   if (!itemName) {
     return {
       ok: false,
@@ -244,15 +302,6 @@ export async function run(api, params) {
     };
   }
   const rawCount = p.amount ?? p.targetCount ?? p.count ?? 1;
-
-  if (typeof api.actions.craft !== 'function') {
-    return {
-      ok: false,
-      outcome: 'failure',
-      reason: 'craft_primitive_unavailable',
-      itemName,
-    };
-  }
 
   const count = Math.max(1, Math.min(64, Math.floor(Number(rawCount) || 1)));
   const autoExpandBase = params?.autoExpandBase !== false;

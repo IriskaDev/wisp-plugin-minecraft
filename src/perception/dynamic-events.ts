@@ -167,6 +167,7 @@ export function classifySoundEvent(
 ): ClassifiedSoundEvent | null {
   const norm = normalizeIdToken(rawSoundName);
   if (norm === '') return null;
+  const normDot = norm.replace(/_/g, '.');
 
   let distance: number | null = null;
   let directionCn: string | null = null;
@@ -188,55 +189,58 @@ export function classifySoundEvent(
   let label = '';
   let isDanger = false;
 
-  if (norm.includes('creeper.primed') || norm.includes('creeper_primed')) {
+  if (normDot.includes('creeper.primed')) {
     category = 'creeper_primed';
     label = '苦力怕嗤嗤引信声';
     isDanger = true;
-  } else if (norm.includes('tnt.primed') || norm.includes('tnt_primed')) {
+  } else if (normDot.includes('tnt.primed')) {
     category = 'tnt_primed';
     label = 'TNT 引信嘶响';
     isDanger = true;
-  } else if (norm.includes('explode') || norm.includes('explosion')) {
+  } else if (normDot.includes('explode') || normDot.includes('explosion')) {
     category = 'explosion';
     label = '剧烈爆炸声';
     isDanger = true;
-  } else if (norm.includes('lightning_bolt') || norm.includes('thunder')) {
+  } else if (normDot.includes('lightning.bolt') || normDot.includes('thunder')) {
     category = 'thunder';
     label = '雷鸣轰响';
   } else if (
-    norm.includes('chest.open') ||
-    norm.includes('chest.locked') ||
-    norm.includes('barrel.open') ||
-    norm.includes('enderchest.open')
+    normDot.includes('chest.open') ||
+    normDot.includes('chest.locked') ||
+    normDot.includes('barrel.open') ||
+    normDot.includes('enderchest.open') ||
+    normDot.includes('ender.chest.open')
   ) {
     category = 'chest_open';
     label = '近处传来开箱声';
   } else if (
-    norm.includes('door.open') ||
-    norm.includes('door.close') ||
-    norm.includes('fence_gate') ||
-    norm.includes('trapdoor')
+    normDot.includes('door.open') ||
+    normDot.includes('door.close') ||
+    normDot.includes('fence.gate') ||
+    normDot.includes('trapdoor')
   ) {
     category = 'door_toggle';
     label = '附近传来开关门声';
-  } else if (norm.includes('anvil.use') || norm.includes('anvil.land') || norm.includes('anvil.destroy')) {
+  } else if (normDot.includes('anvil.use') || normDot.includes('anvil.land') || normDot.includes('anvil.destroy')) {
     category = 'anvil_use';
     label = '附近传来锻造铁砧敲击声';
-  } else if (norm.includes('portal')) {
+  } else if (normDot.includes('portal')) {
     category = 'portal_hum';
     label = '附近传来传送门嗡鸣声';
   } else if (
-    norm.includes('zombie.') ||
-    norm.includes('skeleton.') ||
-    norm.includes('spider.') ||
-    norm.includes('witch.') ||
-    norm.includes('enderman.') ||
-    norm.includes('pillager.') ||
-    norm.includes('warden.')
+    normDot.includes('zombie.') ||
+    normDot.includes('skeleton.') ||
+    normDot.includes('spider.') ||
+    normDot.includes('witch.') ||
+    normDot.includes('enderman.') ||
+    normDot.includes('pillager.') ||
+    normDot.includes('warden.') ||
+    normDot.includes('breeze.') ||
+    normDot.includes('bogged.')
   ) {
     category = 'hostile_near';
     label = '附近听到敌对生物声响';
-  } else if (norm.includes('splash') || norm.includes('swim')) {
+  } else if (normDot.includes('splash') || normDot.includes('swim')) {
     category = 'water_splash';
     label = '附近传来落水或拍水声';
   }
@@ -365,6 +369,13 @@ export class RecentDynamicEventsBuffer {
     this.#throttles.clear();
   }
 
+  delete(key: string): boolean {
+    const idx = this.#entries.findIndex((e) => e.key === key);
+    if (idx < 0) return false;
+    this.#entries.splice(idx, 1);
+    return true;
+  }
+
   tryThrottle(throttleKey: string, cooldownMs: number, nowMs: number): boolean {
     const until = this.#throttles.get(throttleKey);
     if (until !== undefined && nowMs < until) {
@@ -455,6 +466,7 @@ interface CrouchTrackState {
 
 interface GazeTrackState {
   lastTargetKey: string | null;
+  lastReportedTargetKey: string | null;
   lastTargetLabel: string;
   lastPosition: BodyPosition | null;
   consecutiveTicks: number;
@@ -560,6 +572,7 @@ export class NonVerbalSignalTracker {
       const existing = this.#gazes.get(pKey);
       if (existing !== undefined) {
         existing.lastTargetKey = null;
+        existing.lastReportedTargetKey = null;
         existing.consecutiveTicks = 0;
         existing.lastSeenMs = nowMs;
       }
@@ -569,6 +582,7 @@ export class NonVerbalSignalTracker {
     if (st === undefined) {
       st = {
         lastTargetKey: target.key,
+        lastReportedTargetKey: null,
         lastTargetLabel: target.label,
         lastPosition: target.position,
         consecutiveTicks: 1,
@@ -589,6 +603,11 @@ export class NonVerbalSignalTracker {
         target.position.z - st.lastPosition.z,
       ) <= 1.5;
 
+    if (st.lastReportedTargetKey !== null && (st.lastReportedTargetKey === target.key || nearPrevPos)) {
+      // 玩家持续停留在同一凝视点（例如挂机发呆），待视线移开后再重新触发
+      return null;
+    }
+
     if (
       (st.lastTargetKey === target.key || nearPrevPos) &&
       nowMs - st.windowStartMs <= GAZE_HOTSPOT_WINDOW_MS
@@ -598,6 +617,7 @@ export class NonVerbalSignalTracker {
       st.lastPosition = target.position;
       if (st.consecutiveTicks >= GAZE_HOTSPOT_MIN_TICKS && nowMs >= st.cooldownUntilMs) {
         st.consecutiveTicks = 0;
+        st.lastReportedTargetKey = target.key;
         st.cooldownUntilMs = nowMs + GAZE_HOTSPOT_COOLDOWN_MS;
         const p = target.position;
         return {
@@ -610,6 +630,7 @@ export class NonVerbalSignalTracker {
       }
     } else {
       st.lastTargetKey = target.key;
+      st.lastReportedTargetKey = null;
       st.lastTargetLabel = target.label;
       st.lastPosition = target.position;
       st.consecutiveTicks = 1;
@@ -651,16 +672,76 @@ const EFFECT_NAME_CN: Readonly<Record<string, string>> = {
   bad_omen: '不祥之兆',
   hero_of_the_village: '村庄英雄',
   darkness: '黑暗',
+  luck: '幸运',
+  unluck: '霉运',
+  trial_omen: '试炼之兆',
+  raid_omen: '袭击之兆',
   wind_charged: '蓄风',
   weaving: '盘丝',
   oozing: '渗浆',
   infested: '寄生',
 };
 
-/** 将状态效果 ID 转为自然中文名称（避免 `poison`/`wither` 等英文原名泄漏）。 */
-export function formatEffectNameCn(rawEffect: string): string {
+/** MC 1.21.1 状态效果数字 ID（1-based）到标准英文 key 映射。 */
+const MC_121_EFFECT_ID_TO_KEY: Readonly<Record<number, string>> = {
+  1: 'speed',
+  2: 'slowness',
+  3: 'haste',
+  4: 'mining_fatigue',
+  5: 'strength',
+  6: 'instant_health',
+  7: 'instant_damage',
+  8: 'jump_boost',
+  9: 'nausea',
+  10: 'regeneration',
+  11: 'resistance',
+  12: 'fire_resistance',
+  13: 'water_breathing',
+  14: 'invisibility',
+  15: 'blindness',
+  16: 'night_vision',
+  17: 'hunger',
+  18: 'weakness',
+  19: 'poison',
+  20: 'wither',
+  21: 'health_boost',
+  22: 'absorption',
+  23: 'saturation',
+  24: 'glowing',
+  25: 'levitation',
+  26: 'luck',
+  27: 'unluck',
+  28: 'slow_falling',
+  29: 'conduit_power',
+  30: 'dolphins_grace',
+  31: 'bad_omen',
+  32: 'hero_of_the_village',
+  33: 'darkness',
+  34: 'trial_omen',
+  35: 'raid_omen',
+  36: 'wind_charged',
+  37: 'weaving',
+  38: 'oozing',
+  39: 'infested',
+};
+
+/** 将状态效果 ID（字符串或数字 / `effect_19`）转为自然中文名称（避免 `poison`/`wither`/`effect_19` 泄漏）。 */
+export function formatEffectNameCn(rawEffect: string | number): string {
+  if (typeof rawEffect === 'number') {
+    if (!Number.isFinite(rawEffect)) return '未知效果';
+    const key = MC_121_EFFECT_ID_TO_KEY[Math.floor(rawEffect)];
+    if (key !== undefined) return EFFECT_NAME_CN[key] ?? key;
+    return '未知效果';
+  }
   const norm = normalizeIdToken(rawEffect);
-  return EFFECT_NAME_CN[norm] ?? formatMcReadableName(norm, 'auto');
+  const direct = EFFECT_NAME_CN[norm];
+  if (direct !== undefined) return direct;
+  const numMatch = /^(?:effect_)?(\d+)$/.exec(norm);
+  if (numMatch?.[1] !== undefined) {
+    const key = MC_121_EFFECT_ID_TO_KEY[Number(numMatch[1])];
+    if (key !== undefined) return EFFECT_NAME_CN[key] ?? key;
+  }
+  return formatMcReadableName(norm, 'auto');
 }
 
 /** 格式化收礼来源归因文本。 */

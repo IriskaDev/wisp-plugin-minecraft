@@ -21,6 +21,7 @@ import {
   readRawBlockProps,
 } from '../primitives/block-meta.js';
 import {
+  createCachedBlockReader,
   formatCompassBearingCn,
   formatCompassShortCn,
   isAirBlockName,
@@ -36,10 +37,11 @@ import { formatBiomeReadableCn, type BodyMedium, type ProprioceptionSnapshot } f
 import { REGION_GRID_SIZE, type RegionMemoryFeature } from './world-ledger.js';
 
 export type MacroTopographyMode = 'surface' | 'cavity';
-export type MacroTargetKind = 'all' | 'trees' | 'dry_land' | 'stone' | 'water' | 'markers' | 'structure';
+export type MacroTargetKind = 'all' | 'trees' | 'bamboo' | 'dry_land' | 'stone' | 'water' | 'markers' | 'structure';
 
 export type TerrainCategory =
   | 'trees'
+  | 'bamboo'
   | 'grassland'
   | 'shore'
   | 'stone'
@@ -66,6 +68,7 @@ export interface MacroSectorSummary {
   readonly loadedCount: number;
   readonly nearestDryLand: { readonly position: BlockPos; readonly distance: number } | null;
   readonly nearestTrees: { readonly position: BlockPos; readonly distance: number } | null;
+  readonly nearestBamboo?: { readonly position: BlockPos; readonly distance: number } | null;
   readonly nearestStone: { readonly position: BlockPos; readonly distance: number } | null;
   readonly isAllOcean: boolean;
 }
@@ -103,6 +106,8 @@ export interface MacroTopographySnapshot {
   readonly sectors: readonly MacroSectorSummary[];
   readonly landmarks: readonly MacroLandmark[];
   readonly regionImpressions: readonly MacroRegionImpression[];
+  readonly originY?: number;
+  readonly surroundingMedianY?: number | null;
 }
 
 interface SurfaceColumnHit {
@@ -138,10 +143,8 @@ const SAND_BLOCKS = new Set(['sand', 'red_sand', 'sandstone', 'red_sandstone', '
 const GRASS_BLOCKS = new Set(['grass_block', 'podzol', 'mycelium', 'dirt', 'coarse_dirt', 'rooted_dirt', 'moss_block']);
 const STONE_BLOCKS = new Set([
   'stone',
-  'cobblestone',
   'mossy_cobblestone',
   'deepslate',
-  'cobbled_deepslate',
   'andesite',
   'diorite',
   'granite',
@@ -154,6 +157,8 @@ const STONE_BLOCKS = new Set([
 ]);
 const SNOW_BLOCKS = new Set(['snow', 'snow_block', 'powder_snow', 'ice', 'packed_ice', 'blue_ice', 'frosted_ice']);
 const STRUCTURE_BLOCKS = new Set([
+  'cobblestone',
+  'cobbled_deepslate',
   'oak_planks',
   'spruce_planks',
   'birch_planks',
@@ -230,6 +235,8 @@ function terrainLabelCn(cat: TerrainCategory): string {
   switch (cat) {
     case 'trees':
       return '树林';
+    case 'bamboo':
+      return '竹林';
     case 'grassland':
       return '草原平地';
     case 'shore':
@@ -303,6 +310,9 @@ function classifyExposedSurfaceBlock(
   if (isModernStructureName(blockName)) {
     return { category: 'structure', isDryLand: true };
   }
+  if (blockName === 'bamboo' || blockName === 'bamboo_sapling') {
+    return { category: 'bamboo', isDryLand: true };
+  }
   if (isLogBlockName(blockName) || isLeafBlockName(blockName)) {
     return { category: 'trees', isDryLand: true };
   }
@@ -344,12 +354,12 @@ export function determineMacroMode(
   const cx = Math.floor(origin.x);
   const cy = Math.floor(origin.y);
   const cz = Math.floor(origin.z);
-  const head = safeReadBlockAt(bot, { x: cx, y: cy + 1, z: cz });
+  const head = safeReadBlockAt(bot, { x: cx, y: cy + 1, z: cz }, { includeBiome: false });
   const hasZeroSky = head?.skyLight === 0;
   const hasReducedSky = head?.skyLight !== null && head?.skyLight !== undefined && head.skyLight <= 8;
   let solidOverheadCount = 0;
-  for (let dy = 2; dy <= 32; dy += 1) {
-    const blk = safeReadBlockAt(bot, { x: cx, y: cy + dy, z: cz });
+  for (let dy = 2; dy <= 64; dy += dy < 32 ? 1 : 2) {
+    const blk = safeReadBlockAt(bot, { x: cx, y: cy + dy, z: cz }, { includeBiome: false });
     if (
       blk !== null &&
       !isAirBlockName(blk.name) &&
@@ -401,6 +411,7 @@ function probeTopExposedColumn(
   origin: BodyPosition,
   chunkLoadCache: Map<string, boolean | null>,
   isSelfPlacedBlock?: (pos: BlockPos, blockName: string) => boolean,
+  isEndDim = false,
 ): SurfaceColumnHit {
   const cx = Math.floor(sx) >> 4;
   const cz = Math.floor(sz) >> 4;
@@ -432,14 +443,25 @@ function probeTopExposedColumn(
 
   const originY = Math.floor(origin.y);
   const yTop = Math.min(319, originY + 48);
-  const yMin = Math.max(-64, originY - 24);
+  const yMin = isEndDim ? Math.max(0, originY - 32) : -64;
   let sawAirOrLoaded = false;
 
-  for (let y = yTop; y >= yMin; y -= 1) {
-    const sample = safeReadBlockAt(bot, { x: sx, y, z: sz });
-    if (sample === null) continue;
-    sawAirOrLoaded = true;
-    if (isAirBlockName(sample.name)) continue;
+  const findColumnHitY = (): { readonly y: number; readonly sample: RawBlockSample } | null => {
+    for (let y = yTop; y >= yMin; y -= 1) {
+      const sample = safeReadBlockAt(bot, { x: sx, y, z: sz }, { includeBiome: false });
+      if (sample === null) continue;
+      sawAirOrLoaded = true;
+      if (!isAirBlockName(sample.name)) {
+        return { y, sample };
+      }
+    }
+    return null;
+  };
+
+  const firstSolid = findColumnHitY();
+  if (firstSolid !== null) {
+    const y = firstSolid.y;
+    const sample = firstSolid.sample;
 
     // 非空气暴露顶面：绝不穿透不透明实心地层，仅在树冠或水面内微探深度
     let hitY = y;
@@ -449,7 +471,7 @@ function probeTopExposedColumn(
 
     if (isLeafBlockName(hitSample.name)) {
       for (let d = 1; d <= 5 && y - d >= yMin; d += 1) {
-        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz });
+        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz }, { includeBiome: false });
         if (below === null) break;
         if (isLogBlockName(below.name)) {
           hasLogUnderLeaves = true;
@@ -464,7 +486,7 @@ function probeTopExposedColumn(
     } else if (isWaterBlockName(hitSample.name)) {
       waterDepth = 1;
       for (let d = 1; d <= 5 && y - d >= yMin; d += 1) {
-        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz });
+        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz }, { includeBiome: false });
         if (below !== null && isWaterBlockName(below.name)) {
           waterDepth += 1;
         } else {
@@ -474,7 +496,7 @@ function probeTopExposedColumn(
     } else if (hitSample.name === 'ice' || hitSample.name === 'frosted_ice') {
       waterDepth = 0;
       for (let d = 1; d <= 5 && y - d >= yMin; d += 1) {
-        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz });
+        const below = safeReadBlockAt(bot, { x: sx, y: y - d, z: sz }, { includeBiome: false });
         if (below !== null && isWaterBlockName(below.name)) {
           waterDepth += 1;
         } else {
@@ -483,21 +505,24 @@ function probeTopExposedColumn(
       }
     }
 
+    const hitBiomeSample = safeReadBlockAt(bot, { x: sx, y: hitY, z: sz }, { includeBiome: true });
+    const hitBiomeName = hitBiomeSample?.biomeName ?? hitSample.biomeName;
+
     const classified = classifyExposedSurfaceBlock(
       hitSample.name,
-      hitSample.biomeName,
+      hitBiomeName,
       hitY,
       originY,
       waterDepth,
       hasLogUnderLeaves,
     );
 
-const CROPS_ON_SELF_FARMLAND: ReadonlySet<string> = new Set([
-  'wheat',
-  'carrots',
-  'potatoes',
-  'beetroots',
-]);
+    const CROPS_ON_SELF_FARMLAND: ReadonlySet<string> = new Set([
+      'wheat',
+      'carrots',
+      'potatoes',
+      'beetroots',
+    ]);
 
     const isSelfBuilt =
       classified.category === 'structure' &&
@@ -513,7 +538,7 @@ const CROPS_ON_SELF_FARMLAND: ReadonlySet<string> = new Set([
       distance,
       octant,
       category: classified.category,
-      biome: hitSample.biomeName,
+      biome: hitBiomeName,
       elevation: hitY,
       isDryLand: classified.isDryLand,
       waterDepth,
@@ -620,6 +645,7 @@ function buildSectorsFromHits(
     const counts = new Map<TerrainCategory, number>();
     let dryHit: SurfaceColumnHit | null = null;
     let treeHit: SurfaceColumnHit | null = null;
+    let bambooHit: SurfaceColumnHit | null = null;
     let stoneHit: SurfaceColumnHit | null = null;
     for (const h of loaded) {
       const effectiveCat: TerrainCategory =
@@ -627,6 +653,7 @@ function buildSectorsFromHits(
       counts.set(effectiveCat, (counts.get(effectiveCat) ?? 0) + 1);
       if (dryHit === null && h.isDryLand) dryHit = h;
       if (treeHit === null && h.category === 'trees') treeHit = h;
+      if (bambooHit === null && h.category === 'bamboo') bambooHit = h;
       if (stoneHit === null && (h.category === 'stone' || h.category === 'hills')) stoneHit = h;
     }
 
@@ -647,8 +674,11 @@ function buildSectorsFromHits(
     if (mode === 'cavity') {
       const maxD = loaded[loaded.length - 1]?.distance ?? 0;
       const extras: string[] = [];
+      if (counts.has('grassland')) extras.push('见天光出口');
       if (counts.has('markers')) extras.push('见火把');
-      if (counts.has('stone')) extras.push('见岩石/矿脉');
+      if (counts.has('structure')) extras.push('见箱子/设施');
+      if (counts.has('stone')) extras.push('见裸岩');
+      if (counts.has('water')) extras.push('有水源');
       if (counts.has('lava')) extras.push('有岩浆');
       summaryCn = `通道可延伸约 ${maxD} 格${extras.length > 0 ? `（${extras.join('、')}）` : ''}`;
     } else if (isAllOcean) {
@@ -661,11 +691,20 @@ function buildSectorsFromHits(
         parts.push(`近处${terrainLabelCn(near.category)}`);
       }
       parts.push(`主地貌${dominantLabelCn}`);
+      if (dryHit !== null && !near.isDryLand) {
+        parts.push(`${dryHit.distance}格处见干地(${dryHit.x},${dryHit.y + 1},${dryHit.z})`);
+      }
+      if (bambooHit !== null && dominantTerrain !== 'bamboo') {
+        parts.push(`${bambooHit.distance}格处见竹林`);
+      }
       if (treeHit !== null && dominantTerrain !== 'trees') {
         parts.push(`${treeHit.distance}格处见树林`);
-      } else if (dryHit !== null && !near.isDryLand) {
-        parts.push(`${dryHit.distance}格处见干地(${dryHit.x},${dryHit.y + 1},${dryHit.z})`);
-      } else if (far !== undefined && far.category !== near.category && far.category !== dominantTerrain) {
+      } else if (
+        !(dryHit !== null && !near.isDryLand) &&
+        far !== undefined &&
+        far.category !== near.category &&
+        far.category !== dominantTerrain
+      ) {
         parts.push(`远处转${terrainLabelCn(far.category)}`);
       }
       summaryCn = parts.join(' → ');
@@ -682,6 +721,7 @@ function buildSectorsFromHits(
       loadedCount: loaded.length,
       nearestDryLand: dryHit ? { position: { x: dryHit.x, y: dryHit.y + 1, z: dryHit.z }, distance: dryHit.distance } : null,
       nearestTrees: treeHit ? { position: { x: treeHit.x, y: treeHit.y + 1, z: treeHit.z }, distance: treeHit.distance } : null,
+      ...(bambooHit ? { nearestBamboo: { position: { x: bambooHit.x, y: bambooHit.y + 1, z: bambooHit.z }, distance: bambooHit.distance } } : {}),
       nearestStone: stoneHit ? { position: { x: stoneHit.x, y: stoneHit.y + 1, z: stoneHit.z }, distance: stoneHit.distance } : null,
       isAllOcean,
     };
@@ -692,6 +732,7 @@ function extractMacroLandmarks(
   hits: readonly SurfaceColumnHit[],
   inWaterNow: boolean,
   targetKind: MacroTargetKind,
+  mode: MacroTopographyMode = 'surface',
 ): readonly MacroLandmark[] {
   const loaded = hits.filter((h) => h.category !== 'unloaded').sort((a, b) => a.distance - b.distance);
   const picks: MacroLandmark[] = [];
@@ -718,6 +759,7 @@ function extractMacroLandmarks(
   if (inWaterNow || targetKind === 'dry_land') {
     tryPick('dry_land', '最近干岸/陆地', (h) => h.isDryLand && h.category !== 'ocean' && h.category !== 'water', 1);
   }
+  tryPick('bamboo', '竹林/竹子', (h) => h.category === 'bamboo', 0);
   tryPick('trees', '树林/树木', (h) => h.category === 'trees', 0);
   if (targetKind === 'all' || targetKind === 'structure') {
     const extStructHits = loaded.filter((h) => h.category === 'structure' && h.isSelfBuilt !== true);
@@ -761,7 +803,12 @@ function extractMacroLandmarks(
   tryPick('markers', '人工火把/路标', (h) => h.category === 'markers', 0);
   tryPick('stone', '裸露岩石/山地', (h) => h.category === 'stone' || h.category === 'hills', 1);
   if (!inWaterNow) {
-    tryPick('dry_land', '平坦草地/平地', (h) => h.category === 'grassland' || h.category === 'shore', 1);
+    tryPick(
+      'dry_land',
+      mode === 'cavity' ? '天光出口' : '平坦草地/平地',
+      (h) => h.category === 'grassland' || h.category === 'shore',
+      1,
+    );
     tryPick('water', '水域', (h) => h.category === 'water' || h.category === 'ocean', 1);
   }
 
@@ -788,6 +835,7 @@ function finalizeLandmarksWithBearing(
 function mapCategoryToRegionFeature(cat: TerrainCategory): RegionMemoryFeature | null {
   switch (cat) {
     case 'trees':
+    case 'bamboo':
       return 'trees';
     case 'grassland':
       return 'dry_land';
@@ -819,10 +867,11 @@ function mapCategoryToRegionFeature(cat: TerrainCategory): RegionMemoryFeature |
 function buildRegionImpressions(
   hits: readonly SurfaceColumnHit[],
   mode: MacroTopographyMode,
+  isEndDim = false,
 ): readonly MacroRegionImpression[] {
   const buckets = new Map<string, SurfaceColumnHit[]>();
   for (const h of hits) {
-    if (h.category === 'unloaded') continue;
+    if (h.category === 'unloaded' || (!isEndDim && h.category === 'void')) continue;
     const rx = Math.floor(h.x / REGION_GRID_SIZE);
     const rz = Math.floor(h.z / REGION_GRID_SIZE);
     const key = `${rx},${rz}`;
@@ -976,6 +1025,7 @@ function sampleCavityMacro(
   const ox = Math.floor(origin.x);
   const oy = Math.floor(origin.y);
   const oz = Math.floor(origin.z);
+  const readCached = createCachedBlockReader(bot, { includeBiome: true });
   const visited = new Set<string>([`${ox},${oy},${oz}`]);
   const queue: BlockPos[] = [{ x: ox, y: oy, z: oz }];
   const hits: SurfaceColumnHit[] = [];
@@ -1040,9 +1090,9 @@ function sampleCavityMacro(
     idx += 1;
     if (cur === undefined) continue;
 
-    const curFeet = safeReadBlockAt(bot, cur);
-    const curHead = safeReadBlockAt(bot, { x: cur.x, y: cur.y + 1, z: cur.z });
-    const curOver = safeReadBlockAt(bot, { x: cur.x, y: cur.y + 2, z: cur.z });
+    const curFeet = readCached(cur.x, cur.y, cur.z);
+    const curHead = readCached(cur.x, cur.y + 1, cur.z);
+    const curOver = readCached(cur.x, cur.y + 2, cur.z);
     const curInWater = curFeet !== null && isWaterBlockName(curFeet.name);
 
     // 垂直游泳通道（仅允许水中上下游动，严禁露天平地垂直“飞天”）
@@ -1052,7 +1102,7 @@ function sampleCavityMacro(
         if (Math.abs(ny - oy) > 8) continue;
         const key = `${cur.x},${ny},${cur.z}`;
         if (visited.has(key)) continue;
-        const nFeet = safeReadBlockAt(bot, { x: cur.x, y: ny, z: cur.z });
+        const nFeet = readCached(cur.x, ny, cur.z);
         if (
           nFeet !== null &&
           (isWaterBlockName(nFeet.name) || (dy === 1 && isAirBlockName(nFeet.name)))
@@ -1072,7 +1122,7 @@ function sampleCavityMacro(
       // 仅记录与当前可站立/可游空腔直接相邻的暴露壁面（严格反透视，绝不穿透实心岩壁）
       for (const wallDy of [0, 1] as const) {
         const wy = cur.y + wallDy;
-        const wallSample = safeReadBlockAt(bot, { x: nx, y: wy, z: nz });
+        const wallSample = readCached(nx, wy, nz);
         if (wallSample !== null && !isCavityPassableSample(wallSample)) {
           recordExposedWallIfNotable(nx, wy, nz, wallSample);
         }
@@ -1088,11 +1138,11 @@ function sampleCavityMacro(
         const key = `${nx},${ny},${nz}`;
         if (visited.has(key)) continue;
 
-        const feet = safeReadBlockAt(bot, { x: nx, y: ny, z: nz });
+        const feet = readCached(nx, ny, nz);
         if (!isCavityPassableSample(feet)) continue;
 
-        const head = safeReadBlockAt(bot, { x: nx, y: ny + 1, z: nz });
-        const below = safeReadBlockAt(bot, { x: nx, y: ny - 1, z: nz });
+        const head = readCached(nx, ny + 1, nz);
+        const below = readCached(nx, ny - 1, nz);
         const targetInWater = isWaterBlockName(feet.name);
         const walkable =
           targetInWater ||
@@ -1108,7 +1158,7 @@ function sampleCavityMacro(
         visited.add(key);
         queue.push({ x: nx, y: ny, z: nz });
 
-        const over = safeReadBlockAt(bot, { x: nx, y: ny + 2, z: nz });
+        const over = readCached(nx, ny + 2, nz);
         const hasSkyExit =
           (feet.skyLight !== null && feet.skyLight >= 12) ||
           (head !== null && head.skyLight !== null && head.skyLight >= 12) ||
@@ -1162,14 +1212,14 @@ function sampleCavityMacro(
         });
       }
     }
-    const curFloor = safeReadBlockAt(bot, { x: cur.x, y: cur.y - 1, z: cur.z });
+    const curFloor = readCached(cur.x, cur.y - 1, cur.z);
     if (curFloor !== null && !isCavityPassableSample(curFloor)) {
       recordExposedWallIfNotable(cur.x, cur.y - 1, cur.z, curFloor);
     }
   }
 
   const sectors = buildSectorsFromHits(hits, maxR, 'cavity');
-  const rawLandmarks = extractMacroLandmarks(hits, inWaterNow, targetKind);
+  const rawLandmarks = extractMacroLandmarks(hits, inWaterNow, targetKind, 'cavity');
   const landmarks = finalizeLandmarksWithBearing(rawLandmarks, origin);
   const regionImpressions = buildRegionImpressions(hits, 'cavity');
 
@@ -1247,6 +1297,11 @@ export function sampleMacroTopography(
   const offsets = generateSampleRingOffsets(radius);
   const ox = Math.floor(origin.x);
   const oz = Math.floor(origin.z);
+  const dimClean =
+    typeof options.dimension === 'string'
+      ? options.dimension.trim().toLowerCase().replace(/^minecraft:/, '')
+      : '';
+  const isEndDim = dimClean === 'the_end' || dimClean === 'end';
   const chunkLoadCache = new Map<string, boolean | null>();
   const hits: SurfaceColumnHit[] = [];
   const biomesSeen = new Set<string>();
@@ -1259,6 +1314,7 @@ export function sampleMacroTopography(
       origin,
       chunkLoadCache,
       options.isSelfPlacedBlock,
+      isEndDim,
     );
     hits.push(hit);
     if (hit.biome !== null) {
@@ -1283,7 +1339,14 @@ export function sampleMacroTopography(
   const sectors = buildSectorsFromHits(hits, radius, 'surface');
   const rawLandmarks = extractMacroLandmarks(hits, inWaterNow, targetKind);
   const landmarks = finalizeLandmarksWithBearing(rawLandmarks, origin);
-  const regionImpressions = buildRegionImpressions(hits, 'surface');
+  const regionImpressions = buildRegionImpressions(hits, 'surface', isEndDim);
+  const originY = Math.floor(origin.y);
+  const elevations = loadedHits
+    .filter((h) => h.category !== 'void' && h.distance >= 16)
+    .map((h) => h.elevation)
+    .sort((a, b) => a - b);
+  const surroundingMedianY =
+    elevations.length >= 6 ? (elevations[Math.floor(elevations.length / 2)] ?? null) : null;
 
   return {
     known: true,
@@ -1293,6 +1356,8 @@ export function sampleMacroTopography(
     sectors,
     landmarks,
     regionImpressions,
+    originY,
+    surroundingMedianY,
   };
 }
 
@@ -1335,4 +1400,108 @@ export function formatMacroTopographyViewLines(snap: MacroTopographySnapshot): r
   }
 
   return lines;
+}
+
+const CLOCKWISE_DIR_ORDER: readonly string[] = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
+
+/**
+ * 渲染为常驻 `mc-world-view` 使用的超紧凑单行 8 方向周边地貌轮廓（复用意图已算出的宏观快照，零额外方块扫描）。
+ * 注意：标签刻意避开 `宏观地貌（` 字样，仅作轻量方位轮廓提示，精细地图仍按需查 `mc_observe`。
+ */
+export function formatMacroPanoramaCompactLine(snap: MacroTopographySnapshot | null | undefined): string | null {
+  if (snap === null || snap === undefined || !snap.known || snap.sectors.length === 0) return null;
+
+  const byDir = new Map<string, MacroSectorSummary>();
+  for (const s of snap.sectors) {
+    byDir.set(s.directionCn, s);
+  }
+  const ordered = CLOCKWISE_DIR_ORDER.map((d) => byDir.get(d)).filter(
+    (s): s is MacroSectorSummary => s !== undefined && s.loadedCount > 0,
+  );
+  if (ordered.length === 0) return null;
+
+  if (snap.mode === 'cavity') {
+    const cavityParts = ordered.slice(0, 4).map((s) => `${s.directionCn}:${s.summaryCn}`);
+    if (ordered.length < 8) {
+      cavityParts.push('其余方向封闭/岩壁');
+    }
+    return `- 周边空腔通道（±${snap.radius}格）：${cavityParts.join('｜')}`;
+  }
+
+  const groups: {
+    readonly key: string;
+    readonly dirs: string[];
+    minDist: number | null;
+  }[] = [];
+  const groupMap = new Map<string, { readonly key: string; readonly dirs: string[]; minDist: number | null }>();
+
+  for (const s of ordered) {
+    let key: string;
+    let dist: number | null = null;
+    if (s.isAllOcean) {
+      key = '全水域';
+    } else if (s.dominantTerrain === 'bamboo') {
+      key = '竹林';
+      dist = s.nearestBamboo?.distance ?? null;
+    } else if (
+      s.nearestBamboo != null &&
+      s.nearestBamboo.distance <= 64 &&
+      s.dominantTerrain !== 'water' &&
+      s.dominantTerrain !== 'ocean'
+    ) {
+      key = `${s.dominantLabelCn}/见竹林`;
+      dist = s.nearestBamboo.distance;
+    } else if (s.dominantTerrain === 'trees') {
+      key = '树林';
+      dist = s.nearestTrees?.distance ?? null;
+    } else if (
+      s.nearestTrees !== null &&
+      s.nearestTrees.distance <= 40 &&
+      s.dominantTerrain !== 'water' &&
+      s.dominantTerrain !== 'ocean'
+    ) {
+      key = `${s.dominantLabelCn}/见林`;
+      dist = s.nearestTrees.distance;
+    } else if (
+      (s.dominantTerrain === 'water' || s.dominantTerrain === 'ocean') &&
+      s.nearestDryLand !== null
+    ) {
+      key = `${s.dominantLabelCn}/见岸`;
+      dist = s.nearestDryLand.distance;
+    } else if (s.dominantTerrain === 'stone' || s.dominantTerrain === 'hills') {
+      key = s.dominantLabelCn;
+      dist = s.nearestStone?.distance ?? null;
+    } else {
+      key = s.dominantLabelCn;
+    }
+
+    let grp = groupMap.get(key);
+    if (grp === undefined) {
+      grp = { key, dirs: [], minDist: dist };
+      groupMap.set(key, grp);
+      groups.push(grp);
+    } else if (dist !== null && (grp.minDist === null || dist < grp.minDist)) {
+      grp.minDist = dist;
+    }
+    grp.dirs.push(s.directionCn);
+  }
+
+  const sectorParts = groups.map((g) => {
+    const dirLabel = g.dirs.length === 8 ? '四周' : g.dirs.join('/');
+    const distTag = g.minDist !== null ? `(约${g.minDist}格)` : '';
+    return `${dirLabel}:${g.key}${distTag}`;
+  });
+
+  const biomeSuffix =
+    snap.biomesSeen.length > 0 ? `；周边群系：${snap.biomesSeen.slice(0, 3).join('/')}` : '';
+  let elevSuffix = '';
+  if (typeof snap.originY === 'number' && typeof snap.surroundingMedianY === 'number') {
+    const elevDiff = Math.round(snap.originY - snap.surroundingMedianY);
+    if (elevDiff >= 12) {
+      elevSuffix = `；当前高于周边地面约 +${elevDiff} 格（周边平均 Y≈${Math.round(snap.surroundingMedianY)}）`;
+    } else if (elevDiff <= -12) {
+      elevSuffix = `；当前低于周边地面约 ${Math.abs(elevDiff)} 格（周边平均 Y≈${Math.round(snap.surroundingMedianY)}）`;
+    }
+  }
+  return `- 周边地貌轮廓（±${snap.radius}格）：${sectorParts.join('｜')}${elevSuffix}${biomeSuffix}`;
 }

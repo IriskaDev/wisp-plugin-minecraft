@@ -124,13 +124,15 @@ export async function run(api, params) {
         position: fl(startPos),
       };
     }
+    const downPlaceAllowed = explicitAllowPlace ?? true;
     const downMv = await api.actions.moveNear({
       position: lowerPos,
       distance: 1.5,
       verticalTolerance: 2,
       allowOpenDoors,
       allowDig: explicitAllowDig ?? true,
-      allowPlace: explicitAllowPlace ?? true,
+      allowPlace: downPlaceAllowed,
+      ...(downPlaceAllowed ? { maxScaffoldBlocks: explicitAllowPlace === true ? 6 : 3 } : {}),
       maxDropDown: dropCap,
       ...(explicitAllowParkour !== null ? { allowParkour: explicitAllowParkour } : {}),
       bypassBlacklist: true,
@@ -209,7 +211,7 @@ export async function run(api, params) {
       allowOpenDoors,
       bypassBlacklist: true,
       ...(explicitAllowDig === true ? { allowDig: true } : {}),
-      ...(explicitAllowPlace === true ? { allowPlace: true } : {}),
+      ...(explicitAllowPlace === true ? { allowPlace: true, maxScaffoldBlocks: 6 } : {}),
       ...(baseMaxDropDown !== null ? { maxDropDown: baseMaxDropDown } : {}),
       allowParkour: explicitAllowParkour ?? true,
       timeoutMs: 11000,
@@ -368,11 +370,12 @@ export async function run(api, params) {
       (mv?.reason === 'no_path' || mv?.reason === 'path_timeout' || mv?.reason === 'timeout' || mv?.outcome === 'timeout');
     if (retryableBlock && (!vNow?.position || hopMoved < minProgress)) {
       const floatingWater = vNow?.inWater === true && vNow?.onGround !== true;
+      const useAssistedPlace = (explicitAllowPlace === true || !floatingWater) && explicitAllowPlace !== false;
       const assistedArgs = {
         ...baseMoveArgs,
         verticalTolerance: 4,
-        ...(explicitAllowPlace === true || !floatingWater
-          ? { allowPlace: explicitAllowPlace !== false }
+        ...(useAssistedPlace
+          ? { allowPlace: true, maxScaffoldBlocks: explicitAllowPlace === true ? 6 : 3 }
           : {}),
       };
       if (!floatingWater || explicitAllowPlace === true) {

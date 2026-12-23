@@ -247,8 +247,6 @@ const SIX_NEIGHBOR_OFFSETS: readonly BlockPos[] = [
   { x: 0, y: 0, z: -1 },
 ];
 const WALL_ATTACHED_ANCHOR_EXACT: ReadonlySet<string> = new Set([
-  'wall_torch',
-  'soul_wall_torch',
   'redstone_wall_torch',
   'ladder',
   'scaffolding',
@@ -261,7 +259,6 @@ const WALL_ATTACHED_ANCHOR_EXACT: ReadonlySet<string> = new Set([
   'painting',
 ]);
 const WALL_ATTACHED_ANCHOR_SUFFIXES: readonly string[] = [
-  '_wall_torch',
   '_wall_sign',
   '_wall_hanging_sign',
   '_wall_banner',
@@ -665,14 +662,18 @@ export class McSupervisor {
     return this.#ownShelterMatcher(intPos, normalized) === true;
   }
 
-  isSelfPlacedBlock(pos: SupervisorPos, blockName?: string | null): boolean {
+  /** 仅查询实测自放账本（不走蓝图坐标兜底），用于区分“机器人亲手放的”与“他人在蓝图坐标上改放的”。 */
+  isDirectlySelfPlacedBlock(pos: SupervisorPos, blockName?: string | null): boolean {
     const recorded = this.#selfPlacedBlocks.get(toBlockKey(pos));
-    if (recorded !== undefined) {
-      if (recorded === null) return true;
-      const normalized = normalizeMcBlockName(blockName);
-      if (normalized === '') return true;
-      return isNaturallyEvolvedBlockMatch(recorded, normalized);
-    }
+    if (recorded === undefined) return false;
+    if (recorded === null) return true;
+    const normalized = normalizeMcBlockName(blockName);
+    if (normalized === '') return true;
+    return isNaturallyEvolvedBlockMatch(recorded, normalized);
+  }
+
+  isSelfPlacedBlock(pos: SupervisorPos, blockName?: string | null): boolean {
+    if (this.isDirectlySelfPlacedBlock(pos, blockName)) return true;
     if (this.#ownBlueprintMatcher !== null) {
       const intPos: BlockPos = {
         x: Math.floor(pos.x),
@@ -716,8 +717,10 @@ export class McSupervisor {
   /**
    * 校验触碰他人归属物（容器、告示牌/改写告示牌、建筑设施）前的主线程所有权检查：
    *   - 自放方块（`isSelfPlacedBlock`）始终放行；
-   *   - 位于非自放 `ProtectedZone` 内，或属于他人告示牌（含 `sign_write` 预留扩展点），
-   *     或非自放容器紧邻非自放人工建筑材料时，默认拦截并附带 `ignoreDanger: true` 提示；
+   *   - 位于非自放 `ProtectedZone` 内、属于他人告示牌（含 `sign_write` 预留扩展点）
+   *     或非自放受保护结构时，默认拦截并附带 `ignoreDanger: true` 提示；
+   *   - 显式 `ProtectedZone` 之外的常规箱桶/熔炉允许同伴间共享查看、存取、整理与协助烧炼
+   *     （破坏/挖掘拦截仍由 `checkDigAllowed` 独立硬保持），避免多人共居基地里伙伴互相锁死共享箱；
    *   - `ignoreDanger === true` 时直接放行。
    */
   checkBelongingAccessAllowed(input: {
@@ -774,33 +777,6 @@ export class McSupervisor {
         ),
         ...(input.blockName ? { blockName: input.blockName } : {}),
       };
-    }
-
-    if (input.kind === 'container' && input.bot !== undefined && input.bot !== null) {
-      const safetyBundle = this.#ensureSafetyBundle();
-      if (safetyBundle !== null) {
-        for (let dx = -1; dx <= 1; dx += 1) {
-          for (let dy = -1; dy <= 1; dy += 1) {
-            for (let dz = -1; dz <= 1; dz += 1) {
-              if (dx === 0 && dy === 0 && dz === 0) continue;
-              const npos: BlockPos = { x: intPos.x + dx, y: intPos.y + dy, z: intPos.z + dz };
-              const nb = safetyBundle.semanticsAdapter.readAt(input.bot, npos);
-              if (nb.block === null || nb.semantics.isAir) continue;
-              if (this.isSelfPlacedBlock(npos, nb.semantics.name)) continue;
-              if (safetyBundle.buildingClassifier.isArtificialMaterial(nb.semantics.name)) {
-                return {
-                  ok: false,
-                  reason: 'protected_player_structure',
-                  detail: appendIgnoreDangerHint(
-                    `目标容器 (${intPos.x},${intPos.y},${intPos.z}) [${normName || 'container'}] 位于非自建人工建筑（邻近 ${nb.semantics.name}）旁，默认视作他人箱子/容器`,
-                  ),
-                  ...(input.blockName ? { blockName: input.blockName } : {}),
-                };
-              }
-            }
-          }
-        }
-      }
     }
 
     return { ok: true };
@@ -909,7 +885,7 @@ export class McSupervisor {
           ...(explicitIgnoreDanger ? { ignoreDanger: true } : {}),
         });
         if (!evalDecision.allowed) {
-          // 显式挖掘自然非冰、非人工块（如树干 oak_log）时，仅拦截自身为锚点、承托上方锚点（dy=+1）或附着墙挂件（wall_torch/ladder 等），
+          // 显式挖掘自然非冰、非人工块（如树干 oak_log）时，仅拦截自身为锚点、承托上方锚点（dy=+1）或附着墙挂件（redstone_wall_torch/ladder 等），
           // 避免地面旁侧箱子误伤邻近孤立原木/矿石。
           let permitExplicitNaturalBySideAnchor = false;
           if (

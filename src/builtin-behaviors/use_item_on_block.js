@@ -33,6 +33,8 @@ export async function run(api, params) {
 
   const itemName = [p.itemName, p.item, p.tool, p.seed]
     .find((v) => typeof v === 'string' && v.trim() !== '')?.trim() ?? '';
+  const normItem = itemName.toLowerCase().replace(/^minecraft:/, '');
+  const isBoat = normItem === 'boat' || normItem === 'chest_boat' || normItem.endsWith('_boat') || normItem.endsWith('_raft');
   const face = typeof p.face === 'string' && p.face.trim() !== '' ? p.face.trim().toLowerCase() : 'top';
 
   const targets = [];
@@ -72,6 +74,19 @@ export async function run(api, params) {
           continue;
         }
       }
+    }
+
+    if (isBoat && typeof api.actions.placeBoat === 'function') {
+      const boatRes = await api.actions.placeBoat({ position: pos, itemName });
+      if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
+      if (isOk(boatRes)) {
+        results.push({ position: pos, usedItem: boatRes?.itemName || itemName, vehicleName: boatRes?.vehicleName || 'boat', ...(typeof boatRes?.entityId === 'number' ? { entityId: boatRes.entityId } : {}) });
+      } else {
+        lastReason = boatRes?.reason || 'boat_place_failed';
+        if (typeof boatRes?.detail === 'string' && boatRes.detail !== '') lastDetail = boatRes.detail;
+        failedPositions.push({ ...pos, reason: lastReason });
+      }
+      continue;
     }
 
     const res = await api.actions.useItemOnBlock({

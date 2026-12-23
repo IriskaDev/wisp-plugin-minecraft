@@ -21,10 +21,12 @@ import {
   sanitizeMcSingleLineText,
 } from './narrative.js';
 import {
+  parseBoolBlockProp,
   parseIntBlockProp,
   readRawBlockProps,
   readSignBlockText,
 } from '../primitives/block-meta.js';
+import { formatCompassShortCn } from './local-geometry.js';
 import { normalizeMcBlockName } from '../runtime/supervisor.js';
 
 export const DEFAULT_PLAYER_GAZE_MAX_DISTANCE = 40;
@@ -145,6 +147,7 @@ export interface PlayerGazeRaycastOptions {
   readonly excludeEntity?: BotEntityLike | null;
   readonly excludeEntityId?: number | string | null;
   readonly excludeSpeakerName?: string | null;
+  readonly preferBodyYaw?: boolean;
 }
 
 interface BlockReadResult {
@@ -168,19 +171,108 @@ function readNonEmptyString(value: unknown): string | null {
   return trimmed !== '' ? trimmed : null;
 }
 
+function readMetaSlot(meta: unknown, idx: number): unknown {
+  if (meta === null || meta === undefined || typeof meta !== 'object') return undefined;
+  if (Array.isArray(meta)) return meta[idx];
+  return (meta as Record<string, unknown>)[String(idx)];
+}
+
+function extractChatMessageText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const s = sanitizeMcSingleLineText(value);
+    return s !== '' ? s : null;
+  }
+  if (value !== null && typeof value === 'object') {
+    const toStr = Reflect.get(value, 'toString');
+    if (typeof toStr === 'function') {
+      try {
+        const rendered = (toStr as () => unknown).call(value);
+        if (typeof rendered === 'string' && rendered !== '[object Object]') {
+          const s = sanitizeMcSingleLineText(rendered);
+          if (s !== '') return s;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const json = Reflect.get(value, 'json');
+    if (json !== null && json !== undefined && typeof json === 'object') {
+      const text = Reflect.get(json, 'text');
+      if (typeof text === 'string') {
+        const s = sanitizeMcSingleLineText(text);
+        if (s !== '') return s;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveRegistryItemName(bot: BotLike | null | undefined, itemId: number): string | null {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return null;
+  const registry = Reflect.get(bot as object, 'registry');
+  if (registry === null || registry === undefined || typeof registry !== 'object') return null;
+  const items = Reflect.get(registry, 'items');
+  if (items === null || items === undefined || typeof items !== 'object') return null;
+  const entry = (items as Record<string, unknown>)[String(itemId)];
+  if (entry === null || entry === undefined || typeof entry !== 'object') return null;
+  const name = Reflect.get(entry, 'name');
+  return typeof name === 'string' && name.trim() !== '' ? name.trim() : null;
+}
+
+function isDroppedItemEntity(ent: BotEntityLike, safeEntityName?: string): boolean {
+  const nameNorm = normalizeMcBlockName(safeEntityName ?? ent.name ?? '');
+  if (nameNorm === 'item' || ent.kind === 'Drops') return true;
+  return false;
+}
+
+function isInteractiveEmptyBlock(normName: string): boolean {
+  if (
+    normName === 'lever' ||
+    normName === 'tripwire_hook' ||
+    normName === 'snow' ||
+    normName === 'wheat' ||
+    normName === 'carrots' ||
+    normName === 'potatoes' ||
+    normName === 'beetroots' ||
+    normName === 'nether_wart' ||
+    normName === 'sweet_berry_bush' ||
+    normName === 'torchflower_crop' ||
+    normName === 'pitcher_crop'
+  ) {
+    return true;
+  }
+  return normName.endsWith('_button') || normName.endsWith('_pressure_plate');
+}
+
+function isTransparentGazeBlock(normName: string, blk: BlockReadResult): boolean {
+  if (
+    normName === 'glass' ||
+    normName === 'glass_pane' ||
+    normName === 'tinted_glass' ||
+    normName.endsWith('_glass') ||
+    normName.endsWith('_glass_pane')
+  ) {
+    return true;
+  }
+  if (normName.endsWith('_door') || normName.endsWith('_trapdoor') || normName.endsWith('_fence_gate')) {
+    const props = readRawBlockProps(blk);
+    const openVal = props ? parseBoolBlockProp(props['open']) : null;
+    if (openVal === true) return true;
+  }
+  return false;
+}
+
 function isEntitySneaking(ent: BotEntityLike): boolean {
   if (ent.crouching === true) return true;
   const rec = ent as unknown as Record<string, unknown>;
   if (rec['sneaking'] === true || rec['isSneaking'] === true) return true;
-  const meta = rec['metadata'];
-  if (Array.isArray(meta) && meta[6] === 5) return true;
+  if (readMetaSlot(rec['metadata'], 6) === 5) return true;
   return false;
 }
 
 function readPlayerEyeHeight(ent: BotEntityLike): number {
   const rec = ent as unknown as Record<string, unknown>;
-  const meta = Array.isArray(rec['metadata']) ? (rec['metadata'] as readonly unknown[]) : null;
-  const pose = meta?.[6];
+  const pose = readMetaSlot(rec['metadata'], 6);
   if (rec['isSleeping'] === true || pose === 2) {
     return PLAYER_EYE_HEIGHT_SLEEPING;
   }
@@ -275,11 +367,16 @@ function isEntityGazeSkipped(ent: BotEntityLike): boolean {
   return false;
 }
 
-function resolveEntityGazeLabel(ent: BotEntityLike, isPlayer: boolean, safeEntityName: string): string {
+function resolveEntityGazeLabel(
+  bot: BotLike,
+  ent: BotEntityLike,
+  isPlayer: boolean,
+  safeEntityName: string,
+): string {
   if (isPlayer) return safeEntityName;
   const rec = ent as unknown as Record<string, unknown>;
   const getDroppedItem = rec['getDroppedItem'];
-  if (ent.type === 'object' && (safeEntityName === 'item' || ent.kind === 'Drops')) {
+  if (isDroppedItemEntity(ent, safeEntityName)) {
     if (typeof getDroppedItem === 'function') {
       try {
         const dropped = (getDroppedItem as () => unknown).call(ent);
@@ -296,26 +393,42 @@ function resolveEntityGazeLabel(ent: BotEntityLike, isPlayer: boolean, safeEntit
         /* ignore */
       }
     }
-    const meta = Array.isArray(rec['metadata']) ? rec['metadata'] : null;
-    const itemSlot = meta?.[8];
+    const itemSlot = readMetaSlot(rec['metadata'], 8);
     if (itemSlot && typeof itemSlot === 'object') {
-      const itemId = (itemSlot as Record<string, unknown>)['itemId'];
-      const n = (itemSlot as Record<string, unknown>)['name'];
+      const slotRec = itemSlot as Record<string, unknown>;
+      const itemId = slotRec['itemId'];
+      const n = slotRec['name'];
+      const rawCount = slotRec['itemCount'] ?? slotRec['count'];
+      const cntSuffix =
+        typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 1
+          ? `×${Math.floor(rawCount)}`
+          : '';
       if (typeof n === 'string' && n.trim() !== '') {
-        return `掉落物 ${sanitizeMcSingleLineText(formatMcReadableName(n, 'item'))}`;
+        return `掉落物 ${sanitizeMcSingleLineText(formatMcReadableName(n, 'item'))}${cntSuffix}`;
       }
-      if (typeof itemId === 'number') {
+      if (typeof itemId === 'number' && Number.isFinite(itemId)) {
+        const regName = resolveRegistryItemName(bot, itemId);
+        if (regName !== null) {
+          return `掉落物 ${sanitizeMcSingleLineText(formatMcReadableName(regName, 'item'))}${cntSuffix}`;
+        }
         return '掉落物';
       }
     }
   }
   if (safeEntityName === 'item_frame' || safeEntityName === 'glow_item_frame') {
-    const meta = Array.isArray(rec['metadata']) ? rec['metadata'] : null;
-    const held = meta?.[8];
+    const held = readMetaSlot(rec['metadata'], 8);
     if (held && typeof held === 'object') {
-      const itemName = (held as Record<string, unknown>)['name'];
-      if (typeof itemName === 'string' && itemName.trim() !== '') {
-        return `${sanitizeMcSingleLineText(formatMcReadableName(safeEntityName, 'entity'))}(${sanitizeMcSingleLineText(formatMcReadableName(itemName, 'item'))})`;
+      const heldRec = held as Record<string, unknown>;
+      const directName = heldRec['name'];
+      const itemId = heldRec['itemId'];
+      const resolvedName =
+        typeof directName === 'string' && directName.trim() !== ''
+          ? directName.trim()
+          : typeof itemId === 'number' && Number.isFinite(itemId)
+            ? resolveRegistryItemName(bot, itemId)
+            : null;
+      if (resolvedName !== null) {
+        return `${sanitizeMcSingleLineText(formatMcReadableName(safeEntityName, 'entity'))}(${sanitizeMcSingleLineText(formatMcReadableName(resolvedName, 'item'))})`;
       }
     }
   }
@@ -324,13 +437,13 @@ function resolveEntityGazeLabel(ent: BotEntityLike, isPlayer: boolean, safeEntit
   if (typeof getCustomName === 'function') {
     try {
       const res = (getCustomName as () => unknown).call(ent);
-      if (typeof res === 'string') customName = sanitizeMcSingleLineText(res);
+      customName = extractChatMessageText(res);
     } catch {
       /* ignore */
     }
   }
-  if (!customName && typeof rec['customName'] === 'string') {
-    customName = sanitizeMcSingleLineText(rec['customName']);
+  if (!customName) {
+    customName = extractChatMessageText(rec['customName']);
   }
   const base = sanitizeMcSingleLineText(formatMcReadableName(safeEntityName, 'entity')) || safeEntityName;
   return customName ? `${base}「${customName}」` : base;
@@ -340,7 +453,7 @@ function readEntityDimensions(ent: BotEntityLike): { readonly halfWidth: number;
   const rec = ent as unknown as Record<string, unknown>;
   const rawWidth = readFiniteNumber(rec['width']);
   const rawHeight = readFiniteNumber(rec['height']);
-  const isItem = ent.type === 'object' && (ent.name === 'item' || ent.kind === 'Drops');
+  const isItem = isDroppedItemEntity(ent);
   const width = rawWidth !== null && rawWidth > 0 ? rawWidth : isItem ? 0.5 : 0.6;
   const defaultHeight = isItem ? 0.5 : isEntitySneaking(ent) ? 1.5 : 1.8;
   const height = rawHeight !== null && rawHeight > 0 ? rawHeight : defaultHeight;
@@ -534,7 +647,9 @@ export function raycastPlayerGaze(
   const pz = readFiniteNumber(pos.z);
   if (px === null || py === null || pz === null) return null;
 
-  const yaw = readFiniteNumber(playerEntity.headYaw) ?? readFiniteNumber(playerEntity.yaw);
+  const yaw = options.preferBodyYaw === true
+    ? (readFiniteNumber(playerEntity.yaw) ?? readFiniteNumber(playerEntity.headYaw))
+    : (readFiniteNumber(playerEntity.headYaw) ?? readFiniteNumber(playerEntity.yaw));
   if (yaw === null) return null;
   const pitch = readFiniteNumber(playerEntity.pitch) ?? 0;
 
@@ -679,7 +794,11 @@ export function raycastPlayerGaze(
             normName.endsWith('_hanging_sign');
           const isAlwaysTransparent =
             ALWAYS_PASS_THROUGH_BLOCKS.has(normName) ||
-            (blk.boundingBox === 'empty' && !FLUID_PASS_THROUGH_BLOCKS.has(normName) && !isSignBlock);
+            isTransparentGazeBlock(normName, blk) ||
+            (blk.boundingBox === 'empty' &&
+              !FLUID_PASS_THROUGH_BLOCKS.has(normName) &&
+              !isSignBlock &&
+              !isInteractiveEmptyBlock(normName));
           const isFluid = FLUID_PASS_THROUGH_BLOCKS.has(normName);
 
           if (!AIR_BLOCK_NAMES.has(normName) && !isAlwaysTransparent) {
@@ -825,7 +944,7 @@ export function raycastPlayerGaze(
           : (readNonEmptyString(ent.name) ?? readNonEmptyString(ent.displayName) ?? 'entity');
         const safeEntityName =
           sanitizeMcSingleLineText(rawEntityName) || (isPlayer ? '玩家' : 'entity');
-        const displayName = resolveEntityGazeLabel(ent, isPlayer, safeEntityName);
+        const displayName = resolveEntityGazeLabel(bot, ent, isPlayer, safeEntityName);
         const bx = Math.floor(ex);
         const by = Math.floor(ey);
         const bz = Math.floor(ez);
@@ -882,6 +1001,47 @@ export function raycastSpeakerGazeFromBot(
   } catch {
     return null;
   }
+}
+
+/**
+ * 机器人自身正前方单条低成本视线探测（纯内存 3D DDA + AABB，默认 ≤20 格），供 `mc-world-view` 展示当前正前方目标。
+ * 严禁包含 `playerGaze` 或 `视线看向` 字样（仅表示自身朝向所见）。
+ */
+export function formatBotForwardSightlineLine(
+  bot: BotLike | null | undefined,
+  options?: { readonly maxDistance?: number },
+): string | null {
+  if (bot === null || bot === undefined || bot.entity === null || bot.entity === undefined) {
+    return null;
+  }
+  const rawBot = bot as BotWithOptionalBlockAt;
+  if (typeof rawBot.blockAt !== 'function') return null;
+
+  const selfEnt = bot.entity;
+  const yaw =
+    readFiniteNumber(selfEnt.yaw) ?? readFiniteNumber(Reflect.get(selfEnt as object, 'headYaw'));
+  if (yaw === null) return null;
+
+  const botUsernameRaw = Reflect.get(bot as object, 'username');
+  const botUsername = typeof botUsernameRaw === 'string' ? botUsernameRaw : '';
+  const selfAsEntity = selfEnt as unknown as BotEntityLike;
+  const hit = raycastPlayerGaze(bot, selfAsEntity, {
+    maxDistance: options?.maxDistance ?? 20,
+    excludeEntity: selfAsEntity,
+    excludeSpeakerName: botUsername,
+    preferBodyYaw: true,
+  });
+  if (hit === null || hit.kind === 'miss') return null;
+
+  const dirCn = formatCompassShortCn(-Math.sin(yaw), -Math.cos(yaw));
+  const dist = Math.max(1, Math.round(hit.distance));
+  if (hit.kind === 'block') {
+    const signSuffix = hit.signText
+      ? `[不可信外部牌面文本:「${sanitizeMcSingleLineText(hit.signText)}」]`
+      : '';
+    return `- 正前方所见（面朝${dirCn}）：${hit.displayName}${signSuffix}（约${dist}格 @${hit.position.x},${hit.position.y},${hit.position.z}）`;
+  }
+  return `- 正前方所见（面朝${dirCn}）：${hit.displayName}（约${dist}格 @${hit.position.x},${hit.position.y},${hit.position.z}）`;
 }
 
 export interface GazeHotspotResult {

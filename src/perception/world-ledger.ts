@@ -50,6 +50,10 @@ const MAX_TEMP_SHELTERS_PER_DIM = 2;
 const SHELTER_MERGE_RADIUS_BLOCKS = 8;
 const SHELTER_VERIFY_RADIUS_BLOCKS = 24;
 const CONTAINER_VERIFY_RADIUS_BLOCKS = 16;
+const MAX_PASSAGES_PER_DIM = 8;
+const PASSAGE_MERGE_ENDPOINT_DIST = 14;
+const PASSAGE_EXTEND_LINK_DIST = 10;
+const PASSAGE_MAX_WAYPOINTS = 4;
 
 /** 确定性出生点 3D 十字采样偏移表（覆盖地表、空中与邻近地形特征）。 */
 const LANDMARK_CROSS_OFFSETS: readonly BlockPos[] = [
@@ -296,6 +300,44 @@ export interface ShelterRecord {
   readonly observedAtMs: number;
 }
 
+export interface MinePassageRecord {
+  readonly key: string;
+  readonly label: string;
+  readonly entryPos: BlockPos;
+  readonly exitPos: BlockPos;
+  readonly waypoints: readonly BlockPos[];
+  readonly hasTorches: boolean;
+  readonly isStairs: boolean;
+  readonly dimension: string | null;
+  readonly fp10: string;
+  readonly updatedAtMs: number;
+}
+
+export interface RecordMinePassageInput {
+  readonly label?: string;
+  readonly entryPos: BodyPosition;
+  readonly exitPos: BodyPosition;
+  readonly waypoints?: readonly BodyPosition[];
+  readonly hasTorches?: boolean;
+  readonly isStairs?: boolean;
+  readonly observedAtMs?: number;
+  readonly dimension?: string | null;
+}
+
+export type PassageRoutePlan =
+  | {
+      readonly found: true;
+      readonly passage: MinePassageRecord;
+      readonly direction: 'down' | 'up';
+      readonly waypoints: readonly BlockPos[];
+      readonly totalEstimatedDistance: number;
+      readonly verticalCovered: number;
+    }
+  | {
+      readonly found: false;
+      readonly reason: string;
+    };
+
 export type LiveBlockAtFn = (
   pos: BlockPos,
 ) => { readonly name?: string | null } | null | undefined;
@@ -305,6 +347,7 @@ export interface WorldLedgerOptions {
   readonly fingerprint: WorldFingerprint | string;
   readonly dimension?: string | null;
   readonly detailFilePath?: string | null;
+  readonly sharedPassagesFilePath?: string | null;
   readonly now?: () => number;
 }
 
@@ -1802,6 +1845,8 @@ function isBaseUtilityStillPresent(blockName: string | null | undefined, utility
   if (n === '' || n === 'air' || n === 'cave_air' || n === 'void_air') return false;
   if (k === '' || n === k) return true;
   if (k.includes('bed')) return n.endsWith('_bed');
+  if (k === 'door' || k.endsWith('_door')) return n.endsWith('_door');
+  if (k === 'fence_gate' || k.endsWith('_fence_gate')) return n.endsWith('_fence_gate');
   if (k === 'chest' || k === 'trapped_chest' || k === 'barrel' || k.endsWith('_shulker_box') || k === 'shulker_box') {
     return isContainerBlockStillPresent(n, k);
   }
@@ -1814,11 +1859,12 @@ function isBaseUtilityStillPresent(blockName: string | null | undefined, utility
 
 function isContainerBlockStillPresent(blockName: string | null | undefined, recordedType: string): boolean {
   const n = normalizeMcBlockName(blockName);
+  const rec = normalizeMcBlockName(recordedType);
   if (n === '') return false;
-  if (isChestFamily(n) || n === 'shulker_box' || n.endsWith('_shulker_box')) return true;
-  if (recordedType.includes('furnace') || recordedType === 'smoker') {
+  if (rec.includes('furnace') || rec === 'smoker') {
     return n === 'furnace' || n === 'blast_furnace' || n === 'smoker';
   }
+  if (isChestFamily(n) || n === 'shulker_box' || n.endsWith('_shulker_box')) return true;
   return false;
 }
 
@@ -1832,6 +1878,7 @@ export class WorldLedger {
   readonly #bridge: WorldNotesBridge | null;
   readonly #now: () => number;
   readonly #detailFilePath: string | null;
+  readonly #sharedPassagesFilePath: string | null;
   #fingerprint: WorldFingerprint;
   #fp10: string;
   #fingerprintEpoch = 0;
@@ -1863,6 +1910,11 @@ export class WorldLedger {
   #sheltersHydratedFp10: string | null = null;
   #shelterWriteChain: Promise<void> = Promise.resolve();
   #sheltersInFlight = 0;
+  readonly #passages = new Map<string, MinePassageRecord>();
+  #passagesHydratedFp10: string | null = null;
+  #passageWriteChain: Promise<void> = Promise.resolve();
+  #passagesInFlight = 0;
+  #passageWriteSeq = 0;
 
   constructor(options: WorldLedgerOptions) {
     this.#bridge = options.bridge ?? null;
@@ -1870,6 +1922,10 @@ export class WorldLedger {
     this.#detailFilePath =
       typeof options.detailFilePath === 'string' && options.detailFilePath.trim() !== ''
         ? options.detailFilePath.trim()
+        : null;
+    this.#sharedPassagesFilePath =
+      typeof options.sharedPassagesFilePath === 'string' && options.sharedPassagesFilePath.trim() !== ''
+        ? options.sharedPassagesFilePath.trim()
         : null;
     this.#dimension = sanitizeOptionalDimension(options.dimension);
     if (typeof options.fingerprint === 'string') {
@@ -1935,6 +1991,7 @@ export class WorldLedger {
       this.#fingerprintEpoch += 1;
       this.#basesHydratedFp10 = null;
       this.#sheltersHydratedFp10 = null;
+      this.#passagesHydratedFp10 = null;
       this.#detailLoadedFp10 = null;
       this.#detailHydratePromise = null;
       this.#bases.clear();
@@ -1942,6 +1999,7 @@ export class WorldLedger {
       this.#furnaces.clear();
       this.#regions.clear();
       this.#shelters.clear();
+      this.#passages.clear();
     }
     this.#fp10 = nextFp10;
     this.#fingerprint =
@@ -2210,10 +2268,11 @@ export class WorldLedger {
     await run;
   }
 
-  /** 从宿主 `worldNotes` 与本地详表文件预加载当前世界基底工坊、庇护所、箱存、熔炉与模糊区域印象。 */
+  /** 从宿主 `worldNotes` 与本地详表文件预加载当前世界基底工坊、庇护所、矿道、箱存、熔炉与模糊区域印象。 */
   async preload(): Promise<void> {
     await this.listBaseWorkshops();
     await this.listShelters();
+    await this.listMinePassages();
     await this.listContainerSnapshots();
     await this.listFurnaceSnapshots();
     await this.listRegionMemories();
@@ -3758,4 +3817,641 @@ export class WorldLedger {
     }
     return removed;
   }
+
+  /**
+   * 登记或合并一条地下矿道/垂直通道记录（`passages/<fp10>/...`，并同步写入共享矿道文件供同世界伙伴复用）。
+   * 自动将较高一端规范化为 `entryPos`，较低一端为 `exitPos`；高度差不足 4 格时忽略。
+   */
+  async recordMinePassage(input: RecordMinePassageInput): Promise<MinePassageRecord | null> {
+    if (!input || !isFiniteBodyPosition(input.entryPos) || !isFiniteBodyPosition(input.exitPos)) {
+      throw new Error('recordMinePassage: entryPos 与 exitPos 必须是合法三维坐标');
+    }
+    const rawA = toBlockPos(input.entryPos);
+    const rawB = toBlockPos(input.exitPos);
+    if (Math.abs(rawA.y - rawB.y) < 4) {
+      return null;
+    }
+    const opFp10 = this.#fp10;
+    const opEpoch = this.#fingerprintEpoch;
+    const explicitDimension = input.dimension !== undefined;
+    const opDimension = explicitDimension ? sanitizeOptionalDimension(input.dimension) : this.#dimension;
+    this.#passagesInFlight += 1;
+    const run = this.#passageWriteChain
+      .then(() => this.#recordMinePassageInternal(input, opFp10, opEpoch, opDimension, explicitDimension))
+      .finally(() => {
+        this.#passagesInFlight = Math.max(0, this.#passagesInFlight - 1);
+      });
+    this.#passageWriteChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await run;
+  }
+
+  async #hydratePassagesFromBridgeAndDisk(opFp10: string, opEpoch: number, forceSharedDisk: boolean): Promise<void> {
+    if (this.#bridge !== null && this.#passagesHydratedFp10 !== opFp10) {
+      const entries = await this.#bridge.query({ prefix: `passages/${opFp10}/`, limit: 32 });
+      if (this.#fp10 !== opFp10 || this.#fingerprintEpoch !== opEpoch) {
+        return;
+      }
+      this.#passages.clear();
+      for (const entry of entries) {
+        const parsed = parseMinePassageNoteEntry(entry, opFp10);
+        if (parsed !== null) {
+          this.#passages.set(parsed.key, parsed);
+        }
+      }
+      this.#passagesHydratedFp10 = opFp10;
+    }
+    if (this.#sharedPassagesFilePath !== null && (forceSharedDisk || this.#passagesHydratedFp10 !== opFp10)) {
+      await this.#loadSharedPassagesFromDisk(opFp10, opEpoch);
+      if (this.#fp10 === opFp10 && this.#fingerprintEpoch === opEpoch && this.#bridge === null) {
+        this.#passagesHydratedFp10 = opFp10;
+      }
+    }
+  }
+
+  async #loadSharedPassagesFromDisk(opFp10: string, opEpoch: number): Promise<void> {
+    if (this.#sharedPassagesFilePath === null) return;
+    let rawText: string;
+    try {
+      rawText = await readFileWithWindowsRetry(this.#sharedPassagesFilePath);
+    } catch (err) {
+      const code =
+        err !== null && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'ENOENT') return;
+      throw err;
+    }
+    if (this.#fp10 !== opFp10 || this.#fingerprintEpoch !== opEpoch) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const worlds = (parsed as Record<string, unknown>)['worlds'];
+    if (worlds === null || typeof worlds !== 'object' || Array.isArray(worlds)) return;
+    const worldEntry = (worlds as Record<string, unknown>)[opFp10];
+    if (worldEntry === null || typeof worldEntry !== 'object' || Array.isArray(worldEntry)) return;
+    const rawPassages = (worldEntry as Record<string, unknown>)['passages'];
+    if (rawPassages === null || typeof rawPassages !== 'object' || Array.isArray(rawPassages)) return;
+
+    for (const [k, rawRec] of Object.entries(rawPassages as Record<string, unknown>)) {
+      const rec = parseMinePassageDiskRecord(rawRec, k, opFp10);
+      if (rec === null) continue;
+      const existing = this.#passages.get(rec.key);
+      if (existing === undefined || rec.updatedAtMs > existing.updatedAtMs) {
+        this.#passages.set(rec.key, rec);
+      }
+    }
+  }
+
+  async #persistSharedPassagesForCurrentWorld(
+    expectedFp10: string,
+    expectedEpoch: number,
+    removedKeys: readonly string[],
+  ): Promise<void> {
+    if (
+      this.#sharedPassagesFilePath === null ||
+      this.#fp10 !== expectedFp10 ||
+      this.#fingerprintEpoch !== expectedEpoch
+    ) {
+      return;
+    }
+    const filePath = this.#sharedPassagesFilePath;
+    const opFp10 = expectedFp10;
+    const seq = (this.#passageWriteSeq += 1);
+    const localSnapshot: Record<string, MinePassageRecord> = {};
+    for (const [k, rec] of this.#passages.entries()) {
+      localSnapshot[k] = rec;
+    }
+    const removedSet = new Set(removedKeys);
+
+    let existingWorlds: Record<string, unknown> = {};
+    try {
+      const raw = await readFileWithWindowsRetry(filePath);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed !== null &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed['worlds'] !== null &&
+        typeof parsed['worlds'] === 'object' &&
+        !Array.isArray(parsed['worlds'])
+      ) {
+        existingWorlds = { ...(parsed['worlds'] as Record<string, unknown>) };
+      }
+    } catch (err) {
+      const code =
+        err !== null && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    const mergedPassages: Record<string, MinePassageRecord> = {};
+    const diskWorld = existingWorlds[opFp10];
+    if (diskWorld !== null && typeof diskWorld === 'object' && !Array.isArray(diskWorld)) {
+      const diskPassages = (diskWorld as Record<string, unknown>)['passages'];
+      if (diskPassages !== null && typeof diskPassages === 'object' && !Array.isArray(diskPassages)) {
+        for (const [k, rawRec] of Object.entries(diskPassages as Record<string, unknown>)) {
+          if (removedSet.has(k)) continue;
+          const rec = parseMinePassageDiskRecord(rawRec, k, opFp10);
+          if (rec !== null) mergedPassages[rec.key] = rec;
+        }
+      }
+    }
+    for (const [k, rec] of Object.entries(localSnapshot)) {
+      if (removedSet.has(k)) continue;
+      const prev = mergedPassages[k];
+      if (prev === undefined || rec.updatedAtMs >= prev.updatedAtMs) {
+        mergedPassages[k] = rec;
+      }
+    }
+    existingWorlds[opFp10] = { passages: mergedPassages };
+
+    const payload = JSON.stringify({
+      version: 1,
+      worlds: existingWorlds,
+    });
+    await mkdir(dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp-${process.pid}-${seq}`;
+    await writeFile(tmpPath, payload, 'utf8');
+    await renameWithWindowsRetry(tmpPath, filePath);
+  }
+
+  async #recordMinePassageInternal(
+    input: RecordMinePassageInput,
+    opFp10: string,
+    opEpoch: number,
+    targetDimension: string | null,
+    explicitDimension: boolean,
+  ): Promise<MinePassageRecord | null> {
+    if (
+      this.#fp10 !== opFp10 ||
+      this.#fingerprintEpoch !== opEpoch ||
+      (!explicitDimension && this.#dimension !== targetDimension)
+    ) {
+      throw new Error('world_fingerprint_changed');
+    }
+
+    await this.#hydratePassagesFromBridgeAndDisk(opFp10, opEpoch, true);
+    if (this.#fp10 !== opFp10 || this.#fingerprintEpoch !== opEpoch) {
+      throw new Error('world_fingerprint_changed');
+    }
+
+    const rawA = toBlockPos(input.entryPos);
+    const rawB = toBlockPos(input.exitPos);
+    const swapped = rawB.y > rawA.y;
+    let entryPos = swapped ? rawB : rawA;
+    let exitPos = swapped ? rawA : rawB;
+    const rawWaypoints = Array.isArray(input.waypoints) ? input.waypoints.filter(isFiniteBodyPosition).map(toBlockPos) : [];
+    const orientedInputWaypoints = swapped ? [...rawWaypoints].reverse() : rawWaypoints;
+
+    let label = normalizePassageLabel(input.label);
+    let isStairs = input.isStairs === true;
+    let hasTorches = input.hasTorches === true;
+    let waypoints = downsamplePassageWaypoints(orientedInputWaypoints, entryPos, exitPos);
+
+    const sameDim = [...this.#passages.values()].filter((p) =>
+      this.#dimensionCompatible(p.dimension, targetDimension),
+    );
+    const samePassage = sameDim.find(
+      (p) =>
+        distanceBetween(p.entryPos, entryPos) <= PASSAGE_MERGE_ENDPOINT_DIST &&
+        distanceBetween(p.exitPos, exitPos) <= PASSAGE_MERGE_ENDPOINT_DIST,
+    );
+    const extendDown =
+      samePassage === undefined
+        ? sameDim.find(
+            (p) =>
+              distanceBetween(p.exitPos, entryPos) <= PASSAGE_EXTEND_LINK_DIST &&
+              exitPos.y < p.exitPos.y,
+          )
+        : undefined;
+    const extendUp =
+      samePassage === undefined && extendDown === undefined
+        ? sameDim.find(
+            (p) =>
+              distanceBetween(p.entryPos, exitPos) <= PASSAGE_EXTEND_LINK_DIST &&
+              entryPos.y > p.entryPos.y,
+          )
+        : undefined;
+
+    const mergedTarget = samePassage ?? extendDown ?? extendUp;
+    const removedKeys: string[] = [];
+
+    if (samePassage !== undefined) {
+      const mergedEntry = entryPos.y > samePassage.entryPos.y ? entryPos : samePassage.entryPos;
+      const mergedExit = exitPos.y < samePassage.exitPos.y ? exitPos : samePassage.exitPos;
+      const combinedMid =
+        waypoints.length >= samePassage.waypoints.length
+          ? waypoints
+          : samePassage.waypoints;
+      entryPos = mergedEntry;
+      exitPos = mergedExit;
+      waypoints = downsamplePassageWaypoints(combinedMid, entryPos, exitPos);
+      isStairs = isStairs || samePassage.isStairs;
+      hasTorches = hasTorches || samePassage.hasTorches;
+      if (samePassage.isStairs && !input.isStairs) {
+        label = samePassage.label;
+      } else if (hasTorches && label === '阶梯矿道') {
+        label = '火把阶梯矿道';
+      }
+    } else if (extendDown !== undefined) {
+      const chain = [...extendDown.waypoints, extendDown.exitPos, entryPos, ...waypoints];
+      entryPos = extendDown.entryPos;
+      waypoints = downsamplePassageWaypoints(chain, entryPos, exitPos);
+      isStairs = isStairs || extendDown.isStairs;
+      hasTorches = hasTorches || extendDown.hasTorches;
+      if (extendDown.isStairs && !input.isStairs) {
+        label = extendDown.label;
+      } else if (hasTorches && label === '阶梯矿道') {
+        label = '火把阶梯矿道';
+      }
+    } else if (extendUp !== undefined) {
+      const chain = [...waypoints, exitPos, extendUp.entryPos, ...extendUp.waypoints];
+      exitPos = extendUp.exitPos;
+      waypoints = downsamplePassageWaypoints(chain, entryPos, exitPos);
+      isStairs = isStairs || extendUp.isStairs;
+      hasTorches = hasTorches || extendUp.hasTorches;
+      if (extendUp.isStairs && !input.isStairs) {
+        label = extendUp.label;
+      } else if (hasTorches && label === '阶梯矿道') {
+        label = '火把阶梯矿道';
+      }
+    }
+
+    const observedAtMs =
+      typeof input.observedAtMs === 'number' && Number.isFinite(input.observedAtMs)
+        ? Math.max(0, Math.floor(input.observedAtMs))
+        : Math.max(0, Math.floor(this.#now()));
+
+    let key = makePassageKey(opFp10, entryPos, exitPos, targetDimension);
+    if (mergedTarget !== undefined && mergedTarget.key !== key) {
+      this.#passages.delete(mergedTarget.key);
+      removedKeys.push(mergedTarget.key);
+      if (this.#bridge !== null) {
+        await this.#bridge.remove(mergedTarget.key).catch(() => false);
+      }
+    } else if (mergedTarget !== undefined) {
+      key = mergedTarget.key;
+    }
+
+    const serializedValue = serializePassagePayload({
+      label,
+      entryPos,
+      exitPos,
+      waypoints,
+      hasTorches,
+      isStairs,
+      dimension: targetDimension,
+    });
+
+    let finalUpdatedAtMs = observedAtMs;
+    if (this.#bridge !== null) {
+      const up = await this.#bridge.upsert({
+        key,
+        value: serializedValue,
+        pinned: false,
+        tags: ['passage', opFp10],
+      });
+      finalUpdatedAtMs = up.updatedAtMs;
+    }
+
+    const record: MinePassageRecord = {
+      key,
+      label,
+      entryPos,
+      exitPos,
+      waypoints,
+      hasTorches,
+      isStairs,
+      dimension: targetDimension,
+      fp10: opFp10,
+      updatedAtMs: finalUpdatedAtMs,
+    };
+    if (this.#fp10 === opFp10 && this.#fingerprintEpoch === opEpoch) {
+      this.#passages.set(record.key, record);
+    }
+
+    const othersSameDim = [...this.#passages.values()]
+      .filter((p) => p.key !== record.key && this.#dimensionCompatible(p.dimension, targetDimension))
+      .sort(
+        (a, b) =>
+          b.updatedAtMs - a.updatedAtMs ||
+          (b.entryPos.y - b.exitPos.y) - (a.entryPos.y - a.exitPos.y),
+      );
+    const evicted = othersSameDim.slice(Math.max(0, MAX_PASSAGES_PER_DIM - 1));
+    for (const stale of evicted) {
+      this.#passages.delete(stale.key);
+      removedKeys.push(stale.key);
+      if (this.#bridge !== null) {
+        await this.#bridge.remove(stale.key).catch(() => false);
+      }
+    }
+
+    await this.#persistSharedPassagesForCurrentWorld(opFp10, opEpoch, removedKeys);
+    return record;
+  }
+
+  /** 列出当前世界与维度下的已知矿道/垂直通道记录（会同步读取共享矿道文件）。 */
+  async listMinePassages(): Promise<readonly MinePassageRecord[]> {
+    while (this.#passagesInFlight > 0) {
+      await this.#passageWriteChain;
+    }
+    const opFp10 = this.#fp10;
+    const opEpoch = this.#fingerprintEpoch;
+    await this.#hydratePassagesFromBridgeAndDisk(opFp10, opEpoch, true);
+    if (this.#fp10 !== opFp10 || this.#fingerprintEpoch !== opEpoch) {
+      return [];
+    }
+    return this.listCachedMinePassagesSync();
+  }
+
+  /** 同步读取当前世界与维度下内存缓存的已知矿道/垂直通道记录。 */
+  listCachedMinePassagesSync(): readonly MinePassageRecord[] {
+    return [...this.#passages.values()]
+      .filter((p) => this.#dimensionMatches(p.dimension))
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }
+
+  /**
+   * 根据起点与跨层目标坐标，在已知矿道账本中规划最佳可复用通道（支持顺向/逆向与中段切入）。
+   */
+  findPassageRoute(
+    fromPos: BodyPosition,
+    toPos: BodyPosition,
+    options?: {
+      readonly minYDelta?: number;
+      readonly maxEnterDist?: number;
+      readonly maxExitHorizDist?: number;
+    },
+  ): PassageRoutePlan {
+    if (!isFiniteBodyPosition(fromPos) || !isFiniteBodyPosition(toPos)) {
+      return { found: false, reason: 'invalid_position' };
+    }
+    const minYDelta =
+      typeof options?.minYDelta === 'number' && Number.isFinite(options.minYDelta)
+        ? Math.max(4, options.minYDelta)
+        : 12;
+    const maxEnterDist =
+      typeof options?.maxEnterDist === 'number' && Number.isFinite(options.maxEnterDist)
+        ? Math.max(8, options.maxEnterDist)
+        : 48;
+    const maxExitHorizDist =
+      typeof options?.maxExitHorizDist === 'number' && Number.isFinite(options.maxExitHorizDist)
+        ? Math.max(12, options.maxExitHorizDist)
+        : 96;
+
+    const dy = toPos.y - fromPos.y;
+    const absDy = Math.abs(dy);
+    if (absDy < minYDelta) {
+      return { found: false, reason: 'y_delta_too_small' };
+    }
+
+    const candidates = this.listCachedMinePassagesSync();
+    if (candidates.length === 0) {
+      return { found: false, reason: 'no_passages_recorded' };
+    }
+
+    const goingDown = dy < 0;
+    const direction: 'down' | 'up' = goingDown ? 'down' : 'up';
+    let bestPlan: (PassageRoutePlan & { readonly found: true }) | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    let sawAlreadyAtExit = false;
+
+    for (const p of candidates) {
+      const nodes: BlockPos[] = goingDown
+        ? [p.entryPos, ...p.waypoints, p.exitPos]
+        : [p.exitPos, ...[...p.waypoints].reverse(), p.entryPos];
+      if (nodes.length < 2) continue;
+
+      const exitNode = nodes[nodes.length - 1]!;
+      const vertGapAfterExit = Math.abs(toPos.y - exitNode.y);
+      if (goingDown) {
+        if (exitNode.y >= fromPos.y - 4 || vertGapAfterExit > absDy - 6) continue;
+      } else {
+        if (exitNode.y <= fromPos.y + 4 || vertGapAfterExit > absDy - 6) continue;
+      }
+
+      const exitHoriz = Math.hypot(exitNode.x - toPos.x, exitNode.z - toPos.z);
+      if (exitHoriz > maxExitHorizDist) continue;
+
+      let bestEnterIdx = -1;
+      let bestEnterDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < nodes.length - 1; i += 1) {
+        const d = distanceBetween(fromPos, nodes[i]!);
+        if (d <= maxEnterDist && d < bestEnterDist) {
+          bestEnterDist = d;
+          bestEnterIdx = i;
+        }
+      }
+      if (bestEnterIdx < 0) continue;
+
+      const enterNode = nodes[bestEnterIdx]!;
+      const verticalCovered = Math.abs(exitNode.y - enterNode.y);
+      if (verticalCovered < 4) continue;
+      if (goingDown ? exitNode.y >= enterNode.y : exitNode.y <= enterNode.y) continue;
+
+      let slice = nodes.slice(bestEnterIdx);
+      while (slice.length > 1 && distanceBetween(fromPos, slice[0]!) <= 3) {
+        slice = slice.slice(1);
+      }
+      if (slice.length === 1 && distanceBetween(fromPos, slice[0]!) <= 3) {
+        sawAlreadyAtExit = true;
+        continue;
+      }
+
+      let chainDist = 0;
+      let prev: BodyPosition = fromPos;
+      for (const wp of slice) {
+        chainDist += distanceBetween(prev, wp);
+        prev = wp;
+      }
+      const exitToTargetDist = distanceBetween(exitNode, toPos);
+      const totalEstimatedDistance = chainDist + exitToTargetDist;
+      const score = totalEstimatedDistance - (p.isStairs ? 10 : 0) - (p.hasTorches ? 4 : 0);
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestPlan = {
+          found: true,
+          passage: p,
+          direction,
+          waypoints: slice,
+          totalEstimatedDistance: Number(totalEstimatedDistance.toFixed(1)),
+          verticalCovered,
+        };
+      }
+    }
+
+    if (bestPlan !== null) {
+      return bestPlan;
+    }
+    return { found: false, reason: sawAlreadyAtExit ? 'already_at_exit' : 'no_matching_passage' };
+  }
+}
+
+function normalizePassageLabel(raw: string | undefined): string {
+  const cleaned = typeof raw === 'string' ? stripControlAndBidi(raw) : '';
+  return cleaned !== '' ? clampCodepoints(cleaned, 24) : '已探索矿道';
+}
+
+function downsamplePassageWaypoints(
+  points: readonly BlockPos[],
+  entryPos: BlockPos,
+  exitPos: BlockPos,
+): readonly BlockPos[] {
+  const filtered: BlockPos[] = [];
+  for (const pt of points) {
+    if (distanceBetween(pt, entryPos) < 3 || distanceBetween(pt, exitPos) < 3) {
+      continue;
+    }
+    const prev = filtered[filtered.length - 1];
+    if (prev !== undefined && distanceBetween(pt, prev) < 3) {
+      continue;
+    }
+    filtered.push(pt);
+  }
+  if (filtered.length <= PASSAGE_MAX_WAYPOINTS) {
+    return filtered;
+  }
+  const picked: BlockPos[] = [];
+  for (let i = 0; i < PASSAGE_MAX_WAYPOINTS; i += 1) {
+    const idx = Math.min(filtered.length - 1, Math.floor(((i + 0.5) * filtered.length) / PASSAGE_MAX_WAYPOINTS));
+    const item = filtered[idx];
+    if (item !== undefined) picked.push(item);
+  }
+  return picked;
+}
+
+function makePassageKey(
+  fp10: string,
+  entryPos: BlockPos,
+  exitPos: BlockPos,
+  dimension: string | null,
+): string {
+  const dimTag = (sanitizeOptionalDimension(dimension) ?? 'overworld').replace(/[^a-z0-9_]/gi, '').toLowerCase() || 'overworld';
+  const raw = `passages/${fp10}/${dimTag}_${entryPos.x}_${entryPos.y}_${entryPos.z}__${exitPos.x}_${exitPos.y}_${exitPos.z}`;
+  if (raw.length <= PLAY_WORLD_NOTE_KEY_MAX_CHARS) return raw;
+  const hash = createHash('sha256')
+    .update(`${dimTag}:${entryPos.x},${entryPos.y},${entryPos.z}->${exitPos.x},${exitPos.y},${exitPos.z}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `passages/${fp10}/${dimTag}_h_${hash}`;
+}
+
+function serializePassagePayload(input: {
+  readonly label: string;
+  readonly entryPos: BlockPos;
+  readonly exitPos: BlockPos;
+  readonly waypoints: readonly BlockPos[];
+  readonly hasTorches: boolean;
+  readonly isStairs: boolean;
+  readonly dimension: string | null;
+}): string {
+  const buildJson = (label: string, wps: readonly BlockPos[]): string => {
+    const obj: Record<string, unknown> = {
+      l: label,
+      a: [input.entryPos.x, input.entryPos.y, input.entryPos.z],
+      b: [input.exitPos.x, input.exitPos.y, input.exitPos.z],
+    };
+    if (wps.length > 0) {
+      obj['w'] = wps.map((p) => [p.x, p.y, p.z]);
+    }
+    if (input.hasTorches) obj['t'] = 1;
+    if (input.isStairs) obj['s'] = 1;
+    if (input.dimension !== null) obj['d'] = input.dimension;
+    return JSON.stringify(obj);
+  };
+
+  let label = input.label;
+  let wps = [...input.waypoints];
+  let json = buildJson(label, wps);
+  while (codepointLength(json) > PLAY_WORLD_NOTE_VALUE_MAX_CHARS && wps.length > 0) {
+    wps.pop();
+    json = buildJson(label, wps);
+  }
+  if (codepointLength(json) > PLAY_WORLD_NOTE_VALUE_MAX_CHARS) {
+    label = clampCodepoints(label, 8);
+    json = buildJson(label, []);
+  }
+  return clampCodepoints(json, PLAY_WORLD_NOTE_VALUE_MAX_CHARS);
+}
+
+function parseMinePassageCommon(
+  obj: Record<string, unknown>,
+  key: string,
+  fallbackFp10: string,
+  updatedAtMs: number,
+): MinePassageRecord | null {
+  const rawA = parsePosAny(obj['a'] ?? obj['entryPos']);
+  const rawB = parsePosAny(obj['b'] ?? obj['exitPos']);
+  if (rawA === null || rawB === null || Math.abs(rawA.y - rawB.y) < 4) {
+    return null;
+  }
+  const swapped = rawB.y > rawA.y;
+  const entryPos = swapped ? rawB : rawA;
+  const exitPos = swapped ? rawA : rawB;
+
+  const rawW = Array.isArray(obj['w']) ? obj['w'] : Array.isArray(obj['waypoints']) ? obj['waypoints'] : [];
+  const parsedW = rawW.map((pt) => parsePosAny(pt)).filter((pt): pt is BlockPos => pt !== null);
+  const orientedW = swapped ? parsedW.reverse() : parsedW;
+  const waypoints = downsamplePassageWaypoints(orientedW, entryPos, exitPos);
+
+  const label = normalizePassageLabel(
+    typeof obj['l'] === 'string' ? obj['l'] : typeof obj['label'] === 'string' ? obj['label'] : undefined,
+  );
+  const hasTorches = obj['t'] === 1 || obj['hasTorches'] === true;
+  const isStairs = obj['s'] === 1 || obj['isStairs'] === true;
+  const rawDim = obj['d'] !== undefined ? obj['d'] : obj['dimension'];
+  const dimension = typeof rawDim === 'string' ? sanitizeOptionalDimension(rawDim) : null;
+  const fp10 =
+    typeof obj['fp10'] === 'string' && /^[0-9a-f]{10}$/i.test(obj['fp10'].trim())
+      ? obj['fp10'].trim().toLowerCase()
+      : fallbackFp10;
+
+  return {
+    key,
+    label,
+    entryPos,
+    exitPos,
+    waypoints,
+    hasTorches,
+    isStairs,
+    dimension,
+    fp10,
+    updatedAtMs,
+  };
+}
+
+function parseMinePassageNoteEntry(entry: PlayWorldNoteEntry, fallbackFp10: string): MinePassageRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(entry.value);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parseMinePassageCommon(parsed as Record<string, unknown>, entry.key, fallbackFp10, entry.updatedAtMs);
+}
+
+function parseMinePassageDiskRecord(
+  raw: unknown,
+  fallbackKey: string,
+  fallbackFp10: string,
+): MinePassageRecord | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const key =
+    typeof obj['key'] === 'string' && obj['key'].startsWith(`passages/${fallbackFp10}/`)
+      ? obj['key']
+      : fallbackKey;
+  const updatedAtMs =
+    typeof obj['updatedAtMs'] === 'number' && Number.isFinite(obj['updatedAtMs'])
+      ? Math.max(0, Math.floor(obj['updatedAtMs']))
+      : 0;
+  return parseMinePassageCommon(obj, key, fallbackFp10, updatedAtMs);
 }

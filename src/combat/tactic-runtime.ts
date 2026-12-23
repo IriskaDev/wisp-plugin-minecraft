@@ -3,8 +3,8 @@
  *
  * 职责：
  *   1. 将 `combat_engage`、`combat_assist` 与 `encounter_reaction` 三个槽位注册进 `@wisp/plugin-api` `ctx.reflection`（域 `game:minecraft`）；
- *   2. 维护每实体 `TacticStore` 战术库与伙伴路由表 `router.json`（产脚本与插路由彻底解耦，后台严禁自动挂载，伙伴随时可插换拔除，无 10 场锁定门槛）；
- *   3. 三槽位均走「命中伙伴配置路由则热沙箱执行 → 未设或崩溃超时立刻安全 fallback 到默认行为」闭环；
+ *   2. 维护每实体 `TacticStore` 战术库与伙伴路由表 `router.json`（冒烟通过的新方案自动以 `auto_trial` 试跑挂载；伙伴随时可用 `mc_tactic` 固定/更换/退回默认，零 10 场锁定门槛）；
+ *   3. 三槽位均走「命中路由则热沙箱执行 → 未设或崩溃/连败自动回退默认基线」闭环；
  *   4. 全槽位无截断写入完整 `timelineText` 与数值战绩（层 1 有界 FIFO 实时记录 + 层 2 独立战术对照参考）。
  */
 
@@ -84,7 +84,7 @@ function registerSlotsOnService(reflectionSvc: ReflectionService): () => void {
       contextDimensions: ['foeKey', 'countTier', 'hasRanged', 'hasExplosive', 'isEnclosed'],
       primaryMetrics: ['damageTaken', 'hpDelta', 'durationMs', 'kills', 'hitsLanded'],
       reflectionGuide:
-        '重点关注 `combatSnapshot()` 提供的敌我位置、趋近速度 `closingSpeed`、敌方 `facingSelfDot`、`isDrawingBow`/`handActiveMs`、`isIgnited`/`fuseRemainingEstMs`、`projectiles[].etaMs`/`lateralDodgeDir`、`self.food` 与左右翼/掩体 `flankBearings`、`terrain.nearestCover`（必要时可先靠掩体或拉距后调用 `api.actions.eat({ itemName? })` 进食）。新脚本经冒烟检验后只入战术库并附自然语言 `summary` 简要说明，严禁替伙伴自动挂载路由；调 `reflection_query_trials` 可读取完整未截断过程轨迹。',
+        '重点关注 `combatSnapshot()` 提供的敌我位置、趋近速度 `closingSpeed`、敌方 `facingSelfDot`、`isDrawingBow`/`handActiveMs`、`isIgnited`/`fuseRemainingEstMs`、`projectiles[].etaMs`/`lateralDodgeDir`、`self.food` 与左右翼/掩体 `flankBearings`、`terrain.nearestCover`（必要时可先靠掩体或拉距后调用 `api.actions.eat({ itemName? })` 进食）。新脚本经冒烟检验后入战术库并附自然语言 `summary`，除非伙伴已手动固定同条件规则，否则会自动以试跑路由（`auto_trial`）上线并在崩溃或连败时自动回退默认；调 `reflection_query_trials` 可读取完整未截断过程轨迹。',
     }),
     reflectionSvc.registerSlot({
       domain: MC_REFLECTION_DOMAIN,
@@ -95,7 +95,7 @@ function registerSlotsOnService(reflectionSvc: ReflectionService): () => void {
       contextDimensions: ['foeKey', 'countTier', 'triggeredByOwner', 'hasRanged', 'hasExplosive'],
       primaryMetrics: ['damageTaken', 'hpDelta', 'durationMs', 'attacksIssued', 'shieldBlocks', 'retreats'],
       reflectionGuide:
-        '入口导出 `export async function assist(api, params)`（`params` 含 `maxDurationMs`、`ownerName`、`triggeredByOwner`、`initialTargetHandle`、`snapshot`）。注意外层护栏会处理冷却、玩家喊停与 ≤10s 时限，脚本须随时检查 `api.aborted` 并注意保护自己与主人（可结合 `snapshot.self.food` 与 `snapshot.terrain.nearestCover` 调用 `api.actions.eat({ itemName? })`）；新方案只入库附简要自然说明供伙伴自选挂载。',
+        '入口导出 `export async function assist(api, params)`（`params` 含 `maxDurationMs`、`ownerName`、`triggeredByOwner`、`initialTargetHandle`、`snapshot`）。注意外层护栏会处理冷却、玩家喊停与 ≤10s 时限，脚本须随时检查 `api.aborted` 并注意保护自己与主人（可结合 `snapshot.self.food` 与 `snapshot.terrain.nearestCover` 调用 `api.actions.eat({ itemName? })`）；新方案过冒烟后会自动试跑挂载（若伙伴未手动固定同条件规则），连续失利或崩溃会自动卸载回默认。',
     }),
     reflectionSvc.registerSlot({
       domain: MC_REFLECTION_DOMAIN,
@@ -106,7 +106,7 @@ function registerSlotsOnService(reflectionSvc: ReflectionService): () => void {
       contextDimensions: ['foeKey', 'countTier', 'triggerKind', 'isEnclosed', 'hasShield'],
       primaryMetrics: ['damageTaken', 'hpDelta', 'durationMs'],
       reflectionGuide:
-        '遇怪反应由预热沙箱热执行且硬限时 1500ms：只做干脆的瞬时第一拍动作（例如看清弓箭方向立刻举盾 `shieldControl` 格挡首箭，或朝最大 `openEscapeBearings` 方向 `sprintJumpBack` 拉开距离）；常规进食约需 1600ms，不适合放在 1500ms 瞬时反应内，建议放在 `combat_assist` / `combat_engage` 拉开掩体后执行。不得死循环或长时间占用；新方案只入库附简要说明，由伙伴自行决定是否挂载。',
+        '遇怪反应由预热沙箱热执行且硬限时 1500ms：只做干脆的瞬时第一拍动作（例如看清弓箭方向立刻举盾 `shieldControl` 格挡首箭，或朝最大 `openEscapeBearings` 方向 `sprintJumpBack` 拉开距离）；常规进食约需 1600ms，不适合放在 1500ms 瞬时反应内，建议放在 `combat_assist` / `combat_engage` 拉开掩体后执行。不得死循环或长时间占用；新方案过冒烟后会自动试跑挂载（伙伴可用 `mc_tactic` 固定/更换或 reset 停用）。',
     }),
   ];
 
@@ -182,6 +182,13 @@ export interface McTacticRuntimeDeps {
     readonly slot: CombatTacticSlot;
     readonly name: string;
     readonly summary: string;
+    readonly autoMounted?: boolean;
+  }) => void;
+  readonly onTacticRolledBack?: (notice: {
+    readonly tacticId: string;
+    readonly slot: CombatTacticSlot;
+    readonly name: string;
+    readonly reason: string;
   }) => void;
   /**
    * 可选脚本体积上限（UTF-8 字节，由插件配置透传）。
@@ -251,8 +258,13 @@ export class McTacticRuntime {
   #cachedRouter: TacticRouterConfig = {
     version: 1,
     routes: { combat_engage: [], combat_assist: [], encounter_reaction: [] },
+    suppressedAutoTacticIds: [],
     updatedAtMs: 0,
   };
+  readonly #autoTrialStreaks = new Map<
+    string,
+    { consecutiveFailures: number; recentDeaths: number; observedTrials: number }
+  >();
   #routerLoaded = false;
   #routerEpoch = 0;
   #routerWriteChain: Promise<unknown> = Promise.resolve();
@@ -357,9 +369,14 @@ export class McTacticRuntime {
         for (const kExp of kernelList) {
           const local = nextMap.get(kExp.expId);
           if (local) {
+            const keepLocalCrashed =
+              local.status === 'crashed' &&
+              kExp.status === 'testing' &&
+              kExp.version <= local.version &&
+              local.updatedAtMs >= kExp.updatedAtMs;
             nextMap.set(kExp.expId, {
               ...local,
-              status: kExp.status,
+              status: keepLocalCrashed ? local.status : kExp.status,
               version: Math.max(local.version, kExp.version),
               updatedAtMs: Math.max(local.updatedAtMs, kExp.updatedAtMs),
             });
@@ -372,6 +389,7 @@ export class McTacticRuntime {
 
     if (this.#disposed) return [...this.#cachedTactics.values()];
     this.#cachedTactics = nextMap;
+    await this.#hydrateAutoTrialRoutesIfNeeded(nextMap);
     return [...nextMap.values()];
   }
 
@@ -436,6 +454,7 @@ export class McTacticRuntime {
     readonly ok: boolean;
     readonly record?: TacticRecord;
     readonly smokeReport: SmokeTestReport;
+    readonly autoMounted?: boolean;
     readonly error?: string;
   }> {
     const smokeReport = await this.#runIsolatedSmokeTest({
@@ -499,7 +518,7 @@ export class McTacticRuntime {
       updatedAtMs: nowMs,
     };
 
-    // 只写战术库，绝不改写伙伴的 router.json
+    // 入战术库并自动试跑挂载（伙伴手动固定的同条件规则保留优先权）
     await this.#store.save(this.#deps.entityId, record);
     this.#cachedTactics.set(record.expId, record);
 
@@ -524,14 +543,347 @@ export class McTacticRuntime {
       this.#cachedTactics.set(finalRecord.expId, finalRecord);
     }
 
+    this.#autoTrialStreaks.delete(finalRecord.expId);
+    const { autoMounted } = await this.#mountAutoTrialRoute(finalRecord);
+
     this.#deps.onTacticProposed?.({
       tacticId: finalRecord.expId,
       slot: finalRecord.slot,
       name: finalRecord.name,
       summary: finalRecord.summary ?? cleanSummary,
+      autoMounted,
     });
 
-    return { ok: true, record: finalRecord, smokeReport };
+    return { ok: true, record: finalRecord, smokeReport, autoMounted };
+  }
+
+  #sortSlotRules(rules: readonly TacticRouterRule[]): TacticRouterRule[] {
+    const partnerPrio = (r: TacticRouterRule): number => (r.source === 'auto_trial' ? 0 : 1);
+    return [...rules].sort(
+      (a, b) =>
+        b.specificity - a.specificity ||
+        partnerPrio(b) - partnerPrio(a) ||
+        b.updatedAtMs - a.updatedAtMs ||
+        (a.ruleId < b.ruleId ? 1 : a.ruleId > b.ruleId ? -1 : 0),
+    );
+  }
+
+  async #hydrateAutoTrialRoutesIfNeeded(tacticsMap: ReadonlyMap<string, TacticRecord>): Promise<void> {
+    if (this.#disposed) return;
+    const isReadyTactic = (t: TacticRecord | undefined, slot: CombatTacticSlot): t is TacticRecord =>
+      Boolean(
+        t &&
+          t.slot === slot &&
+          !t.expId.startsWith('baseline_') &&
+          (t.status === 'testing' || t.status === 'proven'),
+      );
+
+    const suppressedMem = new Set(this.#cachedRouter.suppressedAutoTacticIds ?? []);
+    let needsUpdate = false;
+
+    for (const slot of COMBAT_TACTIC_SLOTS) {
+      const rules = this.#cachedRouter.routes[slot];
+      const mountedIds = new Set<string>();
+      const partnerOccupiedKeys = new Set<string>();
+
+      for (const r of rules) {
+        const target = tacticsMap.get(r.tacticId);
+        const ready = isReadyTactic(target, slot);
+        if (r.source === 'auto_trial' && (!ready || suppressedMem.has(r.tacticId))) {
+          needsUpdate = true;
+        }
+        if (r.source !== 'auto_trial' || (ready && !suppressedMem.has(r.tacticId))) {
+          mountedIds.add(r.tacticId);
+          if (r.source !== 'auto_trial' && ready) {
+            partnerOccupiedKeys.add(canonicalMatcherKey(r.matcher));
+          }
+        }
+      }
+
+      if (!needsUpdate) {
+        for (const t of tacticsMap.values()) {
+          if (!isReadyTactic(t, slot) || suppressedMem.has(t.expId) || mountedIds.has(t.expId)) {
+            continue;
+          }
+          if (!partnerOccupiedKeys.has(canonicalMatcherKey(t.matcher))) {
+            needsUpdate = true;
+            break;
+          }
+        }
+      }
+      if (needsUpdate) break;
+    }
+
+    if (!needsUpdate) return;
+
+    await this.#withRouterLock(async () => {
+      if (this.#disposed) return;
+      const current = await this.#store.loadRouter(this.#deps.entityId);
+      const suppressed = new Set(current.suppressedAutoTacticIds ?? []);
+      const nextRoutes: Record<CombatTacticSlot, readonly TacticRouterRule[]> = {
+        combat_engage: current.routes.combat_engage,
+        combat_assist: current.routes.combat_assist,
+        encounter_reaction: current.routes.encounter_reaction,
+      };
+      const nowMs = this.#now();
+
+      for (const slot of COMBAT_TACTIC_SLOTS) {
+        const kept: TacticRouterRule[] = [];
+        const mountedIds = new Set<string>();
+        const occupiedMatcherKeys = new Set<string>();
+
+        for (const r of current.routes[slot]) {
+          const target = tacticsMap.get(r.tacticId);
+          const ready = isReadyTactic(target, slot);
+          if (r.source === 'auto_trial') {
+            if (!ready || suppressed.has(r.tacticId)) continue;
+            const mKey = canonicalMatcherKey(r.matcher);
+            if (occupiedMatcherKeys.has(mKey)) continue;
+            occupiedMatcherKeys.add(mKey);
+            mountedIds.add(r.tacticId);
+            kept.push(r);
+          } else {
+            kept.push(r);
+            mountedIds.add(r.tacticId);
+            if (ready) {
+              occupiedMatcherKeys.add(canonicalMatcherKey(r.matcher));
+            }
+          }
+        }
+
+        const unmountedReady = [...tacticsMap.values()]
+          .filter((t) => isReadyTactic(t, slot) && !suppressed.has(t.expId) && !mountedIds.has(t.expId))
+          .sort(
+            (a, b) =>
+              b.updatedAtMs - a.updatedAtMs ||
+              b.version - a.version ||
+              b.specificity - a.specificity ||
+              a.expId.localeCompare(b.expId),
+          );
+
+        for (const tactic of unmountedReady) {
+          const mKey = canonicalMatcherKey(tactic.matcher);
+          if (occupiedMatcherKeys.has(mKey)) continue;
+          occupiedMatcherKeys.add(mKey);
+          mountedIds.add(tactic.expId);
+          kept.push({
+            ruleId: `auto-${slot}-${tactic.expId}`,
+            slot,
+            matcher: tactic.matcher,
+            tacticId: tactic.expId,
+            specificity: computeMatcherSpecificity(tactic.matcher),
+            updatedAtMs: tactic.updatedAtMs > 0 ? tactic.updatedAtMs : nowMs,
+            source: 'auto_trial',
+          });
+        }
+
+        nextRoutes[slot] = this.#sortSlotRules(kept);
+      }
+
+      const nextConfig: TacticRouterConfig = {
+        version: 1,
+        routes: nextRoutes,
+        suppressedAutoTacticIds: [...suppressed],
+        updatedAtMs: nowMs,
+      };
+      const sameRoutes = JSON.stringify(current.routes) === JSON.stringify(nextConfig.routes);
+      const sameSuppressed =
+        JSON.stringify(current.suppressedAutoTacticIds ?? []) ===
+        JSON.stringify(nextConfig.suppressedAutoTacticIds ?? []);
+      if (sameRoutes && sameSuppressed) return;
+
+      await this.#store.saveRouter(this.#deps.entityId, nextConfig);
+      this.#routerEpoch += 1;
+      this.#cachedRouter = nextConfig;
+      this.#routerLoaded = true;
+    });
+  }
+
+  async #mountAutoTrialRoute(tactic: TacticRecord): Promise<{ readonly autoMounted: boolean }> {
+    return await this.#withRouterLock(async () => {
+      const current = await this.#store.loadRouter(this.#deps.entityId);
+      const nowMs = this.#now();
+      const targetKey = canonicalMatcherKey(tactic.matcher);
+      const specificity = computeMatcherSpecificity(tactic.matcher);
+      const nextSuppressed = (current.suppressedAutoTacticIds ?? []).filter((id) => id !== tactic.expId);
+
+      const slotRules = current.routes[tactic.slot];
+      const existingSameKey = slotRules.find((r) => canonicalMatcherKey(r.matcher) === targetKey);
+      const pinnedOtherByPartner =
+        existingSameKey !== undefined &&
+        existingSameKey.source !== 'auto_trial' &&
+        existingSameKey.tacticId !== tactic.expId &&
+        (() => {
+          const pinned = this.#cachedTactics.get(existingSameKey.tacticId);
+          return pinned !== undefined && (pinned.status === 'testing' || pinned.status === 'proven');
+        })();
+
+      if (pinnedOtherByPartner) {
+        if (nextSuppressed.length !== (current.suppressedAutoTacticIds ?? []).length) {
+          const nextConfig: TacticRouterConfig = {
+            version: 1,
+            routes: current.routes,
+            suppressedAutoTacticIds: nextSuppressed,
+            updatedAtMs: nowMs,
+          };
+          await this.#store.saveRouter(this.#deps.entityId, nextConfig);
+          this.#routerEpoch += 1;
+          this.#cachedRouter = nextConfig;
+          this.#routerLoaded = true;
+        }
+        return { autoMounted: false };
+      }
+
+      const preservePartnerPin =
+        existingSameKey !== undefined &&
+        existingSameKey.source !== 'auto_trial' &&
+        existingSameKey.tacticId === tactic.expId;
+
+      const filtered = slotRules.filter((r) => {
+        if (r.tacticId === tactic.expId && r.source === 'auto_trial') return false;
+        if (canonicalMatcherKey(r.matcher) === targetKey) return false;
+        return true;
+      });
+
+      const rule: TacticRouterRule = {
+        ruleId: preservePartnerPin ? existingSameKey!.ruleId : `auto-${tactic.slot}-${tactic.expId}`,
+        slot: tactic.slot,
+        matcher: tactic.matcher,
+        tacticId: tactic.expId,
+        specificity,
+        updatedAtMs: nowMs,
+        source: preservePartnerPin ? 'partner' : 'auto_trial',
+      };
+
+      const nextConfig: TacticRouterConfig = {
+        version: 1,
+        routes: {
+          ...current.routes,
+          [tactic.slot]: this.#sortSlotRules([...filtered, rule]),
+        },
+        suppressedAutoTacticIds: nextSuppressed,
+        updatedAtMs: nowMs,
+      };
+      await this.#store.saveRouter(this.#deps.entityId, nextConfig);
+      this.#routerEpoch += 1;
+      this.#cachedRouter = nextConfig;
+      this.#routerLoaded = true;
+      return { autoMounted: true };
+    });
+  }
+
+  #isActiveAutoTrialRule(slot: CombatTacticSlot, expId: string): boolean {
+    return this.#cachedRouter.routes[slot].some(
+      (r) => r.tacticId === expId && r.source === 'auto_trial',
+    );
+  }
+
+  async #unmountAutoTrialOnRollback(tactic: TacticRecord, reason: string): Promise<void> {
+    let removed = false;
+    await this.#withRouterLock(async () => {
+      const current = await this.#store.loadRouter(this.#deps.entityId);
+      const before = current.routes[tactic.slot];
+      const after = before.filter((r) => !(r.tacticId === tactic.expId && r.source === 'auto_trial'));
+      const suppressed = new Set(current.suppressedAutoTacticIds ?? []);
+      const alreadySuppressed = suppressed.has(tactic.expId);
+      if (after.length === before.length && alreadySuppressed) return;
+
+      removed = after.length < before.length;
+      suppressed.add(tactic.expId);
+      const nextConfig: TacticRouterConfig = {
+        version: 1,
+        routes: {
+          ...current.routes,
+          [tactic.slot]: after,
+        },
+        suppressedAutoTacticIds: [...suppressed],
+        updatedAtMs: this.#now(),
+      };
+      await this.#store.saveRouter(this.#deps.entityId, nextConfig);
+      this.#routerEpoch += 1;
+      this.#cachedRouter = nextConfig;
+      this.#routerLoaded = true;
+    });
+
+    this.#autoTrialStreaks.delete(tactic.expId);
+    if (removed) {
+      this.#deps.onTacticRolledBack?.({
+        tacticId: tactic.expId,
+        slot: tactic.slot,
+        name: tactic.name,
+        reason,
+      });
+      try {
+        this.#deps.getReflection?.()?.notifySignal(this.#deps.entityId, {
+          domain: MC_REFLECTION_DOMAIN,
+          slot: tactic.slot,
+          kind: 'setback',
+          summary: `自动试跑战术 "${tactic.name}" (${tactic.expId}) 回退默认：${reason}`,
+        });
+      } catch {
+        /* do not block runtime on signal failure */
+      }
+    }
+  }
+
+  async #trackAutoTrialOutcome(tactic: TacticRecord, outcome: ReflectionTrialOutcome): Promise<void> {
+    if (tactic.status !== 'testing' || tactic.expId.startsWith('baseline_')) return;
+    if (!this.#isActiveAutoTrialRule(tactic.slot, tactic.expId)) return;
+
+    const entry = this.#autoTrialStreaks.get(tactic.expId) ?? {
+      consecutiveFailures: 0,
+      recentDeaths: 0,
+      observedTrials: 0,
+    };
+    entry.observedTrials += 1;
+    if (outcome === 'success' || outcome === 'partial') {
+      entry.consecutiveFailures = 0;
+    } else if (outcome === 'failure' || outcome === 'timeout') {
+      entry.consecutiveFailures += 1;
+    } else if (outcome === 'died') {
+      entry.consecutiveFailures += 1;
+      entry.recentDeaths += 1;
+    }
+    this.#autoTrialStreaks.set(tactic.expId, entry);
+
+    if (entry.consecutiveFailures >= 4) {
+      await this.#unmountAutoTrialOnRollback(
+        tactic,
+        '连续 4 场试跑失利/超时，已自动卸载并回退默认打法',
+      );
+    } else if (entry.recentDeaths >= 2 && entry.observedTrials <= 4) {
+      await this.#unmountAutoTrialOnRollback(
+        tactic,
+        '试跑初期多次阵亡，已自动卸载并回退默认打法',
+      );
+    }
+  }
+
+  getMountedRouteSummary(): {
+    readonly total: number;
+    readonly autoTrialCount: number;
+    readonly partnerCount: number;
+  } {
+    let autoTrialCount = 0;
+    let partnerCount = 0;
+    for (const slot of COMBAT_TACTIC_SLOTS) {
+      for (const rule of this.#cachedRouter.routes[slot]) {
+        const tactic = this.#cachedTactics.get(rule.tacticId);
+        if (!tactic || tactic.slot !== slot || tactic.status === 'retired' || tactic.status === 'crashed') {
+          continue;
+        }
+        if (rule.source === 'auto_trial') {
+          autoTrialCount += 1;
+        } else {
+          partnerCount += 1;
+        }
+      }
+    }
+    return {
+      total: autoTrialCount + partnerCount,
+      autoTrialCount,
+      partnerCount,
+    };
   }
 
   #withRouterLock<T>(work: () => Promise<T>): Promise<T> {
@@ -642,6 +994,7 @@ export class McTacticRuntime {
         matcher: rule.matcher,
         specificity: rule.specificity,
         updatedAtMs: rule.updatedAtMs,
+        source: rule.source ?? 'partner',
       }));
 
     const library: PartnerTacticLibraryItem[] = [...this.#cachedTactics.values()]
@@ -741,25 +1094,27 @@ export class McTacticRuntime {
         tacticId: tactic.expId,
         specificity,
         updatedAtMs: nowMs,
+        source: 'partner',
       };
       const remaining = current.routes[input.slot].filter(
         (r) => r.ruleId !== ruleId && canonicalMatcherKey(r.matcher) !== targetKey,
       );
-      const updatedSlotRules = [...remaining, rule].sort(
-        (a, b) => b.specificity - a.specificity || b.updatedAtMs - a.updatedAtMs,
-      );
+      const updatedSlotRules = this.#sortSlotRules([...remaining, rule]);
+      const nextSuppressed = (current.suppressedAutoTacticIds ?? []).filter((id) => id !== tactic.expId);
       const nextConfig: TacticRouterConfig = {
         version: 1,
         routes: {
           ...current.routes,
           [input.slot]: updatedSlotRules,
         },
+        suppressedAutoTacticIds: nextSuppressed,
         updatedAtMs: nowMs,
       };
       await this.#store.saveRouter(this.#deps.entityId, nextConfig);
       this.#routerEpoch += 1;
       this.#cachedRouter = nextConfig;
       this.#routerLoaded = true;
+      this.#autoTrialStreaks.delete(tactic.expId);
       return { ok: true, rule, tacticName: tactic.name };
     });
   }
@@ -781,19 +1136,26 @@ export class McTacticRuntime {
       const current = await this.#store.loadRouter(this.#deps.entityId);
       const targetKey = hasMatcher && input.matcher ? canonicalMatcherKey(input.matcher) : null;
       const before = current.routes[input.slot];
+      const removedIds: string[] = [];
       const after = before.filter((r) => {
-        if (ruleId && r.ruleId === ruleId) return false;
-        if (targetKey !== null && canonicalMatcherKey(r.matcher) === targetKey) return false;
+        const dropById = Boolean(ruleId && r.ruleId === ruleId);
+        const dropByMatcher = targetKey !== null && canonicalMatcherKey(r.matcher) === targetKey;
+        if (dropById || dropByMatcher) {
+          removedIds.push(r.tacticId);
+          return false;
+        }
         return true;
       });
       const removedCount = before.length - after.length;
       if (removedCount > 0) {
+        const nextSuppressed = [...new Set([...(current.suppressedAutoTacticIds ?? []), ...removedIds])];
         const nextConfig: TacticRouterConfig = {
           version: 1,
           routes: {
             ...current.routes,
             [input.slot]: after,
           },
+          suppressedAutoTacticIds: nextSuppressed,
           updatedAtMs: this.#now(),
         };
         await this.#store.saveRouter(this.#deps.entityId, nextConfig);
@@ -812,17 +1174,28 @@ export class McTacticRuntime {
     return await this.#withRouterLock(async () => {
       const current = await this.#store.loadRouter(this.#deps.entityId);
       const clearedSlots: CombatTacticSlot[] = slot ? [slot] : [...COMBAT_TACTIC_SLOTS];
+      const clearedSlotSet = new Set<CombatTacticSlot>(clearedSlots);
+      const suppressed = new Set(current.suppressedAutoTacticIds ?? []);
       const nextRoutes: Record<CombatTacticSlot, readonly TacticRouterRule[]> = {
         combat_engage: current.routes.combat_engage,
         combat_assist: current.routes.combat_assist,
         encounter_reaction: current.routes.encounter_reaction,
       };
       for (const s of clearedSlots) {
+        for (const r of current.routes[s]) {
+          suppressed.add(r.tacticId);
+        }
         nextRoutes[s] = [];
+      }
+      for (const t of this.#cachedTactics.values()) {
+        if (clearedSlotSet.has(t.slot) && !t.expId.startsWith('baseline_') && t.status !== 'baseline') {
+          suppressed.add(t.expId);
+        }
       }
       const nextConfig: TacticRouterConfig = {
         version: 1,
         routes: nextRoutes,
+        suppressedAutoTacticIds: [...suppressed],
         updatedAtMs: this.#now(),
       };
       await this.#store.saveRouter(this.#deps.entityId, nextConfig);
@@ -1122,6 +1495,13 @@ export class McTacticRuntime {
           hitsLanded: attemptHits,
           timelineText: timeline.join(' | '),
         });
+        if (selected.status !== 'baseline') {
+          if (runRes.status !== 'timeout') {
+            await this.#unmountAutoTrialOnRollback(selected, '脚本运行异常崩溃，已自动回退默认打法');
+          } else {
+            await this.#trackAutoTrialOutcome(selected, 'timeout');
+          }
+        }
 
         const baseline = this.#resolveDefaultEngageBaseline(curSnap, cleanMode);
         if (selected.expId !== baseline.expId && !fallbackUsed) {
@@ -1190,6 +1570,7 @@ export class McTacticRuntime {
         hitsLanded: attemptHits,
         timelineText: timeline.join(' | '),
       });
+      await this.#trackAutoTrialOutcome(selected, outcome);
 
       return {
         ok: outcome === 'success' || outcome === 'partial',
@@ -1386,6 +1767,11 @@ export class McTacticRuntime {
         triggeredByOwner: input.triggeredByOwner,
         timelineText: timeline.join(' | '),
       });
+      if (runRes.status !== 'timeout') {
+        await this.#unmountAutoTrialOnRollback(selected, '脚本运行异常崩溃，已自动回退默认打法');
+      } else {
+        await this.#trackAutoTrialOutcome(selected, 'timeout');
+      }
       return {
         handled: false,
         fallbackFromCrash: true,
@@ -1434,6 +1820,7 @@ export class McTacticRuntime {
       triggeredByOwner: input.triggeredByOwner,
       timelineText: timeline.join(' | '),
     });
+    await this.#trackAutoTrialOutcome(selected, trialOutcome);
 
     return {
       handled: true,
@@ -1544,6 +1931,13 @@ export class McTacticRuntime {
         durationMs,
         timelineText: `${selected.name} ${res.status}: ${res.error ?? 'unknown'}`,
       });
+      if (selected.status !== 'baseline') {
+        if (res.status !== 'timeout') {
+          await this.#unmountAutoTrialOnRollback(selected, '脚本运行异常崩溃，已自动回退默认打法');
+        } else {
+          await this.#trackAutoTrialOutcome(selected, 'timeout');
+        }
+      }
       return {
         handled: false,
         baselineExpId: BASELINE_ENCOUNTER_STEP_BACK_ID,
@@ -1563,6 +1957,7 @@ export class McTacticRuntime {
       durationMs,
       timelineText: `${selected.name} (${input.triggerKind}): ${outcome}, dmg=${dmg.toFixed(1)}`,
     });
+    await this.#trackAutoTrialOutcome(selected, outcome);
 
     return {
       handled: true,

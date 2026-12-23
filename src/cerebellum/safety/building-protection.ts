@@ -67,8 +67,6 @@ const PURE_LIQUID_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 const WALL_MOUNTED_FUNCTIONAL_EXACT: ReadonlySet<string> = new Set([
-  'wall_torch',
-  'soul_wall_torch',
   'redstone_wall_torch',
   'ladder',
   'lever',
@@ -176,22 +174,27 @@ const NATURAL_WORLDGEN_NOT_ARTIFICIAL_EXACT: ReadonlySet<string> = new Set([
   'hay_block',
 ]);
 
-/** 从 `shelter.ts` 复用的强加工建材集合（已剔除二义块、自然草捆与全部冰块）。 */
+/** 普通照明火把不纳入强加工建筑保护（`ProtectedZone` 仍兜底保护）；仅保留灯笼/红石火把等设施。 */
+const NON_PROTECTED_ORDINARY_TORCH_EXACT: ReadonlySet<string> = new Set([
+  'torch',
+  'wall_torch',
+  'soul_torch',
+  'soul_wall_torch',
+]);
+
+/** 从 `shelter.ts` 复用的强加工建材集合（已剔除二义块、自然草捆、普通火把与全部冰块）。 */
 export const STRONG_ARTIFICIAL_BUILDING_EXACT: ReadonlySet<string> = new Set(
   [...ARTIFICIAL_BUILDING_EXACT].filter(
     (name) =>
       !AMBIGUOUS_BUILDING_EXACT.has(name) &&
       !ICE_BLOCK_NAMES.has(name) &&
-      !NATURAL_WORLDGEN_NOT_ARTIFICIAL_EXACT.has(name),
+      !NATURAL_WORLDGEN_NOT_ARTIFICIAL_EXACT.has(name) &&
+      !NON_PROTECTED_ORDINARY_TORCH_EXACT.has(name),
   ),
 );
 
 /** 除 `isProtectedPlayerStructureName` 外追加的功能锚点精确名集合（照明/功能设施）。 */
 export const FUNCTIONAL_ANCHOR_EXTRA_EXACT: ReadonlySet<string> = new Set([
-  'torch',
-  'wall_torch',
-  'soul_torch',
-  'soul_wall_torch',
   'redstone_torch',
   'redstone_wall_torch',
   'lantern',
@@ -632,6 +635,13 @@ export class DigSafetyEvaluator implements DigSafetyEvaluatorLike {
       if (!footingDecision.allowed) {
         return footingDecision;
       }
+    }
+
+    const otherPlayerFooting = this.footingGuard.checkOtherPlayerFootingSupport(bot, bpos, {
+      ignoreDanger: explicitIgnoreDanger,
+    });
+    if (!otherPlayerFooting.allowed) {
+      return otherPlayerFooting;
     }
 
     const buildingDecision = this.buildingClassifier.evaluate(bot, bpos, ctx);

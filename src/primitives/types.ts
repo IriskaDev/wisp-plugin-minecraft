@@ -39,6 +39,8 @@ export type PlayerGameMode = 'survival' | 'creative' | 'adventure' | 'spectator'
 export interface ObservedEntity {
   /** 适配器内稳定句柄（如 MC 实体 id 字符串）。 */
   readonly handle: string;
+  /** 原始注册实体名（小写无命名空间，如 `tnt_minecart` / `chest_boat`，用于精确分桶）。 */
+  readonly rawName?: string | null;
   /** 显示名（玩家名或实体名称）。 */
   readonly displayName: string;
   /** 分类结果；无法确认时为 null（上层视为 unknown）。 */
