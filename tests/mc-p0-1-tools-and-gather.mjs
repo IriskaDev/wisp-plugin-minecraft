@@ -332,11 +332,11 @@ await test('3. planToolUpgrade & selectBestToolForBlock：木镐起步->石三�
   assert.equal(gateIron.action, 'insufficient_tool_tier');
   assert.equal(gateIron.requiredTier, 'stone');
 
-  // 濒坏保护：唯一铁镐剩余耐久=3 -> 拒挖 diamond_ore 并标注 protectedLowDurabilityTool；非附魔石镐剩2可用，附魔石斧剩2受保护
+  // 濒坏保护：附魔铁镐剩余耐久=3 -> 拒挖 diamond_ore 并标注 protectedLowDurabilityTool；非附魔石镐剩2可用，附魔石斧剩2受保护
   const botLowDur = {
     inventory: {
       items: () => [
-        { name: 'iron_pickaxe', count: 1, durabilityUsed: 247, maxDurability: 250 },
+        { name: 'iron_pickaxe', count: 1, durabilityUsed: 247, maxDurability: 250, enchants: { enchantments: [{ id: 'unbreaking', lvl: 1 }] } },
         { name: 'stone_pickaxe', count: 1, durabilityUsed: 129, maxDurability: 131 },
         { name: 'stone_axe', count: 1, durabilityUsed: 129, maxDurability: 131, enchants: { enchantments: [{ id: 'efficiency', lvl: 1 }] } },
       ],
@@ -1569,7 +1569,7 @@ await test('10. R1 回归：工作台语义、1.21.1 cherry_planks 排序、满�
     // equip_item invalid_destination
     const rEqBad = await runner.start(
       builtins.get('equip_item'),
-      { itemName: 'stone_pickaxe', destination: 'mainhand' },
+      { itemName: 'stone_pickaxe', destination: 'backpack' },
       gatherLowBridge,
       { timeoutMs: 2000 },
     ).done;
@@ -1726,7 +1726,7 @@ await test('11. 真实 CharacterRuntime E2E：满包禁 unequip、同名护具�
     let consumeCalls = 0;
     let closeWindowCalls = 0;
     const equippedLog = [];
-    const lowPick = { name: 'iron_pickaxe', count: 1, slot: 3, type: 8, durabilityUsed: 248, maxDurability: 250 };
+    const lowPick = { name: 'iron_pickaxe', count: 1, slot: 3, type: 8, durabilityUsed: 248, maxDurability: 250, enchants: { enchantments: [{ id: 'efficiency', lvl: 2 }] } };
     const healthyPick = { name: 'iron_pickaxe', count: 1, slot: 5, type: 8, durabilityUsed: 10, maxDurability: 250 };
     const bag = [
       lowPick,

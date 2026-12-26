@@ -9542,7 +9542,7 @@ export class CharacterRuntime {
           `- 可用实时能力（mc_run_behavior / mc_list_behaviors）：${taskNames.join('、')}（以此实时能力清单为准；若与旧记忆或 ability_limits 笔记冲突，以实时能力为准。英文代号仅限工具传参，禁止在聊天中说出）`,
         );
         lines.push(
-          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle({name})/mc_run_behavior({ignoreDanger?})/mc_blueprint({op:"design"|"revise"|"verify"|"adopt_live"|"list"|"get"})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?,stopOnCopper?})；place_blocks({blocks|positions|pattern:"wall"|"floor"|"roof"|"stairs"|"bridge"|"line"|"pillar",direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode:"smelt"|"inspect"|"take_output"|"take_fuel"|"take_all",inputItem?,count?,fuelItem?})(默认装料即走勿干等)；use_anvil({mode:"rename"|"combine",itemName,newName?,secondItem?,position?})；craft_item({itemName?,count?,mode?:"craft"|"repair"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})(organize多箱归类不动随身装备)；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,bareHand?,untilTamed?,maxTargets?})；build_blueprint({id})；snuggle_player({targetName?})；已列直调勿反复查清单/视野。`,
+          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
         );
       }
       const activeCustom = availableBehaviors.filter((b) => b.source === 'custom');
@@ -13230,6 +13230,85 @@ export class CharacterRuntime {
       finishedAt: new Date(nowMs).toISOString(),
     };
 
+    const preliminaryActivityState =
+      result.status === 'completed'
+        ? this.#deriveCompletedState(result.output)
+        : 'failed';
+    const activityState = preliminaryActivityState;
+    const runFinalStatus: McSlotRunStatus = activityState === 'succeeded' ? 'completed' : 'failed';
+    const rawOutObj = asRecord(result.output);
+    const shelterCoord =
+      entry.name === 'build_temp_shelter'
+        ? extractFinitePos(rawOutObj['position'])
+        : null;
+
+    if (result.status !== 'stopped' && !this.#disposed && !this.#bodyLostReported) {
+      this.#finishSlotRun(entry.slot, entry.runId, runFinalStatus);
+      const actionKind: PlayActionKind = entry.slot === 'idle' ? 'mode' : 'task';
+      const actionOutcome: PlayActionOutcome = activityState === 'succeeded' ? 'completed' : 'failed';
+      const finishedLabel = formatMcBehaviorLabel(entry.name);
+      const finishedStateLabel =
+        activityState === 'succeeded'
+          ? '已完成'
+          : activityState === 'outcome-unknown'
+            ? '结果不确定'
+            : '未完成';
+      const finishedErrLabel = result.error ? (formatMcOutcomeReason(result.error) ?? '遇到异常') : null;
+      const shelterCoordNote =
+        shelterCoord !== null
+          ? `（(${Math.floor(shelterCoord.x)}, ${Math.floor(shelterCoord.y)}, ${Math.floor(shelterCoord.z)})）`
+          : '';
+      let actionSummary = `${entry.slot === 'idle' ? '空闲小动作' : '行动'}${finishedLabel}${finishedStateLabel}${shelterCoordNote}${finishedErrLabel ? `（${finishedErrLabel}）` : ''}`;
+
+      if (
+        entry.name === 'build_temp_shelter' &&
+        entry.source === 'builtin' &&
+        activityState === 'succeeded'
+      ) {
+        // build_temp_shelter 搭建的临时庇护所（含无门山壁洞穴与临时小屋）属于角色自有临时掩体，
+        // 不得自动锁死为不可撤销的 ProtectedZone（否则无门洞穴天亮无法破封脱困、小屋也无法自行扩建）；
+        // ProtectedZone 仅用于玩家建筑与显式保护区。
+        const tier = typeof rawOutObj['tier'] === 'string' ? rawOutObj['tier'] : '';
+        if (tier === 'L1_existing_shelter' || tier === 'L2_bed_in_shelter') {
+          actionSummary = `行动临时庇护所：进入已有封闭掩体暂避（未新建小屋）${shelterCoordNote}`;
+        } else if (tier === 'L1_existing_bed') {
+          actionSummary = `行动临时庇护所：找到已有床位过夜${shelterCoordNote}`;
+        } else if (tier === 'L2_crafted_bed') {
+          actionSummary = `行动临时庇护所：放好新制作的床${shelterCoordNote}`;
+        } else {
+          actionSummary = `行动搭建临时庇护所已完成${shelterCoordNote}`;
+        }
+      }
+      const rawErrForSig =
+        result.error ??
+        (typeof rawOutObj['reason'] === 'string' && rawOutObj['reason'].trim() !== ''
+          ? rawOutObj['reason']
+          : null) ??
+        (typeof rawOutObj['detail'] === 'string' && rawOutObj['detail'].trim() !== ''
+          ? rawOutObj['detail']
+          : null) ??
+        (activityState === 'outcome-unknown' ? 'outcome_unknown' : result.status);
+      // 先完成槽位收尾与 actionRecord/failureStreaks 同步写入，再把 record 暴露给 #recentOutcomes，
+      // 避免轮询 recentOutcomes 的调用方抢在动作记录/熔断计数落账之前读取状态。
+      this.#emitActionRecord({
+        activityName: entry.name,
+        kind: actionKind,
+        ...(actionOutcome === 'failed'
+          ? {
+              errorSignature: normalizeMcErrorSignature(
+                `${entry.name}:${rawErrForSig}`,
+                `${entry.name}:${result.status}`,
+              ),
+            }
+          : {}),
+        summary: actionSummary,
+        count: 1,
+        outcome: actionOutcome,
+        salience: actionOutcome === 'failed' ? 'high' : 'normal',
+        occurredAtMs: nowMs,
+      });
+    }
+
     this.#recentOutcomes.push(record);
     while (this.#recentOutcomes.length > MAX_RECENT_OUTCOMES) {
       this.#recentOutcomes.shift();
@@ -13237,11 +13316,6 @@ export class CharacterRuntime {
 
     if (this.#disposed) return;
     this.publishStateNow(true);
-
-    const preliminaryActivityState =
-      result.status === 'completed'
-        ? this.#deriveCompletedState(result.output)
-        : 'failed';
 
     // 同步更新 BehaviorScriptStore（仅对 custom 版本按版本号核对记录，防过期完成污染新版本）
     let rolledBackReason: string | null = null;
@@ -13308,76 +13382,6 @@ export class CharacterRuntime {
       }
       return;
     }
-
-    const activityState = preliminaryActivityState;
-    const runFinalStatus: McSlotRunStatus = activityState === 'succeeded' ? 'completed' : 'failed';
-    this.#finishSlotRun(entry.slot, entry.runId, runFinalStatus);
-    const actionKind: PlayActionKind = entry.slot === 'idle' ? 'mode' : 'task';
-    const actionOutcome: PlayActionOutcome = activityState === 'succeeded' ? 'completed' : 'failed';
-    const finishedLabel = formatMcBehaviorLabel(entry.name);
-    const finishedStateLabel =
-      activityState === 'succeeded'
-        ? '已完成'
-        : activityState === 'outcome-unknown'
-          ? '结果不确定'
-          : '未完成';
-    const finishedErrLabel = result.error ? (formatMcOutcomeReason(result.error) ?? '遇到异常') : null;
-    const rawOutObj = asRecord(result.output);
-    const shelterCoord =
-      entry.name === 'build_temp_shelter'
-        ? extractFinitePos(rawOutObj['position'])
-        : null;
-    const shelterCoordNote =
-      shelterCoord !== null
-        ? `（(${Math.floor(shelterCoord.x)}, ${Math.floor(shelterCoord.y)}, ${Math.floor(shelterCoord.z)})）`
-        : '';
-    let actionSummary = `${entry.slot === 'idle' ? '空闲小动作' : '行动'}${finishedLabel}${finishedStateLabel}${shelterCoordNote}${finishedErrLabel ? `（${finishedErrLabel}）` : ''}`;
-
-    if (
-      entry.name === 'build_temp_shelter' &&
-      entry.source === 'builtin' &&
-      activityState === 'succeeded'
-    ) {
-      // build_temp_shelter 搭建的临时庇护所（含无门山壁洞穴与临时小屋）属于角色自有临时掩体，
-      // 不得自动锁死为不可撤销的 ProtectedZone（否则无门洞穴天亮无法破封脱困、小屋也无法自行扩建）；
-      // ProtectedZone 仅用于玩家建筑与显式保护区。
-      const tier = typeof rawOutObj['tier'] === 'string' ? rawOutObj['tier'] : '';
-      if (tier === 'L1_existing_shelter' || tier === 'L2_bed_in_shelter') {
-        actionSummary = `行动临时庇护所：进入已有封闭掩体暂避（未新建小屋）${shelterCoordNote}`;
-      } else if (tier === 'L1_existing_bed') {
-        actionSummary = `行动临时庇护所：找到已有床位过夜${shelterCoordNote}`;
-      } else if (tier === 'L2_crafted_bed') {
-        actionSummary = `行动临时庇护所：放好新制作的床${shelterCoordNote}`;
-      } else {
-        actionSummary = `行动搭建临时庇护所已完成${shelterCoordNote}`;
-      }
-    }
-    const rawErrForSig =
-      result.error ??
-      (typeof rawOutObj['reason'] === 'string' && rawOutObj['reason'].trim() !== ''
-        ? rawOutObj['reason']
-        : null) ??
-      (typeof rawOutObj['detail'] === 'string' && rawOutObj['detail'].trim() !== ''
-        ? rawOutObj['detail']
-        : null) ??
-      (activityState === 'outcome-unknown' ? 'outcome_unknown' : result.status);
-    this.#emitActionRecord({
-      activityName: entry.name,
-      kind: actionKind,
-      ...(actionOutcome === 'failed'
-        ? {
-            errorSignature: normalizeMcErrorSignature(
-              `${entry.name}:${rawErrForSig}`,
-              `${entry.name}:${result.status}`,
-            ),
-          }
-        : {}),
-      summary: actionSummary,
-      count: 1,
-      outcome: actionOutcome,
-      salience: actionOutcome === 'failed' ? 'high' : 'normal',
-      occurredAtMs: nowMs,
-    });
 
     if (result.status === 'failed' || result.status === 'timeout' || activityState === 'failed') {
       this.#sleepPermitted = false;
@@ -15932,7 +15936,10 @@ export class CharacterRuntime {
                     ? a['target']
                     : '';
 
-            const followMaxDist = Math.max(this.#defaultViewDistance, 96);
+            const followMaxDist =
+              typeof a['maxDistance'] === 'number' && Number.isFinite(a['maxDistance'])
+                ? clampFinite(a['maxDistance'], this.#defaultViewDistance, this.#defaultViewDistance, 96)
+                : this.#defaultViewDistance;
             const resolvedTarget =
               targetRef !== '' ? this.#resolveEntityByHandleOrName(targetRef, followMaxDist) : null;
             if (resolvedTarget !== null) {

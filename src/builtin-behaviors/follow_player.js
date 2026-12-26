@@ -370,6 +370,7 @@ export async function run(api, params) {
             handle: player.handle ?? null,
             position: player.position,
             distance: followDistance,
+            maxDistance: 96,
             verticalTolerance: Number.isFinite(Number(params?.verticalTolerance))
               ? Number(params.verticalTolerance)
               : 2.0,

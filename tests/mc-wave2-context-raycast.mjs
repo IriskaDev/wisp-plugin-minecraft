@@ -1051,6 +1051,12 @@ export async function run(_api, params) {
       assert.ok(typeof statusTripped.circuitBreakerHint === 'string' && statusTripped.circuitBreakerHint.includes('flaky_probe'));
 
       // A2.4: task 观察生命周期元数据断言（actionSlot / monotonic runSeq / runStatus / activeRunId / expiresAtMs / supersedeIfActive）
+      await waitFor(
+        () =>
+          scope._triggers
+            .slice(trigStartIdx)
+            .filter((t) => t.sourceKind === 'observation' && t.meta?.actionSlot === 'task').length >= 3,
+      );
       const taskObs = scope._triggers
         .slice(trigStartIdx)
         .filter((t) => t.sourceKind === 'observation' && t.meta?.actionSlot === 'task');

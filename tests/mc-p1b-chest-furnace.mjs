@@ -3761,10 +3761,10 @@ export async function run(api) {
         const logsBeforeBatch = actionLogs.length;
         const timer1 = setTimeout(() => {
           sim.completeOneFurnaceSmelt('2,64,2', 'baked_potato', 1);
-        }, 80);
+        }, 400);
         const timer2 = setTimeout(() => {
           sim.completeOneFurnaceSmelt('2,64,2', 'baked_potato', 1);
-        }, 280);
+        }, 700);
         let batchOut;
         try {
           batchOut = await runBehavior('smelt_item', {

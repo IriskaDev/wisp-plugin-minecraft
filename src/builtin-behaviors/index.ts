@@ -705,7 +705,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       seek: {
         type: 'string',
         description:
-          "可选：搜索目标类型（'land'/'dry_land'/'trees'/'stone'/'structure'/'village'），命中即停下回报 targetFound",
+          "可选：搜索目标类型（'land'/'dry_land'/'trees'/'bamboo'/'竹子'/'sugar_cane'/'甘蔗'/'stone'/'structure'/'village'，或任意方块英文名如 'pumpkin'），命中即停下回报 targetFound",
       },
       stepBlocks: {
         type: 'number',
@@ -832,7 +832,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   smelt_item: {
     name: 'smelt_item',
-    description: '使用附近或指定熔炉/高炉/烟熏炉查看、装料烧炼并可中断地回收成品（默认保护工具/武器/护甲/食物/贵重物品不被误作燃料或原料）。',
+    description: '使用附近或指定熔炉/高炉/烟熏炉查看、装料点火或回收成品（默认装好原料与燃料后立即返回，让熔炉后台自动烧炼，过会儿用 mode:"take_output" 一次取回；仅在显式传 maxWaitMs > 0 时才原地等待）。',
     params: {
       mode: {
         type: 'string',
@@ -871,13 +871,13 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       maxWaitMs: {
         type: 'number',
-        default: 20000,
-        description: '装料后最长轮询等待烧炼成品时间（毫秒，0–120000；0 表示装好即返回）',
+        default: 0,
+        description: '装料后最长等待烧炼成品时间（毫秒，0–120000；默认 0 表示装好点火即返回，不用干等；需要原地等烤完时再显式传入正数）',
       },
       pollSliceMs: {
         type: 'number',
-        default: 800,
-        description: '等待成品之间的分段休眠检查间隔（毫秒，150–3000）',
+        default: 2500,
+        description: '显式等待成品时的轮询检查间隔（毫秒，150–5000，默认 2500）',
       },
     },
   },
@@ -1365,6 +1365,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'boolean',
         default: true,
         description: '缺少钓鱼竿且背包有线(>=2)与木棍/木板时是否自动合成（默认 true）',
+      },
+      stayInPlace: {
+        type: 'boolean',
+        default: false,
+        description: '是否强制留在当前站位抛竿（默认 false；即使为 false，只要当前站位如钓台/高岸已在河湖合理抛竿范围内也会原地直接抛竿，仅当距离过远或抛竿受阻落岸时才自动下岸）',
       },
     },
   },

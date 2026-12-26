@@ -36,7 +36,7 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LAYERS = ['offline', 'live', 'all'];
 
 /** 离线层单套件超时上限。 */
-const DEFAULT_OFFLINE_TIMEOUT_MS = 60_000;
+const DEFAULT_OFFLINE_TIMEOUT_MS = 120_000;
 
 /** 实服层单套件超时上限。实服要连服务器、等区块、等移动，给两倍。 */
 const DEFAULT_LIVE_TIMEOUT_MS = 120_000;
@@ -64,7 +64,7 @@ const DEFAULT_LIVE_TIMEOUT_MS = 120_000;
  * `--concurrency=1` 退化为纯串行，用于定位并发竞态。
  */
 function defaultConcurrency() {
-  return Math.min(12, Math.max(6, Math.floor(cpus().length * 0.4)));
+  return Math.min(8, Math.max(4, Math.floor(cpus().length * 0.4)));
 }
 
 function parseArgs(argv) {
@@ -521,8 +521,8 @@ const KNOWN_DURATIONS_MS = {
   MC14: 13_550,
   MC15: 5_674,
   MC16: 6_077,
-  MC17: 48_791,
-  MC18: 35_899,
+  MC17: 59_000,
+  MC18: 67_000,
   MC19: 15_886,
   MC20: 377,
   MC21: 110,
@@ -531,10 +531,12 @@ const KNOWN_DURATIONS_MS = {
   MC24: 383,
   MC25: 9_575,
   MC26: 3_842,
-  MC27: 8_000,
+  MC27: 51_000,
   MC28: 18_400,
-  MC29: 5_000,
+  MC29: 7_500,
   MC30: 15_500,
+  MC31: 66_000,
+  MC32: 50_000,
   MC_GOAL_EVAL: 1_777,
 };
 

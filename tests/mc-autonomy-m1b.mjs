@@ -1592,7 +1592,10 @@ try {
         ) &&
         noiseHost.actionLogs
           .slice(logsBeforeFailed)
-          .some((e) => e.activityName === 'failing_probe' && e.outcome === 'failed'),
+          .some((e) => e.activityName === 'failing_probe' && e.outcome === 'failed') &&
+        noiseScope._triggers
+          .slice(obsBeforeFailed)
+          .some((t) => t.sourceKind === 'observation' && t.meta?.kind === 'behavior' && t.meta?.runId === failRun.runId),
       3000,
     );
     const failedBehObs = noiseScope._triggers
@@ -1621,7 +1624,10 @@ try {
         ) &&
         noiseHost.actionLogs
           .slice(logsBeforeUnknown)
-          .some((e) => e.activityName === 'unknown_probe' && e.outcome === 'failed'),
+          .some((e) => e.activityName === 'unknown_probe' && e.outcome === 'failed') &&
+        noiseScope._triggers
+          .slice(obsBeforeUnknown)
+          .some((t) => t.sourceKind === 'observation' && t.meta?.kind === 'behavior' && t.meta?.runId === unknownRun.runId),
       3000,
     );
     const unknownBehObs = noiseScope._triggers

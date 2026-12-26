@@ -3835,22 +3835,26 @@ export function formatLocalGeometryViewLine(snap: LocalGeometrySnapshot): string
   }
 
   if (snap.artificialMarkers.length > 0) {
-    const functionalUtilities = snap.artificialMarkers.filter(
+    const primaryUtilities = snap.artificialMarkers.filter(
       (m) =>
         m.kind === 'bed' ||
         m.kind === 'chest' ||
         m.kind === 'furnace' ||
         m.kind === 'crafting_table' ||
-        m.kind === 'door' ||
         m.kind === 'sign' ||
         m.kind === 'utility' ||
         m.kind === 'portal',
     );
+    const doorMarkers = snap.artificialMarkers.filter((m) => m.kind === 'door');
     const lightMarkers = snap.artificialMarkers.filter(
       (m) => m.kind === 'torch' || m.kind === 'lantern' || m.kind === 'campfire',
     );
     const shown: LocalMarkerHit[] = [];
-    for (const m of functionalUtilities) {
+    for (const m of primaryUtilities) {
+      if (shown.length >= 4) break;
+      shown.push(m);
+    }
+    for (const m of doorMarkers) {
       if (shown.length >= 4) break;
       shown.push(m);
     }

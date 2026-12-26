@@ -276,7 +276,7 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     summary: '8 块木板围一圈在工作台合出箱子；store_or_fetch_chest 支持查看、存物与从箱内取物资（严禁破坏玩家容器）。',
     content: [
       '配方：任意木板 ×8 -> 箱子 ×1（3×3 工作台）。',
-      '行动规则：用 store_or_fetch_chest 可查看、存物或从玩家/自放的箱子与木桶拿东西（批量存箱默认保留工具、武器、盾牌与安全食物；mode:"store" 不指定坐标时会自动优先放入已有同类物品或贴有对应告示牌的箱子；mode:"organize" 会扫描附近多个箱子多趟跨箱归类、合并零散堆叠并逐箱排整齐，仅借用空背包格中转、绝不存走随身装备与原背包物品）。禁止挖掘非自身放置的箱子或木桶！',
+      '行动规则：用 store_or_fetch_chest 可查看、存物或从玩家/自放的箱子与木桶拿东西（批量存箱默认保留工具、武器、盾牌与安全食物；mode:"store" 不指定坐标时会自动优先放入已有同类物品或贴有对应告示牌的箱子；mode:"organize" 会扫描附近多个箱子多趟跨箱归类、合并零散堆叠并逐箱排整齐，仅借用空背包格中转、绝不收走随身装备与原背包物品）。禁止挖掘非自身放置的箱子或木桶！',
     ].join('\n'),
     aliases: ['箱子', '木桶', '存东西', '取东西', '仓库', 'chest', 'barrel', 'store_or_fetch_chest'],
     relatedSections: ['safety_guardrails', 'collaboration_navigation_and_sleep'],

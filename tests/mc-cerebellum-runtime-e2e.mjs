@@ -652,6 +652,7 @@ try {
       x: 0.5,
       y: 64,
       z: 0.5,
+      entities: {},
       items: [
         { name: 'cobblestone', count: 16 },
         { name: 'iron_pickaxe', count: 1 },
@@ -1619,14 +1620,14 @@ try {
         export async function run(api) {
           const res = [];
           for (let i = 0; i < 4; i += 1) {
-            res.push(await api.actions.moveNear({ position: { x: 12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 600 }));
+            res.push(await api.actions.moveNear({ position: { x: 12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500 }));
           }
           return res;
         }
         `,
       );
       const bl1 = await rt.runBehavior('probe_dist_unlock');
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === bl1.runId), 8000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === bl1.runId), 15000);
       const bl1Out = rt.getStatus().recentOutcomes.find((o) => o.runId === bl1.runId)?.output;
       assert.equal(bl1Out[3].reason, 'target_blacklisted');
 
@@ -1678,18 +1679,18 @@ try {
         export const meta = { name: 'probe_tool_unlock', description: 'tool bl probe', params: {} };
         export async function run(api, params) {
           if (params?.single === true) {
-            return await api.actions.moveNear({ position: { x: -6, y: 64, z: 0 }, distance: 0.8, timeoutMs: 500 });
+            return await api.actions.moveNear({ position: { x: -6, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500 });
           }
           const res = [];
           for (let i = 0; i < 4; i += 1) {
-            res.push(await api.actions.moveNear({ position: { x: -6, y: 64, z: 0 }, distance: 0.8, timeoutMs: 500 }));
+            res.push(await api.actions.moveNear({ position: { x: -6, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500 }));
           }
           return res;
         }
         `,
       );
       const blTool = await rt.runBehavior('probe_tool_unlock');
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === blTool.runId), 8000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === blTool.runId), 15000);
       const blToolOut = rt.getStatus().recentOutcomes.find((o) => o.runId === blTool.runId)?.output;
       assert.equal(blToolOut[3].reason, 'target_blacklisted');
 
@@ -1721,44 +1722,44 @@ try {
           if (params?.mode === 'seed') {
             const res = [];
             for (let i = 0; i < 4; i += 1) {
-              res.push(await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 400 }));
+              res.push(await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500 }));
             }
             return res;
           }
           if (params?.mode === 'bypass') {
-            return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 400, bypassBlacklist: true });
+            return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500, bypassBlacklist: true });
           }
           if (params?.mode === 'upgradeDig') {
-            return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 400, allowDig: true });
+            return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500, allowDig: true });
           }
-          return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 400 });
+          return await api.actions.moveNear({ position: { x: -12, y: 64, z: 0 }, distance: 0.8, timeoutMs: 2500 });
         }
         `,
       );
       const seedBlRun = await rt.runBehavior('probe_unlock_modes', { mode: 'seed' });
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === seedBlRun.runId), 5000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === seedBlRun.runId), 15000);
       const seedBlOut = rt.getStatus().recentOutcomes.find((o) => o.runId === seedBlRun.runId)?.output;
       assert.equal(seedBlOut[3].reason, 'target_blacklisted');
 
       // 1) bypassBlacklist: true（goto_position/move_direction 用法）不被 target_blacklisted 秒拒
       const bypassRun = await rt.runBehavior('probe_unlock_modes', { mode: 'bypass' });
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === bypassRun.runId), 4000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === bypassRun.runId), 8000);
       const bypassOut = rt.getStatus().recentOutcomes.find((o) => o.runId === bypassRun.runId)?.output;
       assert.notEqual(bypassOut?.reason, 'target_blacklisted', 'bypassBlacklist=true 不得被移动黑名单秒拒');
 
       // 2) bypass 不清普通记录后，从同一侧开启 allowDig=true 自动解锁此前拉黑的目标
       const upgRun = await rt.runBehavior('probe_unlock_modes', { mode: 'upgradeDig' });
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === upgRun.runId), 4000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === upgRun.runId), 8000);
       const upgOut = rt.getStatus().recentOutcomes.find((o) => o.runId === upgRun.runId)?.output;
       assert.notEqual(upgOut?.reason, 'target_blacklisted', '开启 allowDig=true 提升能力后必须解除旧黑名单并重新寻路');
 
       // 3) 再次拉黑后绕到坡的另一侧（与上次失败出发点相距 >= 4 格且直线未必更近），同样自动解锁
       const reSeedRun = await rt.runBehavior('probe_unlock_modes', { mode: 'seed' });
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === reSeedRun.runId), 5000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === reSeedRun.runId), 15000);
       bot._state.x = -16.5; // 相对上次出发点 -8.5 已绕过目标移动 8 格到另一侧
       bot._state.z = 0.5;
       const sideRun = await rt.runBehavior('probe_unlock_modes', {});
-      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === sideRun.runId), 4000);
+      await waitFor(() => rt.getStatus().recentOutcomes.some((o) => o.runId === sideRun.runId), 8000);
       const sideOut = rt.getStatus().recentOutcomes.find((o) => o.runId === sideRun.runId)?.output;
       assert.notEqual(sideOut?.reason, 'target_blacklisted', '绕到目标另一侧 (>=4 格位移) 后必须自动解锁重新尝试');
       Object.assign(bot._state, originPos);

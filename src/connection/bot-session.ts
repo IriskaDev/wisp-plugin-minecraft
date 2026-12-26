@@ -715,7 +715,9 @@ export function installVehiclePassengerSyncPatch(bot: unknown): void {
         }
       }
     });
-    register.call(botObj, 'death', () => detachBotVehicle());
+    if (client !== null) {
+      register.call(botObj, 'death', () => detachBotVehicle());
+    }
     register.call(botObj, 'respawn', () => detachBotVehicle());
   }
 }

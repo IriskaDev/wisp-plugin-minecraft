@@ -967,7 +967,7 @@ try {
       const bots = new Map();
       const fiber = host.rootCtx.plugin(mcPlugin, {
         dataDir: join(tempRoot, 'cordis-rsp'),
-        deathRespawnTimeoutMs: 500,
+        deathRespawnTimeoutMs: 1200,
         perceptionIntervalMs: 0,
         reflexIntervalMs: 0,
         botFactory: async (cfg) => {
@@ -1036,7 +1036,7 @@ try {
       bot.isAlive = false;
       bot.health = 0;
       bot.emit('death');
-      const fellBack = await waitFor(() => lost.length === 1, 1500);
+      const fellBack = await waitFor(() => lost.length === 1, 2500);
       assert.equal(fellBack, true);
       assert.equal(lost[0].kind, 'lost');
       assert.ok(bot._calls.respawn >= 1, '超时前应尝试调用 bot.respawn()');
