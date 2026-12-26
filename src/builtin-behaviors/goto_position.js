@@ -470,6 +470,57 @@ export async function run(api, params) {
         return failOut('timeout');
       }
 
+      if (preVitals?.inVehicle === true && preVitals?.inBoat === true) {
+        if (
+          preVitals.isVehicleDriver !== false &&
+          typeof api.actions.steerBoat === 'function'
+        ) {
+          const boatRes = await api.actions.steerBoat({
+            position: effectiveTarget,
+            distance: Math.max(distance, 2.5),
+            timeoutMs: Math.min(12000, remaining),
+            autoDismountAtShore: true,
+          });
+          if (api.aborted) break;
+          const afterBoat = await api.sense.vitals();
+          if (api.aborted) break;
+          const afterPos = afterBoat?.position ?? null;
+          const afterNeedDry = shouldRequireDryLand(afterBoat, afterPos, effectiveTarget, params);
+          if (
+            afterPos &&
+            isArrivedAtTarget(afterBoat, effectiveTarget, distance, finalVerticalTolerance, afterNeedDry)
+          ) {
+            return {
+              ok: true,
+              outcome: 'success',
+              reason: 'arrived',
+              position: effectiveTarget,
+              finalPosition: afterPos,
+              doorsOpened: recoveryState.doorsOpened,
+              escapesUsed: recoveryState.escapesUsed,
+              segmentsCompleted: segmentsCompleted + 1,
+              usedBoat: true,
+            };
+          }
+          if (afterBoat?.inVehicle === true && typeof api.actions.dismountVehicle === 'function') {
+            if (boatRes?.status === 'arrived' || boatRes?.reason === 'boat_blocked_by_shore' || boatRes?.reason === 'boat_steer_timeout') {
+              await api.actions.dismountVehicle({});
+              if (api.aborted) break;
+            }
+          }
+          segmentsCompleted += 1;
+          continue;
+        }
+        if (
+          preVitals.isVehicleDriver === false &&
+          typeof api.actions.dismountVehicle === 'function'
+        ) {
+          await api.actions.dismountVehicle({});
+          if (api.aborted) break;
+          continue;
+        }
+      }
+
       if (
         !passageChecked &&
         selfPos !== null &&

@@ -51,7 +51,7 @@ import { EMERGENCY_EDIBLE_FOODS, SAFE_AUTO_EAT_FOODS } from '../dist/runtime/sup
 import { sampleMacroTopography } from '../dist/perception/macro-topography.js';
 import { diagnoseIndoorStatus, digBlock, equipItem, placeBlock, readLightLevelAt } from '../dist/primitives/world.js';
 import { emote, navigateTo } from '../dist/primitives/movement.js';
-import { castFishing, dismountVehicle, mountVehicle, placeBoat, readCurrentVehicleInfo, updateSignBlock } from '../dist/primitives/interaction.js';
+import { castFishing, dismountVehicle, mountVehicle, placeBoat, readCurrentVehicleInfo, steerBoat, updateSignBlock } from '../dist/primitives/interaction.js';
 import { installHotbarRespawnSyncPatch, installVehiclePassengerSyncPatch } from '../dist/connection/bot-session.js';
 import { sampleProprioception } from '../dist/perception/proprioception.js';
 import { classifyStorageItemCategory, sortChestContainer } from '../dist/primitives/container.js';
@@ -1971,7 +1971,7 @@ await test('17. CharacterRuntime 行动队列连续执行 + append + stopOnFailu
   assert.equal(MC_TOOL_NAMES.includes('mc_tactic'), true, 'MC_TOOL_NAMES 必须包含 mc_tactic');
   assert.equal(MC_TOOL_NAMES.includes('mc_inspect_blocks'), true, 'MC_TOOL_NAMES 必须包含 mc_inspect_blocks');
   assert.equal(MC_TOOL_NAMES.includes('mc_inventory'), true, 'MC_TOOL_NAMES 必须包含 mc_inventory');
-  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 36, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 36 个');
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 37, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 37 个');
 
   const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-queue-'));
   let nowMs = 1_796_700_000_000;
@@ -9314,6 +9314,310 @@ await test('45. placeBoat/mountVehicle/dismountVehicle + ride_vehicle + 熔炉�
       followTargets.includes('IriskaDev'),
       `follow_player 省略 targetName 时应自动锁定并跟随可见玩家 IriskaDev: targets=${JSON.stringify(followTargets)} res=${JSON.stringify(followRes)}`,
     );
+  }
+
+  // 45h. installVehiclePassengerSyncPatch 座位顺序与副驾随船位移同步
+  {
+    const { EventEmitter } = await import('node:events');
+    const botE = new EventEmitter();
+    const cliE = new EventEmitter();
+    const selfEnt = { id: 1, username: 'Jiminai', position: { x: 0, y: 63.3, z: 0 } };
+    const driverEnt = { id: 10, username: 'IriskaDev', position: { x: 0, y: 63.3, z: 0 } };
+    const boatEnt = { id: 42, name: 'birch_boat', position: { x: 0, y: 63, z: 0 }, yaw: 0, passengers: [] };
+    const fakeBot = Object.assign(botE, {
+      _client: cliE,
+      entity: selfEnt,
+      vehicle: boatEnt,
+      entities: { '1': selfEnt, '10': driverEnt, '42': boatEnt },
+    });
+    installVehiclePassengerSyncPatch(fakeBot);
+
+    // 服务端发 set_passengers: 主驾=10(IriskaDev), 副驾=1(Jiminai)
+    cliE.emit('set_passengers', { entityId: 42, passengers: [10, 1] });
+    assert.equal(boatEnt.passengers[0].id, 10, 'passengers[0] 必须保持服务端主驾顺序');
+    assert.equal(boatEnt.passengers[1].id, 1, 'passengers[1] 必须保持服务端副驾顺序');
+
+    const vInfo0 = readCurrentVehicleInfo(fakeBot);
+    assert.equal(vInfo0.inVehicle, true);
+    assert.equal(vInfo0.isBoat, true);
+    assert.equal(vInfo0.isDriver, false);
+    assert.equal(vInfo0.driverName, 'IriskaDev');
+
+    // 模拟船被主人划离码头 20 格（entityMoved）
+    boatEnt.position = { x: 20, y: 63, z: 5 };
+    botE.emit('entityMoved', boatEnt);
+    assert.equal(selfEnt.position.x, 20, 'entityMoved 必须同步副驾 bot.entity.position.x');
+    const vInfoAfter = readCurrentVehicleInfo(fakeBot);
+    assert.equal(vInfoAfter.inVehicle, true, '随船移动 20 格后副驾不得误判脱船');
+    assert.equal(vInfoAfter.isDriver, false);
+
+    // 模拟服务端 S->C vehicle_move 修正
+    cliE.emit('vehicle_move', { x: 25, y: 63, z: -2, yaw: 90, pitch: 0 });
+    assert.equal(boatEnt.position.x, 25);
+    assert.equal(selfEnt.position.x, 25);
+  }
+
+  // 45i. steerBoat 原语：主驾划船、副驾拒绝、服务端 vehicle_move 回拉、靠岸自动下船
+  {
+    const { EventEmitter } = await import('node:events');
+    const mkBoatBot = ({ asDriver, solidAtX }) => {
+      const botE = new EventEmitter();
+      const cliE = new EventEmitter();
+      const sent = [];
+      cliE.write = (name, payload) => sent.push({ name, payload });
+      const selfEnt = { id: 1, username: 'DeepSeekChan', position: { x: 0, y: 62.73, z: 0 }, yaw: 0 };
+      const paxEnt = { id: 2, username: 'Jiminai', position: { x: 0, y: 62.73, z: 0 } };
+      const boatEnt = {
+        id: 50,
+        name: 'birch_boat',
+        position: { x: 0, y: 62.43, z: 0 },
+        yaw: 0,
+        passengers: asDriver ? [selfEnt, paxEnt] : [paxEnt, selfEnt],
+      };
+      const bot = Object.assign(botE, {
+        _client: cliE,
+        entity: selfEnt,
+        vehicle: boatEnt,
+        entities: { '1': selfEnt, '2': paxEnt, '50': boatEnt },
+        blockAt: (pos) => {
+          const bx = Math.floor(pos.x);
+          const by = Math.floor(pos.y);
+          if (solidAtX !== undefined && bx >= solidAtX && by >= 62 && by <= 64) {
+            return { name: 'stone', boundingBox: 'block', position: pos };
+          }
+          if (by <= 62) {
+            return { name: 'water', boundingBox: 'empty', position: pos };
+          }
+          return { name: 'air', boundingBox: 'empty', position: pos };
+        },
+        dismount() {
+          bot.vehicle = null;
+          selfEnt.vehicle = null;
+          boatEnt.passengers = [paxEnt];
+        },
+      });
+      return { bot, cliE, sent, boatEnt, selfEnt };
+    };
+
+    const okCtxBoat = { checkAlive: () => ({ ok: true }), remainingMs: 8000, now: Date.now() };
+
+    // 副驾拒绝划船且不得发 vehicle_move
+    {
+      const { bot, sent } = mkBoatBot({ asDriver: false });
+      const res = await steerBoat(bot)({ position: { x: 0, y: 63, z: 10 }, timeoutMs: 2000 }, okCtxBoat);
+      assert.equal(res.outcome, 'failure');
+      assert.equal(res.reason, 'not_vehicle_driver');
+      assert.equal(sent.filter((p) => p.name === 'vehicle_move').length, 0);
+    }
+
+    // 主驾向南划行至 z=6 并收敛，最后补发停桨 steer_boat(false, false)
+    {
+      const { bot, sent } = mkBoatBot({ asDriver: true });
+      const res = await steerBoat(bot)(
+        { position: { x: 0, y: 63, z: 6 }, distance: 2.0, timeoutMs: 6000 },
+        okCtxBoat,
+      );
+      assert.equal(res.outcome, 'success', `主驾划船应抵达目标: ${JSON.stringify(res)}`);
+      assert.equal(res.output?.status, 'arrived');
+      const moves = sent.filter((p) => p.name === 'vehicle_move');
+      const paddles = sent.filter((p) => p.name === 'steer_boat');
+      assert.ok(moves.length >= 5, `应持续发送 vehicle_move 包，实际 ${moves.length}`);
+      assert.ok(paddles.some((p) => p.payload.leftPaddle || p.payload.rightPaddle), '划船期间应发划桨动画包');
+      const lastPaddle = paddles[paddles.length - 1];
+      assert.equal(lastPaddle.payload.leftPaddle, false);
+      assert.equal(lastPaddle.payload.rightPaddle, false);
+    }
+
+    // 服务端 S->C vehicle_move 回拉
+    {
+      const { bot, cliE, sent } = mkBoatBot({ asDriver: true });
+      let snapped = false;
+      const origWrite = cliE.write;
+      cliE.write = (name, payload) => {
+        origWrite(name, payload);
+        if (!snapped && name === 'vehicle_move' && payload.z > 0.5) {
+          snapped = true;
+          cliE.emit('vehicle_move', { x: 0, y: 62.43, z: -2, yaw: 0, pitch: 0 });
+        }
+      };
+      const res = await steerBoat(bot)(
+        { position: { x: 0, y: 63, z: 5 }, distance: 2.0, timeoutMs: 6000 },
+        okCtxBoat,
+      );
+      assert.equal(snapped, true, '应触发服务端 vehicle_move 回拉');
+      const afterSnap = sent.filter((p) => p.name === 'vehicle_move');
+      assert.ok(afterSnap.some((p) => p.payload.z < -1.0), '回拉后船位应从服务端坐标继续计算');
+      assert.equal(res.outcome, 'success');
+    }
+
+    // 靠岸碰撞防穿墙 + autoDismountAtShore 自动下船
+    {
+      const { bot, sent } = mkBoatBot({ asDriver: true, solidAtX: 3 });
+      const res = await steerBoat(bot)(
+        { position: { x: 10, y: 63, z: 0 }, distance: 2.0, timeoutMs: 6000, autoDismountAtShore: true },
+        okCtxBoat,
+      );
+      assert.equal(res.outcome, 'success');
+      assert.equal(res.output?.status, 'reached_shore_dismounted');
+      assert.equal(bot.vehicle, null, '靠岸后应自动下船');
+      const maxX = Math.max(...sent.filter((p) => p.name === 'vehicle_move').map((p) => p.payload.x));
+      assert.ok(maxX < 3.0, `小船不得穿透石岸 x>=3，实际 maxX=${maxX}`);
+    }
+  }
+
+  // 45j. follow_player 96格追踪 + 主驾划船 + 副驾随船；ride_vehicle mode=row；goto_position 船转步
+  {
+    // follow_player 传 maxDistance: 96 且能追 55 格目标
+    const seenFindArgs = [];
+    const followHits = [];
+    const fHandle = runner.start(
+      builtins.get('follow_player').code,
+      { targetName: 'IriskaDev', distance: 3, durationMs: 3000 },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0, y: 64, z: 0 }, inVehicle: false }),
+          findPlayer: async (a) => {
+            seenFindArgs.push(a);
+            return { found: true, name: 'IriskaDev', handle: 'p-10', position: { x: 55, y: 64, z: 0 }, distance: 55 };
+          },
+        },
+        actions: {
+          follow: async (a) => {
+            followHits.push(a);
+            return { ok: true, outcome: 'success' };
+          },
+          lookAt: async () => ({ ok: true }),
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    );
+    const dl1 = Date.now() + 2000;
+    while (followHits.length === 0 && Date.now() < dl1) await new Promise((r) => setTimeout(r, 25));
+    await fHandle.stop('done');
+    await fHandle.done;
+    assert.ok(seenFindArgs.some((a) => a?.maxDistance === 96), `follow_player 应传 maxDistance=96: ${JSON.stringify(seenFindArgs)}`);
+    assert.ok(followHits.length > 0, 'follow_player 应持续追踪 55 格外的目标');
+
+    // follow_player 主驾位调用 steerBoat
+    const steerCalls = [];
+    const fBoatHandle = runner.start(
+      builtins.get('follow_player').code,
+      { targetName: 'IriskaDev', distance: 3, durationMs: 3000 },
+      {
+        sense: {
+          vitals: async () => ({
+            health: 20, food: 20, position: { x: 0, y: 63, z: 0 },
+            inVehicle: true, inBoat: true, isVehicleDriver: true, vehicleDriverName: 'DeepSeekChan', vehiclePassengers: [],
+          }),
+          findPlayer: async () => ({ found: true, name: 'IriskaDev', handle: 'p-10', position: { x: 0, y: 63, z: 20 }, distance: 20 }),
+        },
+        actions: {
+          steerBoat: async (a) => {
+            steerCalls.push(a);
+            return { ok: true, outcome: 'success', status: 'arrived' };
+          },
+          lookAt: async () => ({ ok: true }),
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    );
+    const dl2 = Date.now() + 2000;
+    while (steerCalls.length === 0 && Date.now() < dl2) await new Promise((r) => setTimeout(r, 25));
+    await fBoatHandle.stop('done');
+    await fBoatHandle.done;
+    assert.ok(steerCalls.length > 0 && steerCalls[0].targetName === 'IriskaDev', '主驾位 follow_player 应调用 steerBoat');
+
+    // follow_player 副驾位在船移动时不乱下船
+    let dismountCount = 0;
+    let boatX = 0;
+    const fPaxHandle = runner.start(
+      builtins.get('follow_player').code,
+      { targetName: 'IriskaDev', distance: 3, durationMs: 900, pollIntervalMs: 120 },
+      {
+        sense: {
+          vitals: async () => {
+            boatX += 2;
+            return {
+              health: 20, food: 20, position: { x: boatX, y: 63, z: 0 },
+              inVehicle: true, inBoat: true, isVehicleDriver: false, vehicleDriverName: 'DeepSeekChan', vehiclePassengers: ['DeepSeekChan'],
+            };
+          },
+          findPlayer: async () => ({ found: true, name: 'IriskaDev', handle: 'p-10', position: { x: 50, y: 63, z: 0 }, distance: 35 }),
+        },
+        actions: {
+          dismountVehicle: async () => {
+            dismountCount += 1;
+            return { ok: true };
+          },
+          lookAt: async () => ({ ok: true }),
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 3000 },
+    );
+    await fPaxHandle.done;
+    assert.equal(dismountCount, 0, '副驾位船正在移动时不得乱下船');
+
+    // ride_vehicle mode="row" direction="north" 调用 steerBoat
+    const rvCalls = [];
+    const rvHandle = runner.start(
+      builtins.get('ride_vehicle').code,
+      { mode: 'row', direction: 'north', durationMs: 2000 },
+      {
+        sense: {
+          vitals: async () => ({
+            health: 20, food: 20, position: { x: 0, y: 63, z: 0 },
+            inVehicle: true, inBoat: true, isVehicleDriver: true, vehicleDriverName: 'Jiminai',
+          }),
+        },
+        actions: {
+          steerBoat: async (a) => {
+            rvCalls.push(a);
+            return { ok: true, outcome: 'success', status: 'progress', moved: 8.5 };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    );
+    const rvRes = await rvHandle.done;
+    assert.equal(rvRes.output?.ok, true);
+    assert.equal(rvCalls.length, 1);
+    assert.deepEqual(rvCalls[0].direction, { dx: 0, dz: -1 });
+
+    // goto_position 主驾位先划船靠岸下船，再无缝切换步行抵达
+    let inBoatFlag = true;
+    const gotoOps = [];
+    const gHandle = runner.start(
+      builtins.get('goto_position').code,
+      { x: 20, y: 64, z: 0, distance: 2, timeoutMs: 5000 },
+      {
+        sense: {
+          vitals: async () => ({
+            health: 20, food: 20, position: inBoatFlag ? { x: 0, y: 63, z: 0 } : { x: 10, y: 64, z: 0 },
+            inVehicle: inBoatFlag, inBoat: inBoatFlag, isVehicleDriver: true, inWater: false, onDryLand: true,
+          }),
+        },
+        actions: {
+          steerBoat: async () => {
+            gotoOps.push('steerBoat');
+            inBoatFlag = false;
+            return { ok: true, outcome: 'success', status: 'reached_shore_dismounted' };
+          },
+          moveNear: async () => {
+            gotoOps.push('moveNear');
+            return { ok: true, outcome: 'success' };
+          },
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 6000 },
+    );
+    const gRes = await gHandle.done;
+    assert.equal(gotoOps[0], 'steerBoat', 'goto_position 在船主驾位应先划船');
+    assert.ok(gotoOps.includes('moveNear'), '靠岸下船后应无缝衔接步行 moveNear');
+    assert.ok(gRes.status === 'completed');
   }
 });
 

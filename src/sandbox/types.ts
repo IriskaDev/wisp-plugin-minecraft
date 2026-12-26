@@ -78,6 +78,7 @@ export const ACTION_METHODS = [
   'harvestMatureCrop',
   'useChest',
   'useFurnace',
+  'useAnvil',
   'huntPassiveFood',
   'pillarScaffold',
   'reclaimScaffolds',
@@ -91,6 +92,7 @@ export const ACTION_METHODS = [
   'placeBoat',
   'mountVehicle',
   'dismountVehicle',
+  'steerBoat',
   'castFishing',
 ] as const;
 
@@ -209,6 +211,7 @@ export interface SandboxActionsBridge {
   readonly harvestMatureCrop?: SandboxBridgeMethod;
   readonly useChest?: SandboxBridgeMethod;
   readonly useFurnace?: SandboxBridgeMethod;
+  readonly useAnvil?: SandboxBridgeMethod;
   readonly huntPassiveFood?: SandboxBridgeMethod;
   readonly pillarScaffold?: SandboxBridgeMethod;
   readonly reclaimScaffolds?: SandboxBridgeMethod;
@@ -222,6 +225,7 @@ export interface SandboxActionsBridge {
   readonly placeBoat?: SandboxBridgeMethod;
   readonly mountVehicle?: SandboxBridgeMethod;
   readonly dismountVehicle?: SandboxBridgeMethod;
+  readonly steerBoat?: SandboxBridgeMethod;
   readonly castFishing?: SandboxBridgeMethod;
 }
 

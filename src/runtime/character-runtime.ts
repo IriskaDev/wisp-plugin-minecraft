@@ -76,6 +76,7 @@ import {
   formatMcSurvivalReadinessSummary,
   formatMcVitalsSlotText,
   McNarrativeTracker,
+  resolveMcReadableItemId,
   sanitizeMcHumanText,
   sanitizeMcSingleLineText,
 } from '../perception/narrative.js';
@@ -154,6 +155,7 @@ import { MilestoneTracker } from './milestone-tracker.js';
 import {
   isFurnaceSafeToReclaimSnapshot,
   isSafeFurnaceFuelName,
+  useAnvil,
   useChestContainer,
   useFurnace,
 } from '../primitives/container.js';
@@ -237,8 +239,10 @@ import {
   readBlockOpenState,
   readCurrentVehicleInfo,
   readDoorHalfState,
+  readItemCustomName,
   scanNearbyCrops,
   sleepInBed,
+  steerBoat,
   updateSignBlock,
   useItemOnBlock,
   wakeFromBed,
@@ -390,7 +394,9 @@ import {
   adoptLiveWorldIntoBlueprint,
   inspectBlueprintInterior,
   isArtificialPlayerEditBlock,
+  isBlueprintNewerThan,
   matchesBlueprintBlock,
+  parseBlueprintCreatedMs,
   verifyBlueprintIntegrity,
   type BlueprintBlockSpec,
   type BlueprintInteriorInspectReport,
@@ -1780,6 +1786,7 @@ const BUILTIN_PARAM_ALIAS_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>
   fish: new Set(['targetCount', 'radius', 'durationSec', 'x', 'y', 'z']),
   snuggle_player: new Set(['playerName', 'player', 'target', 'name', 'seconds', 'duration']),
   interact_entity: new Set(['target', 'targetName', 'name', 'entity', 'entityName', 'mob', 'animal', 'item', 'tool', 'food', 'times', 'maxAttempts', 'radius', 'range', 'emptyHand']),
+  use_anvil: new Set(['action', 'item', 'leftItem', 'name', 'targetItem', 'customName', 'renameTo', 'text', 'material', 'rightItem', 'x', 'y', 'z', 'radius', 'renameAll']),
 };
 
 /**
@@ -2105,6 +2112,16 @@ export class CharacterRuntime {
   readonly #selfPlacedStore: SelfPlacedStore;
   readonly #ownBlueprintBlockKeys = new Set<string>();
   readonly #ownBlueprintBlockSpecs = new Map<string, BlueprintBlockSpec>();
+  readonly #ownBlueprintBlockOwners = new Map<
+    string,
+    readonly {
+      readonly blueprintId: string;
+      readonly label: string;
+      readonly createdAtMs: number;
+      readonly status: BlueprintStatus;
+      readonly block: BlueprintBlockSpec;
+    }[]
+  >();
   readonly #ownBlueprintClearKeys = new Set<string>();
   readonly #playerTouchedBlueprintCoords = new Map<string, BlueprintPlayerTouchRecord>();
   readonly #recentExplosions: Array<{ readonly pos: BlockPos; readonly atMs: number }> = [];
@@ -2370,6 +2387,7 @@ export class CharacterRuntime {
   #postRespawnAnchorRefPos: BodyPosition | null = null;
   #postRespawnSelfActivityObserved = false;
   #sawForcedMoveSinceDeath = false;
+  #lastTrackedSelfPos: BodyPosition | null = null;
   #postRespawnAnchorWaitUntilMs = 0;
   #lastDeathPos: BodyPosition | null = null;
   #hadCarriedItemsBeforeDeath: boolean | null = null;
@@ -4826,12 +4844,21 @@ export class CharacterRuntime {
         };
       }
 
+      const normalizedParams = (() => {
+        if (name === 'drop_to_player' && params !== undefined && typeof params['itemName'] === 'string') {
+          const resolvedCn = resolveMcReadableItemId(params['itemName'].trim());
+          if (resolvedCn !== null && resolvedCn !== '') {
+            return { ...params, itemName: resolvedCn };
+          }
+        }
+        return params;
+      })();
       const entry = this.#startWorkerEntry({
         name: inspected.name,
         code: inspected.code,
         source: inspected.source,
         version: inspected.version,
-        params,
+        params: normalizedParams,
         slot: 'idle',
         timeoutMs: 0,
         idleGeneration: expectedGen,
@@ -5609,17 +5636,32 @@ export class CharacterRuntime {
       this.#clearPostRespawnAnchorIfSettled();
       this.#resetScriptNoteProgress(this.#selfPosition());
       this.#supervisor.resetWatchdog(null);
+      const rawChestMode =
+        inspected.name === 'store_or_fetch_chest' && params !== undefined
+          ? String(params['mode'] ?? params['action'] ?? '').trim().toLowerCase()
+          : '';
       const progressResettable =
         this.#behaviorTimeoutMs >= 30_000 &&
         (inspected.name === 'gather' ||
           inspected.name === 'build_blueprint' ||
-          inspected.name === 'fish');
+          inspected.name === 'fish' ||
+          (inspected.name === 'store_or_fetch_chest' &&
+            (rawChestMode === 'organize' || rawChestMode === 'tidy')));
+      const normalizedParams = (() => {
+        if (name === 'drop_to_player' && params !== undefined && typeof params['itemName'] === 'string') {
+          const resolvedCn = resolveMcReadableItemId(params['itemName'].trim());
+          if (resolvedCn !== null && resolvedCn !== '') {
+            return { ...params, itemName: resolvedCn };
+          }
+        }
+        return params;
+      })();
       const entry = this.#startWorkerEntry({
         name: inspected.name,
         code: inspected.code,
         source: inspected.source,
         version: inspected.version,
-        params,
+        params: normalizedParams,
         slot: 'task',
         taskLease: acquiredTaskLease,
         timeoutMs: this.#behaviorTimeoutMs,
@@ -7366,8 +7408,36 @@ export class CharacterRuntime {
       }
     }
 
+    const rawInvItems =
+      typeof this.#connection.bot?.inventory?.items === 'function'
+        ? this.#connection.bot.inventory.items()
+        : [];
+    const customNamesByItem = new Map<string, string[]>();
+    const customNameBySlot = new Map<number, string>();
+    for (const rawIt of rawInvItems) {
+      if (!rawIt || typeof rawIt !== 'object') continue;
+      const rec = rawIt as { name?: unknown; slot?: unknown };
+      const cName = readItemCustomName(rawIt);
+      if (cName === null) continue;
+      if (typeof rec.slot === 'number' && Number.isFinite(rec.slot)) {
+        customNameBySlot.set(rec.slot, cName);
+      }
+      if (typeof rec.name === 'string' && rec.name.trim() !== '') {
+        const norm = normalizeMcBlockName(rec.name);
+        const list = customNamesByItem.get(norm) ?? [];
+        if (!list.includes(cName)) list.push(cName);
+        customNamesByItem.set(norm, list);
+      }
+    }
+    const botExp = (this.#connection.bot as { experience?: { level?: number } | null } | null)?.experience;
+    const xpLevel =
+      typeof botExp?.level === 'number' && Number.isFinite(botExp.level)
+        ? Math.floor(botExp.level)
+        : null;
+
     const payload = {
       ok: true,
+      xpLevel,
       totalSlots: summary.totalSlots,
       emptySlots: summary.emptySlots,
       usedSlots: summary.usedSlots,
@@ -7427,6 +7497,7 @@ export class CharacterRuntime {
           maxDurability: t.maxDurability,
           enchanted: t.enchanted,
           enchantments: formatEnchants(t.enchantments),
+          ...(typeof t.slot === 'number' && customNameBySlot.has(t.slot) ? { customName: customNameBySlot.get(t.slot) } : {}),
         })),
       hotbar: (summary.hotbar ?? []).map((h) => ({
         hotbarIndex: h.hotbarIndex,
@@ -7438,14 +7509,19 @@ export class CharacterRuntime {
         remainingDurability: h.remainingDurability,
         maxDurability: h.maxDurability,
         enchantments: formatEnchants(h.enchantments),
+        ...(customNameBySlot.has(h.slot) ? { customName: customNameBySlot.get(h.slot) } : {}),
       })),
       items: summary.items
         .filter((it) => matchesFilter(it.name))
-        .map((it) => ({
-          name: it.name,
-          nameCn: formatMcReadableName(it.name, 'item'),
-          count: it.count,
-        })),
+        .map((it) => {
+          const cNames = customNamesByItem.get(normalizeMcBlockName(it.name));
+          return {
+            name: it.name,
+            nameCn: formatMcReadableName(it.name, 'item'),
+            count: it.count,
+            ...(cNames && cNames.length > 0 ? { customNames: cNames } : {}),
+          };
+        }),
       keyMaterials: summary.keyMaterials,
       ...(includeLedger ? { ledgerContainers, ledgerFurnaces } : {}),
     };
@@ -7578,8 +7654,10 @@ export class CharacterRuntime {
 
     if (opRaw === 'verify') {
       await this.#ensureSelfPlacedAndBlueprintsSynced(worldKey).catch(() => {});
+      const allSpecs = await this.#blueprintStore.listSpecs(this.#storageEntityId, worldKey);
+      this.#applyOwnBlueprintSpecs(allSpecs);
       if (id !== '') {
-        const spec = await this.#blueprintStore.get(this.#storageEntityId, id, worldKey);
+        const spec = allSpecs.find((s) => s.id === id) ?? null;
         if (spec === null) {
           return { ok: false, reason: 'blueprint_not_found', detail: `当前世界未找到蓝图 "${id}"` };
         }
@@ -7588,7 +7666,7 @@ export class CharacterRuntime {
           spec,
           invCounts,
           nowIso,
-          this.#blueprintVerifyOptions(false),
+          this.#blueprintVerifyOptions(false, allSpecs),
         );
         this.#blueprintLazyVerifyAt.set(id, nowMs);
         const updated =
@@ -7627,7 +7705,6 @@ export class CharacterRuntime {
         });
       }
 
-      const allSpecs = await this.#blueprintStore.listSpecs(this.#storageEntityId, worldKey);
       const selfPos = this.#selfPosition();
       const targets =
         selfPos !== null
@@ -7642,7 +7719,7 @@ export class CharacterRuntime {
           spec,
           invCounts,
           nowIso,
-          this.#blueprintVerifyOptions(false),
+          this.#blueprintVerifyOptions(false, allSpecs),
         );
         this.#blueprintLazyVerifyAt.set(spec.id, nowMs);
         const updated =
@@ -7751,11 +7828,12 @@ export class CharacterRuntime {
       if (spec === null) {
         return { ok: false, reason: 'blueprint_not_found', detail: `当前世界未找到蓝图 "${id}"` };
       }
-      const ownership = this.#blueprintVerifyOptions(false);
+      const ownership = this.#blueprintVerifyOptions(false, this.#cachedOwnBlueprints);
       const adopted = adoptLiveWorldIntoBlueprint(bot, spec, {
         adoptMissingAsRemoved: args['adoptMissingAsRemoved'] === true,
         ...(ownership.isSelfPlaced ? { isSelfPlaced: ownership.isSelfPlaced } : {}),
         ...(ownership.isPlayerTouched ? { isPlayerTouched: ownership.isPlayerTouched } : {}),
+        worldBlueprints: this.#cachedOwnBlueprints,
         nowIso,
       });
       if (!adopted.ok) {
@@ -9081,7 +9159,20 @@ export class CharacterRuntime {
         vehViewInfo.passengerNames.length > 0
           ? `，同乘：${vehViewInfo.passengerNames.map((n) => sanitizeMcSingleLineText(n)).join('、')}`
           : '';
-      lines.push(`- 乘载状态：正乘坐${vehCn}${ridePartner}（下船请调 ride_vehicle mode="dismount"）`);
+      if (vehViewInfo.isBoat) {
+        if (vehViewInfo.isDriver) {
+          lines.push(
+            `- 乘载状态：正坐在${vehCn}主驾位${ridePartner}（可调 follow_player / goto_position / ride_vehicle mode="row" 直接划船，下船调 ride_vehicle mode="dismount"）`,
+          );
+        } else {
+          const driverCn = vehViewInfo.driverName ? sanitizeMcSingleLineText(vehViewInfo.driverName) : '同伴';
+          lines.push(
+            `- 乘载状态：正坐在${vehCn}副驾位${ridePartner}（由${driverCn}掌舵划船；如需自己行动可先调 ride_vehicle mode="dismount" 下船）`,
+          );
+        }
+      } else {
+        lines.push(`- 乘载状态：正乘坐${vehCn}${ridePartner}（下船请调 ride_vehicle mode="dismount"）`);
+      }
     }
     if (viewIndoorStatus !== null && viewIndoorStatus.status !== 'unknown') {
       lines.push(`- 室内外状态：${viewIndoorStatus.summaryCn}`);
@@ -9221,6 +9312,8 @@ export class CharacterRuntime {
         enclosedSheltered: effectiveEnclosedSheltered,
         indoorStatus: viewIndoorStatus,
         dimension: extras.dimension ?? null,
+        isRaining: extras.isRaining === true,
+        thunderState: extras.thunderState ?? 0,
         ownerInCombat: combatCtx.ownerInCombat,
         ownerName: combatCtx.ownerName,
       })}`,
@@ -9449,7 +9542,7 @@ export class CharacterRuntime {
           `- 可用实时能力（mc_run_behavior / mc_list_behaviors）：${taskNames.join('、')}（以此实时能力清单为准；若与旧记忆或 ability_limits 笔记冲突，以实时能力为准。英文代号仅限工具传参，禁止在聊天中说出）`,
         );
         lines.push(
-          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle({name})/mc_run_behavior({ignoreDanger?})/mc_blueprint({op:"design"|"revise"|"verify"|"adopt_live"|"list"|"get"})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?,stopOnCopper?})；place_blocks({blocks|positions|pattern:"wall"|"floor"|"roof"|"stairs"|"bridge"|"line"|"pillar",direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode:"smelt"|"inspect"|"take_output"|"take_fuel"|"take_all",inputItem?,count?,fuelItem?})(默认装料即走勿干等)；craft_item({itemName?,count?,mode?:"craft"|"repair"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,bareHand?,untilTamed?,maxTargets?})；build_blueprint({id})；snuggle_player({targetName?})；已列直调勿反复查清单/视野。`,
+          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle({name})/mc_run_behavior({ignoreDanger?})/mc_blueprint({op:"design"|"revise"|"verify"|"adopt_live"|"list"|"get"})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?,stopOnCopper?})；place_blocks({blocks|positions|pattern:"wall"|"floor"|"roof"|"stairs"|"bridge"|"line"|"pillar",direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode:"smelt"|"inspect"|"take_output"|"take_fuel"|"take_all",inputItem?,count?,fuelItem?})(默认装料即走勿干等)；use_anvil({mode:"rename"|"combine",itemName,newName?,secondItem?,position?})；craft_item({itemName?,count?,mode?:"craft"|"repair"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})(organize多箱归类不动随身装备)；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,bareHand?,untilTamed?,maxTargets?})；build_blueprint({id})；snuggle_player({targetName?})；已列直调勿反复查清单/视野。`,
         );
       }
       const activeCustom = availableBehaviors.filter((b) => b.source === 'custom');
@@ -9502,7 +9595,7 @@ export class CharacterRuntime {
               spec,
               invCountsNow,
               new Date(viewNowMs).toISOString(),
-              this.#blueprintVerifyOptions(false),
+              this.#blueprintVerifyOptions(false, bpSpecs),
             );
             if (rep.summary.state !== 'unloaded') {
               integrity = rep.summary;
@@ -9533,6 +9626,10 @@ export class CharacterRuntime {
         const ratioText = integrity
           ? ` ${integrity.intactCount}/${integrity.checkedBlocks || integrity.totalBlocks}`
           : '';
+        const supersededText =
+          integrity?.supersededByIds && integrity.supersededByIds.length > 0
+            ? `·部分由${integrity.supersededByIds.join('/')}接管`
+            : '';
         const qDist = dist >= 30 ? Math.round(dist / 10) * 10 : Math.round(dist);
         const distText = Number.isFinite(dist) ? ` 约${qDist}格` : '';
         const activeBuilders =
@@ -9540,7 +9637,7 @@ export class CharacterRuntime {
             ?.listActiveBuildersForBlueprint(worldKeyNow, spec.id)
             .map((b) => b.username) ?? [];
         const buildersText = activeBuilders.length > 0 ? `, ${activeBuilders.join('/')}施工中` : '';
-        itemsSummary.push(`${spec.id}(${statusCn}${ratioText}${distText}${buildersText})`);
+        itemsSummary.push(`${spec.id}(${statusCn}${ratioText}${supersededText}${distText}${buildersText})`);
       }
       const moreSuffix = bpSpecs.length > 3 ? ` 等共${bpSpecs.length}张` : '';
       lines.push(
@@ -10103,6 +10200,7 @@ export class CharacterRuntime {
       this.#clearActiveEmoteState(true);
       this.#worldPerception.reset();
       void this.#ensureWorldLedgerLoaded();
+      this.#lastTrackedSelfPos = this.#selfPosition();
       if (!this.#deadRespawning) return;
       this.#handleBotSpawnRespawn();
     });
@@ -10115,10 +10213,19 @@ export class CharacterRuntime {
         this.#blackboxLocalTeleportPending = true;
         this.#sawForcedMoveSinceDeath = true;
         this.#worldPerception.reset();
+        this.#lastTrackedSelfPos = this.#selfPosition();
         return;
       }
       const pos = this.#selfPosition();
       const prevAnchor = this.#autonomyAnchor;
+      const prevSelf = this.#lastTrackedSelfPos ?? prevAnchor;
+      const tpDist =
+        pos !== null && prevSelf !== null
+          ? Math.hypot(pos.x - prevSelf.x, pos.y - prevSelf.y, pos.z - prevSelf.z)
+          : 0;
+      if (pos !== null) {
+        this.#lastTrackedSelfPos = { ...pos };
+      }
       if (pos !== null && prevAnchor !== null) {
         const moveDist = Math.hypot(pos.x - prevAnchor.x, pos.y - prevAnchor.y, pos.z - prevAnchor.z);
         if (moveDist >= 48) {
@@ -10127,10 +10234,7 @@ export class CharacterRuntime {
           this.#worldPerception.invalidateBuildingsCache();
         }
       }
-      if (!this.#awaitingPostRespawnAnchor) {
-        return;
-      }
-      if (pos !== null) {
+      if (this.#awaitingPostRespawnAnchor && pos !== null) {
         this.#autonomyAnchor = { ...pos };
         this.#supervisor.resetWatchdog(pos);
         this.#awaitingPostRespawnAnchor = false;
@@ -10138,6 +10242,29 @@ export class CharacterRuntime {
         this.#postRespawnSelfActivityObserved = false;
         this.#sawForcedMoveSinceDeath = false;
         this.#postRespawnAnchorWaitUntilMs = 0;
+        return;
+      }
+      if (pos !== null && tpDist >= 12) {
+        this.#autonomyAnchor = { ...pos };
+        this.#supervisor.resetWatchdog(pos);
+        const activeName = this.#activeBehavior?.name ?? '';
+        const isStaticTravel =
+          activeName === 'goto_position' ||
+          activeName === 'scout' ||
+          activeName === 'go_home' ||
+          activeName === 'explore';
+        if (isStaticTravel) {
+          void this.stopBehavior('server-teleport');
+          this.#emitActionRecord({
+            activityName: activeName,
+            kind: 'task',
+            collapseKey: 'mc:teleport:cancel_stale_route',
+            summary: `被传送至 (${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})，已自动中止旧坐标路线`,
+            count: 1,
+            outcome: 'interrupted',
+            salience: 'normal',
+          });
+        }
       }
     });
     registerWindowRuntimeBlockCheck((this.#adaptedBot ?? this.#connection.bot) as McBotLike | null, () => {
@@ -10274,6 +10401,10 @@ export class CharacterRuntime {
       if (this.#disposed || this.#bodyLostReported) return;
       this.#sawPhysicsTick = true;
       this.#lastPhysicsTickWallMs = Date.now();
+      const curPos = this.#selfPosition();
+      if (curPos !== null) {
+        this.#lastTrackedSelfPos = { ...curPos };
+      }
       this.#recordBlackboxTickFrame(true);
     });
     const offChunkColumnLoad = this.#connection.subscribeBotEvent('chunkColumnLoad', () => {
@@ -14297,13 +14428,14 @@ export class CharacterRuntime {
         findUtilityBlock: async (args) => {
           const a = asRecord(args);
           const rawKind = typeof a['kind'] === 'string' ? a['kind'].trim() : 'crafting_table';
-          const allowedKinds = new Set(['crafting_table', 'furnace', 'chest', 'bed', 'door']);
+          const allowedKinds = new Set(['crafting_table', 'furnace', 'chest', 'bed', 'door', 'anvil']);
           const kind = (allowedKinds.has(rawKind) ? rawKind : 'crafting_table') as
             | 'crafting_table'
             | 'furnace'
             | 'chest'
             | 'bed'
-            | 'door';
+            | 'door'
+            | 'anvil';
           const maxDistance = clampFinite(a['maxDistance'], 12, 1, 48);
           const includeBaseAnchor = a['includeBaseAnchor'] !== false;
           const excludePositions = this.#parseExcludePositions(a['excludePositions']);
@@ -14737,6 +14869,9 @@ export class CharacterRuntime {
             thunderState: extras.thunderState ?? 0,
             isSleeping: extras.isSleeping ?? false,
             inVehicle: vehInfo.inVehicle,
+            inBoat: vehInfo.isBoat,
+            isVehicleDriver: vehInfo.isDriver,
+            vehicleDriverName: vehInfo.driverName,
             vehicleName: vehInfo.vehicleName,
             vehiclePassengers: [...vehInfo.passengerNames],
             dimension: extras.dimension ?? null,
@@ -15061,7 +15196,9 @@ export class CharacterRuntime {
           }
           if (action === 'verify') {
             const id = typeof a['id'] === 'string' ? a['id'].trim() : '';
-            const bp = await this.#blueprintStore.get(this.#storageEntityId, id, worldKey);
+            const worldSpecs = await this.#blueprintStore.listSpecs(this.#storageEntityId, worldKey);
+            this.#applyOwnBlueprintSpecs(worldSpecs);
+            const bp = worldSpecs.find((s) => s.id === id) ?? null;
             if (bp === null) {
               return { ok: false, reason: 'blueprint_not_found', detail: `未找到蓝图 "${id}"` };
             }
@@ -15073,7 +15210,7 @@ export class CharacterRuntime {
               bp,
               invCounts,
               new Date(nowMs).toISOString(),
-              this.#blueprintVerifyOptions(a['allowAnyWoodTone'] === true),
+              this.#blueprintVerifyOptions(a['allowAnyWoodTone'] === true, worldSpecs),
             );
             return toApiJson({
               ok: true,
@@ -15795,8 +15932,9 @@ export class CharacterRuntime {
                     ? a['target']
                     : '';
 
+            const followMaxDist = Math.max(this.#defaultViewDistance, 96);
             const resolvedTarget =
-              targetRef !== '' ? this.#resolveEntityByHandleOrName(targetRef) : null;
+              targetRef !== '' ? this.#resolveEntityByHandleOrName(targetRef, followMaxDist) : null;
             if (resolvedTarget !== null) {
               const blocked = this.#guardRadiusOrBlock('follow', resolvedTarget.position);
               if (blocked !== null) {
@@ -15807,7 +15945,7 @@ export class CharacterRuntime {
                 if (this.#isWatchdogRecoveringActive() || this.#watchdogRecoveryEpoch !== startEpoch) {
                   return { ok: false, reason: 'recovering' };
                 }
-                const liveTarget = this.#resolveEntityByHandleOrName(targetRef);
+                const liveTarget = this.#resolveEntityByHandleOrName(targetRef, followMaxDist);
                 if (liveTarget !== null) {
                   const guard = this.#supervisor.checkWithinAutonomyRadius(
                     liveTarget.position,
@@ -15824,7 +15962,7 @@ export class CharacterRuntime {
                 basePrimCtx: baseFollowPrimCtx,
                 startEpoch,
               });
-              const res = await followEntity(bot, (ref) => this.#resolveEntityByHandleOrName(ref))(
+              const res = await followEntity(bot, (ref) => this.#resolveEntityByHandleOrName(ref, followMaxDist))(
                 {
                   target: targetRef,
                   distance,
@@ -16048,6 +16186,41 @@ export class CharacterRuntime {
 
             const digWorldKey = this.#currentWorldKey();
             const digPosKey = `${intPos.x},${intPos.y},${intPos.z}`;
+            // 跨蓝图拆除硬锁：防止按旧蓝图清障时误拆较新非 demolished 蓝图的完好实体结构
+            if (!brainIgnoreDanger && resolvedBlockName !== null) {
+              const activeBpId =
+                typeof a['blueprintId'] === 'string' && a['blueprintId'].trim() !== ''
+                  ? a['blueprintId'].trim()
+                  : this.#activeBehavior?.name === 'build_blueprint'
+                    ? String(this.#activeBehavior.params?.['id'] ?? this.#activeBehavior.params?.['name'] ?? '').trim()
+                    : '';
+              if (activeBpId !== '') {
+                const targetBp = this.#cachedOwnBlueprints.find((bp) => bp.id === activeBpId);
+                const targetCreatedMs = targetBp ? parseBlueprintCreatedMs(targetBp) : 0;
+                const targetStatus: BlueprintStatus = targetBp?.status ?? 'planned';
+                const owners = this.#ownBlueprintBlockOwners.get(digPosKey);
+                if (owners && owners.length > 0) {
+                  const normResolved = normalizeMcBlockName(resolvedBlockName);
+                  const protectingOwner = owners.find(
+                    (owner) =>
+                      owner.blueprintId !== activeBpId &&
+                      ((owner.createdAtMs > 0 && targetCreatedMs > 0 && owner.createdAtMs > targetCreatedMs) ||
+                        (owner.createdAtMs === targetCreatedMs &&
+                          owner.status === 'completed' &&
+                          targetStatus !== 'completed')) &&
+                      matchesBlueprintBlock(normResolved, owner.block),
+                  );
+                  if (protectingOwner !== undefined) {
+                    return {
+                      ok: false,
+                      outcome: 'failure',
+                      reason: 'protected_by_other_blueprint',
+                      detail: `坐标 (${intPos.x},${intPos.y},${intPos.z}) 的方块 ${resolvedBlockName} 属于更新蓝图「${protectingOwner.label}」(${protectingOwner.blueprintId}) 的完好结构，默认禁止按旧蓝图「${activeBpId}」拆除；若确认仍要执行，带 ignoreDanger: true 调用即可`,
+                    };
+                  }
+                }
+              }
+            }
             const isBlueprintOrOwnDig =
               this.#activeBehavior?.name === 'build_blueprint' ||
               this.#ownBlueprintBlockKeys.has(digPosKey) ||
@@ -17590,6 +17763,87 @@ export class CharacterRuntime {
             }
             if (res.output !== null) {
               this.#recordFurnaceSnapshotQuietly(res.output);
+            }
+            return wrapResult(res);
+          }),
+
+        useAnvil: async (args, callSignal) =>
+          await this.#runSandboxHandAction('useAnvil', 10_500, callSignal, async (scopedSignal) => {
+            if (this.#isWatchdogRecoveringActive()) {
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: 'recovering',
+                detail: '看门狗脱困中，暂不执行铁砧窗口操作',
+              };
+            }
+            const bot = getBot();
+            const a = asRecord(args);
+            const anchor = this.#getAutonomyAnchor();
+            const startEpoch = this.#watchdogRecoveryEpoch;
+            const baseCtx = makePrimCtx(10_000, scopedSignal);
+            const windowCtx: PrimitiveContext = {
+              ...baseCtx,
+              checkAlive: () => {
+                const c = baseCtx.checkAlive();
+                if (!c.ok) return c;
+                if (this.#isWatchdogRecoveringActive() || this.#watchdogRecoveryEpoch !== startEpoch) {
+                  return { ok: false, reason: 'recovering' };
+                }
+                return { ok: true };
+              },
+            };
+            const anvilPosObj = extractFinitePos(a['position'] ?? a);
+            if (anvilPosObj === null) {
+              return { ok: false, outcome: 'failure', reason: 'invalid_position' };
+            }
+            const aIntPos = {
+              x: Math.floor(anvilPosObj.x),
+              y: Math.floor(anvilPosObj.y),
+              z: Math.floor(anvilPosObj.z),
+            };
+            const aRadiusBlocked = this.#guardRadiusOrBlock('useAnvil', aIntPos);
+            if (aRadiusBlocked !== null) return aRadiusBlocked;
+            const aBlk = bot.blockAt(toVec3(bot, aIntPos));
+            const aGuard = this.#supervisor.checkBelongingAccessAllowed({
+              position: aIntPos,
+              blockName: aBlk?.name ?? null,
+              bot,
+              kind: 'container',
+              ignoreDanger: brainIgnoreDanger,
+            });
+            if (!aGuard.ok) {
+              return this.#recordAndRejectGuard('useAnvil', aGuard);
+            }
+            const res = await useAnvil(bot, {
+              checkWithinRadius: (pos) => this.#supervisor.checkWithinAutonomyRadius(pos, anchor),
+              ignoreDanger: brainIgnoreDanger,
+            })(toApiJson(a), windowCtx);
+
+            if (res.outcome === 'success' && res.output !== null) {
+              const outObj = asRecord(res.output);
+              const opMode = outObj['mode'] === 'combine' ? 'combine' : 'rename';
+              const resItem = typeof outObj['resultItem'] === 'string' ? outObj['resultItem'] : 'item';
+              const customName = typeof outObj['customName'] === 'string' ? outObj['customName'] : '';
+              const xpCost = typeof outObj['xpCost'] === 'number' ? outObj['xpCost'] : null;
+              const coordText = formatMcBlockCoords(outObj['position']);
+              const xpText = xpCost !== null && xpCost > 0 ? `（消耗${xpCost}级经验）` : '';
+              const summaryText =
+                opMode === 'rename'
+                  ? `铁砧改名${formatMcReadableName(resItem, 'item')}→「${customName}」${coordText}${xpText}`
+                  : `铁砧合并${formatMcReadableName(resItem, 'item')}${customName ? `（「${customName}」）` : ''}${coordText}${xpText}`;
+              if (!this.#isWatchdogRecoveringActive() && this.#watchdogRecoveryEpoch === startEpoch) {
+                this.#supervisor.noteProgress(this.#selfPosition());
+              }
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'use_anvil',
+                kind: 'task',
+                collapseKey: `mc:anvil:${opMode}:${aIntPos.x},${aIntPos.y},${aIntPos.z}`,
+                summary: summaryText,
+                count: 1,
+                outcome: 'completed',
+                salience: 'normal',
+              });
             }
             return wrapResult(res);
           }),
@@ -19181,6 +19435,31 @@ export class CharacterRuntime {
             return wrapResult(res);
           }),
 
+        steerBoat: async (args, callSignal) =>
+          await this.#trackMoveOp(async () => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const timeoutMs = clampFinite(a['timeoutMs'] ?? a['durationMs'], 10_000, 300, 30_000);
+            const rawPos = a['position'];
+            if (rawPos !== undefined && rawPos !== null) {
+              const posObj = extractFinitePos(rawPos);
+              if (posObj !== null) {
+                const blocked = this.#guardRadiusOrBlock('steerBoat', posObj);
+                if (blocked !== null) {
+                  return blocked;
+                }
+              }
+            }
+            const res = await steerBoat(bot)(
+              toApiJson({ ...a, timeoutMs }),
+              makePrimCtx(timeoutMs + 500, callSignal),
+            );
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+            }
+            return wrapResult(res);
+          }),
+
         castFishing: async (args, callSignal) => {
           const a = asRecord(args);
           const budgetMs = clampFinite(a['timeoutMs'], 46_000, 3_000, 62_000);
@@ -19202,6 +19481,7 @@ export class CharacterRuntime {
               const res = await castFishing(bot)(toApiJson(a), makePrimCtx(budgetMs, scopedSignal));
               if (res.outcome === 'success') {
                 this.#supervisor.noteProgress(this.#selfPosition());
+                this.#activeBehavior?.handle.touchProgress?.();
                 const outObj = asRecord(res.output);
                 const caughtRaw = Array.isArray(outObj['caught']) ? outObj['caught'] : [];
                 const caughtEntries = caughtRaw
@@ -19222,6 +19502,9 @@ export class CharacterRuntime {
                   outcome: 'completed',
                   salience: 'normal',
                 });
+              } else if (res.outcome === 'failure' && res.reason === 'fishing_bite_timeout') {
+                this.#supervisor.noteProgress(this.#selfPosition());
+                this.#activeBehavior?.handle.touchProgress?.();
               }
               return wrapResult(res);
             },
@@ -19238,7 +19521,9 @@ export class CharacterRuntime {
           const worldKey = this.#currentWorldKey();
           if (action === 'sync_verify') {
             const id = typeof a['id'] === 'string' ? a['id'].trim() : '';
-            const bp = await this.#blueprintStore.get(this.#storageEntityId, id, worldKey);
+            const worldSpecs = await this.#blueprintStore.listSpecs(this.#storageEntityId, worldKey);
+            this.#applyOwnBlueprintSpecs(worldSpecs);
+            const bp = worldSpecs.find((s) => s.id === id) ?? null;
             if (bp === null) {
               return { ok: false, outcome: 'failure', reason: 'blueprint_not_found' };
             }
@@ -19250,7 +19535,7 @@ export class CharacterRuntime {
               bp,
               invCounts,
               new Date(nowMs).toISOString(),
-              this.#blueprintVerifyOptions(a['allowAnyWoodTone'] === true),
+              this.#blueprintVerifyOptions(a['allowAnyWoodTone'] === true, worldSpecs),
             );
             this.#blueprintLazyVerifyAt.set(id, nowMs);
             if (report.summary.state !== 'unloaded') {
@@ -19332,13 +19617,19 @@ export class CharacterRuntime {
 
   #resolveEntityByHandleOrName(
     handleOrName: string,
+    maxDistanceOverride?: number,
   ): { position: { x: number; y: number; z: number } } | null {
     const bot = this.#connection.bot;
     if (bot === null) return null;
     const entities = bot.entities;
     const selfId = bot.entity?.id;
     const selfPos = bot.entity?.position ?? null;
-    const maxViewDist = this.#defaultViewDistance;
+    const maxViewDist =
+      typeof maxDistanceOverride === 'number' &&
+      Number.isFinite(maxDistanceOverride) &&
+      maxDistanceOverride > 0
+        ? maxDistanceOverride
+        : this.#defaultViewDistance;
 
     const withinViewDistance = (
       pos: { x: number; y: number; z: number } | null | undefined,
@@ -19909,7 +20200,7 @@ export class CharacterRuntime {
   }
 
   #findNearestUtilityBlock(
-    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door',
+    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door' | 'anvil',
     radius: number,
     options?: {
       readonly onlyClosed?: boolean;
@@ -19954,6 +20245,8 @@ export class CharacterRuntime {
           return n === 'bed' || n.endsWith('_bed');
         case 'door':
           return isDoorBlockName(n) || isFenceGateBlockName(n);
+        case 'anvil':
+          return n === 'anvil' || n === 'chipped_anvil' || n === 'damaged_anvil';
       }
     };
 
@@ -20058,7 +20351,7 @@ export class CharacterRuntime {
   }
 
   async #findNearestUtilityBlockWithLedger(
-    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door',
+    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door' | 'anvil',
     radius: number,
     options?: {
       readonly includeBaseAnchor?: boolean;
@@ -23568,17 +23861,31 @@ export class CharacterRuntime {
 
     let diagnosisCn: string;
     const playerModList = report.playerModified ?? [];
+    const supersededCount = report.supersededCount ?? 0;
+    const supersededByIds = report.supersededByIds ?? [];
+    const supersededNote =
+      supersededCount > 0 && supersededByIds.length > 0
+        ? `（另有 ${supersededCount} 格已由更新蓝图 ${supersededByIds.join('、')} 接管，无需按旧图恢复）`
+        : '';
     if (report.summary.state === 'intact') {
       const modSuffix =
         playerModList.length > 0
           ? `（已自动保留主人的 ${playerModList.length} 处改建/装饰，如需将其同步为蓝图基准可调 mc_blueprint({ op: "adopt_live", id: "${spec.id}" })）`
           : '';
+      const countText =
+        supersededCount > 0
+          ? `有效格 ${report.summary.intactCount}/${report.summary.checkedBlocks}`
+          : `${report.summary.intactCount}/${report.summary.totalBlocks}`;
       diagnosisCn =
-        `蓝图「${spec.label}」(${spec.id})已登记方块与预设保留净空全部完好（${report.summary.intactCount}/${report.summary.totalBlocks}）${modSuffix}。` +
+        `蓝图「${spec.label}」(${spec.id})已登记方块与预设保留净空全部完好（${countText}）${supersededNote}${modSuffix}。` +
         `注意：verify 仅核对图纸方块与预设 reservedAir，不扫描闭合室内其他区域多余物；如需排查屋内是否有遗留泥土/脚手架等蓝图外杂物，请另调 mc_blueprint({ op: "inspect_interior", id: "${spec.id}" })。`;
     } else {
+      const countText =
+        supersededCount > 0
+          ? `有效格 ${report.summary.intactCount}/${report.summary.checkedBlocks}`
+          : `已核 ${report.summary.checkedBlocks}/${report.summary.totalBlocks}，完好 ${report.summary.intactCount}`;
       const parts: string[] = [
-        `蓝图「${spec.label}」(${spec.id})状态：${report.summary.state}（已核 ${report.summary.checkedBlocks}/${report.summary.totalBlocks}，完好 ${report.summary.intactCount}）`,
+        `蓝图「${spec.label}」(${spec.id})状态：${report.summary.state}（${countText}）${supersededNote}`,
       ];
       if (report.summary.missingAirCount > 0) {
         const samples = report.missingAirDetails
@@ -23688,6 +23995,12 @@ export class CharacterRuntime {
         : {}),
       wrongBlocksCount: report.wrongBlocks.length,
       blockedAirCount: report.blockedAir.length,
+      ...(supersededCount > 0
+        ? {
+            supersededCount,
+            supersededByIds,
+          }
+        : {}),
       ...(playerModList.length > 0
         ? {
             playerModifiedCount: playerModList.length,
@@ -23994,10 +24307,12 @@ export class CharacterRuntime {
 
   #blueprintVerifyOptions(
     allowAnyWoodTone = false,
+    worldBlueprintsOverride?: readonly BlueprintSpec[],
   ): BlueprintMaterialMatchOptions & BlueprintVerifyOwnershipOptions {
     const worldKey = this.#currentWorldKey();
     return {
       ...(allowAnyWoodTone ? { allowAnyWoodTone: true } : {}),
+      worldBlueprints: worldBlueprintsOverride ?? this.#cachedOwnBlueprints,
       isSelfPlaced: (pos, actualName) => {
         if (this.#supervisor.isDirectlySelfPlacedBlock(pos, actualName)) return true;
         if (this.#blueprintCoBuild?.isTeamPlacedBlock(worldKey, pos, actualName) === true) return true;
@@ -24275,20 +24590,60 @@ export class CharacterRuntime {
     this.#cachedOwnBlueprints = specs;
     this.#ownBlueprintBlockKeys.clear();
     this.#ownBlueprintBlockSpecs.clear();
+    this.#ownBlueprintBlockOwners.clear();
     this.#ownBlueprintClearKeys.clear();
-    const activeSpecs = specs.filter((bp) => bp.status !== 'demolished');
+    const activeSpecs = specs
+      .filter((bp) => bp.status !== 'demolished')
+      .sort((a, b) => {
+        const diff = parseBlueprintCreatedMs(a) - parseBlueprintCreatedMs(b);
+        if (diff !== 0) return diff;
+        if (isBlueprintNewerThan(b, a)) return -1;
+        if (isBlueprintNewerThan(a, b)) return 1;
+        return a.id.localeCompare(b.id);
+      });
     for (const k of collectOwnBlueprintBlockKeys(activeSpecs)) {
       this.#ownBlueprintBlockKeys.add(k);
     }
+    const ownersBuilder = new Map<
+      string,
+      Array<{
+        readonly blueprintId: string;
+        readonly label: string;
+        readonly createdAtMs: number;
+        readonly status: BlueprintStatus;
+        readonly block: BlueprintBlockSpec;
+      }>
+    >();
+    // 旧 → 新遍历：#ownBlueprintBlockSpecs 自然保留最新蓝图的方块定义；ownersBuilder 随后反转为新 → 旧
     for (const bp of activeSpecs) {
+      const createdAtMs = parseBlueprintCreatedMs(bp);
       for (const b of bp.blocks) {
-        this.#ownBlueprintBlockSpecs.set(`${b.x},${b.y},${b.z}`, b);
+        const k = `${b.x},${b.y},${b.z}`;
+        this.#ownBlueprintBlockSpecs.set(k, b);
+        let list = ownersBuilder.get(k);
+        if (!list) {
+          list = [];
+          ownersBuilder.set(k, list);
+        }
+        list.push({
+          blueprintId: bp.id,
+          label: bp.label,
+          createdAtMs,
+          status: bp.status,
+          block: b,
+        });
       }
-      for (const a of bp.reservedAir) {
-        if (a.reason === 'terrain_clear') {
-          this.#ownBlueprintClearKeys.add(`${a.x},${a.y},${a.z}`);
+      if (!bp.everCompleted) {
+        for (const a of bp.reservedAir) {
+          if (a.reason === 'terrain_clear') {
+            this.#ownBlueprintClearKeys.add(`${a.x},${a.y},${a.z}`);
+          }
         }
       }
+    }
+    for (const [k, list] of ownersBuilder.entries()) {
+      list.reverse();
+      this.#ownBlueprintBlockOwners.set(k, list);
     }
     this.#worldPerception.invalidateMacroCache();
   }
@@ -24426,7 +24781,7 @@ export class CharacterRuntime {
       saved.spec,
       invCounts,
       new Date(nowMs).toISOString(),
-      this.#blueprintVerifyOptions(false),
+      this.#blueprintVerifyOptions(false, this.#cachedOwnBlueprints),
     );
     this.#blueprintLazyVerifyAt.set(saved.spec.id, nowMs);
     let finalSpec: BlueprintSpec = saved.spec;
@@ -24440,6 +24795,31 @@ export class CharacterRuntime {
         report.recommendedStatus === 'completed',
       );
       if (updated !== null) finalSpec = updated;
+    }
+    if (bot !== null && saved.overlappingBlueprints && saved.overlappingBlueprints.length > 0) {
+      for (const ov of saved.overlappingBlueprints) {
+        const ovSpec = await this.#blueprintStore.get(this.#storageEntityId, ov.id, worldKey);
+        if (ovSpec === null || ovSpec.status === 'demolished') continue;
+        this.#blueprintLazyVerifyAt.delete(ov.id);
+        const ovRep = verifyBlueprintIntegrity(
+          bot,
+          ovSpec,
+          invCounts,
+          new Date(nowMs).toISOString(),
+          this.#blueprintVerifyOptions(false, this.#cachedOwnBlueprints),
+        );
+        if (ovRep.summary.state !== 'unloaded') {
+          await this.#blueprintStore.updateIntegrity(
+            this.#storageEntityId,
+            ov.id,
+            worldKey,
+            ovRep.summary,
+            ovRep.recommendedStatus,
+            ovRep.recommendedStatus === 'completed',
+          );
+        }
+      }
+      await this.#refreshOwnBlueprintKeys(worldKey).catch(() => {});
     }
     return {
       ok: true,

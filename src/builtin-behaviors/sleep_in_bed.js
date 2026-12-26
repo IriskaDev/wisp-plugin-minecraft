@@ -230,11 +230,23 @@ export async function run(api, params) {
   const dim = normalizeDim(initialVitals?.dimension);
   if (dim === 'overworld') {
     if (!allowDaySpawn && initialVitals?.isSleeping !== true && !isNightOrStorm(initialVitals)) {
+      const rawTod = initialVitals?.timeOfDay;
+      const sleepStart = initialVitals?.isRaining === true ? 12010 : 12541;
+      const isPreDusk =
+        typeof rawTod === 'number' &&
+        Number.isFinite(rawTod) &&
+        (() => {
+          const tod = ((Math.floor(rawTod) % 24_000) + 24_000) % 24_000;
+          return tod >= 10500 && tod < sleepStart;
+        })();
       return {
         ok: false,
         outcome: 'failure',
         reason: 'not_night_or_thunderstorm',
         timeOfDay: initialVitals?.timeOfDay ?? null,
+        detail: isPreDusk
+          ? '现在天还没完全黑，暂未到入睡时段，再稍等一会儿就能躺下了。'
+          : '现在还是白天，既不是夜晚也不是雷暴，暂时还睡不了觉。',
       };
     }
 
@@ -381,7 +393,17 @@ export async function run(api, params) {
       sReason === 'monsters_nearby' ||
       sReason === 'out_of_autonomy_radius'
     ) {
-      return { status: 'fatal', reason: sReason };
+      const sOut = sleepRes?.output && typeof sleepRes.output === 'object' ? sleepRes.output : sleepRes;
+      const detail = typeof sOut?.detail === 'string' && sOut.detail.trim() ? sOut.detail.trim() : undefined;
+      const threat = sOut?.threat !== undefined ? sOut.threat : undefined;
+      const blockers = Array.isArray(sOut?.blockers) ? sOut.blockers : undefined;
+      return {
+        status: 'fatal',
+        reason: sReason,
+        ...(detail !== undefined ? { detail } : {}),
+        ...(threat !== undefined ? { threat } : {}),
+        ...(blockers !== undefined ? { blockers } : {}),
+      };
     }
     return { status: 'failed', reason: sReason };
   };
@@ -400,7 +422,9 @@ export async function run(api, params) {
           ok: false,
           outcome: 'failure',
           reason: stepRes.reason,
+          ...(stepRes.detail !== undefined ? { detail: stepRes.detail } : {}),
           ...(stepRes.threat !== undefined ? { threat: stepRes.threat } : {}),
+          ...(stepRes.blockers !== undefined ? { blockers: stepRes.blockers } : {}),
           bedPosition: explicitBed.position,
         };
       } else {
@@ -443,7 +467,9 @@ export async function run(api, params) {
             ok: false,
             outcome: 'failure',
             reason: stepRes.reason,
+            ...(stepRes.detail !== undefined ? { detail: stepRes.detail } : {}),
             ...(stepRes.threat !== undefined ? { threat: stepRes.threat } : {}),
+            ...(stepRes.blockers !== undefined ? { blockers: stepRes.blockers } : {}),
             bedPosition: bed.position,
           };
         }

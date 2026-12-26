@@ -20,6 +20,7 @@ import {
   withBotWindowMutex,
 } from './craft.js';
 import { resolveKnownItemStackSize } from './tool-strategy.js';
+import { hasItemCustomName, readItemCustomName } from './interaction.js';
 import type { Json, PrimitiveContext, PrimitiveResult } from './types.js';
 import {
   failure,
@@ -59,6 +60,12 @@ export const FURNACE_BLOCKS: ReadonlySet<string> = new Set([
   'furnace',
   'blast_furnace',
   'smoker',
+]);
+
+export const ANVIL_BLOCKS: ReadonlySet<string> = new Set([
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
 ]);
 
 const OVERWORLD_WOOD_SPECIES: readonly string[] = [
@@ -269,6 +276,11 @@ export function isFurnaceBlockName(rawName: string | null | undefined): boolean 
   return FURNACE_BLOCKS.has(normalizeMcBlockName(rawName));
 }
 
+export function isAnvilBlockName(rawName: string | null | undefined): boolean {
+  if (typeof rawName !== 'string') return false;
+  return ANVIL_BLOCKS.has(normalizeMcBlockName(rawName));
+}
+
 /**
  * 判断物品名是否属于安全的熔炉燃料白名单。
  * 严格排除工具、武器、护甲、食物、钻石/绿宝石/金属锭、建筑家具（门/箱子/工作台/木船/告示牌等）与不可燃下界菌木。
@@ -415,16 +427,33 @@ function readContainerSlotItems(win: McWindowLike, containerEnd: number): readon
   return [];
 }
 
-function summarizeContainerSlots(win: McWindowLike, containerEnd: number): {
+function isPlainStackableContainerItem(it: McInventoryItemView): boolean {
+  const rawObj = it as unknown as Record<string, unknown>;
+  const comp = rawObj['components'];
+  const nbt = rawObj['nbt'];
+  const ench = rawObj['enchants'];
+  const hasComp =
+    (Array.isArray(comp) && comp.length > 0) ||
+    (comp !== null && comp !== undefined && typeof comp === 'object' && !Array.isArray(comp) && Object.keys(comp).length > 0);
+  if (hasComp) return false;
+  if (nbt !== null && nbt !== undefined) return false;
+  if (Array.isArray(ench) && ench.length > 0) return false;
+  return true;
+}
+
+function summarizeContainerSlots(win: McWindowLike, containerEnd: number, hostBot?: McBotLike): {
   readonly items: readonly ContainerSlotSummary[];
   readonly emptySlots: number;
   readonly totalSlots: number;
+  readonly partialRooms: Readonly<Record<string, number>>;
 } {
   const counts = new Map<string, number>();
   const order: string[] = [];
+  const partialRooms: Record<string, number> = {};
   const slots = Array.isArray(win.slots) ? win.slots : null;
   const totalSlots = slots !== null ? Math.min(containerEnd, slots.length) : containerEnd;
   let emptySlots = 0;
+  const botRef = hostBot ?? ({} as McBotLike);
 
   if (slots !== null && slots.length > 0) {
     for (let i = 0; i < totalSlots; i += 1) {
@@ -436,6 +465,17 @@ function summarizeContainerSlots(win: McWindowLike, containerEnd: number): {
       const name = normalizeMcBlockName(it.name) || `item#${it.type ?? '?'}`;
       if (!counts.has(name)) order.push(name);
       counts.set(name, (counts.get(name) ?? 0) + it.count);
+      if (isPlainStackableContainerItem(it)) {
+        const maxStack = resolveItemStackSize(
+          botRef,
+          win,
+          name,
+          typeof it.type === 'number' ? it.type : null,
+        );
+        if (maxStack > 1 && it.count < maxStack) {
+          partialRooms[name] = (partialRooms[name] ?? 0) + (maxStack - it.count);
+        }
+      }
     }
   } else {
     const items = readContainerSlotItems(win, containerEnd);
@@ -443,6 +483,17 @@ function summarizeContainerSlots(win: McWindowLike, containerEnd: number): {
       const name = normalizeMcBlockName(it.name) || `item#${it.type ?? '?'}`;
       if (!counts.has(name)) order.push(name);
       counts.set(name, (counts.get(name) ?? 0) + (it.count ?? 0));
+      if (isPlainStackableContainerItem(it) && (it.count ?? 0) > 0) {
+        const maxStack = resolveItemStackSize(
+          botRef,
+          win,
+          name,
+          typeof it.type === 'number' ? it.type : null,
+        );
+        if (maxStack > 1 && (it.count ?? 0) < maxStack) {
+          partialRooms[name] = (partialRooms[name] ?? 0) + (maxStack - (it.count ?? 0));
+        }
+      }
     }
     emptySlots = Math.max(0, totalSlots - items.length);
   }
@@ -451,6 +502,7 @@ function summarizeContainerSlots(win: McWindowLike, containerEnd: number): {
     items: order.map((itemName) => ({ itemName, count: counts.get(itemName) ?? 0 })),
     emptySlots,
     totalSlots,
+    partialRooms,
   };
 }
 
@@ -947,7 +999,7 @@ function validateContainerAccess(
   bot: McBotLike,
   p: Record<string, Json>,
   predicate: (blockName: string) => boolean,
-  invalidBlockReason: 'not_a_container' | 'not_a_furnace',
+  invalidBlockReason: 'not_a_container' | 'not_a_furnace' | 'not_an_anvil',
   hooks?: ContainerHooks,
 ): ValidatedBlockAccess {
   const pos = parseBlockPos((p['position'] ?? p) as Json);
@@ -1285,7 +1337,7 @@ export function useChestContainer(
           const ranges = readWindowSlotRanges(win);
 
           if (action === 'inspect') {
-            const summary = summarizeContainerSlots(win, ranges.containerEnd);
+            const summary = summarizeContainerSlots(win, ranges.containerEnd, hostBot);
             const snapshot = toJsonRecord(summary.items);
             return {
               ok: true,
@@ -1295,6 +1347,7 @@ export function useChestContainer(
                 containerType,
                 slotsTotal: summary.totalSlots,
                 emptySlots: summary.emptySlots,
+                partialRooms: { ...summary.partialRooms },
                 items: snapshot,
                 remainingInContainer: snapshot,
               },
@@ -1318,7 +1371,7 @@ export function useChestContainer(
               guards,
               ctx,
             );
-            const postSummary = summarizeContainerSlots(win, ranges.containerEnd);
+            const postSummary = summarizeContainerSlots(win, ranges.containerEnd, hostBot);
             const snapshot = toJsonRecord(postSummary.items);
             if (!sortRes.ok) {
               return {
@@ -1334,6 +1387,7 @@ export function useChestContainer(
                   clicksPerformed: sortRes.clicksPerformed,
                   slotsTotal: postSummary.totalSlots,
                   emptySlots: postSummary.emptySlots,
+                  partialRooms: { ...postSummary.partialRooms },
                   items: snapshot,
                   remainingInContainer: snapshot,
                 },
@@ -1350,6 +1404,7 @@ export function useChestContainer(
                 clicksPerformed: sortRes.clicksPerformed,
                 slotsTotal: postSummary.totalSlots,
                 emptySlots: postSummary.emptySlots,
+                partialRooms: { ...postSummary.partialRooms },
                 items: snapshot,
                 remainingInContainer: snapshot,
               },
@@ -1726,7 +1781,7 @@ export function useChestContainer(
           }
 
           recomputeAnyPartial();
-          const postSummary = summarizeContainerSlots(win, ranges.containerEnd);
+          const postSummary = summarizeContainerSlots(win, ranges.containerEnd, hostBot);
           const postSnapshot = toJsonRecord(postSummary.items);
           if (totalCount <= 0) {
             const failReason =
@@ -1756,6 +1811,7 @@ export function useChestContainer(
                 containerType,
                 slotsTotal: postSummary.totalSlots,
                 emptySlots: postSummary.emptySlots,
+                partialRooms: { ...postSummary.partialRooms },
                 items: postSnapshot,
                 remainingInContainer: postSnapshot,
                 ...(failDetail !== undefined ? { detail: failDetail } : {}),
@@ -1783,6 +1839,7 @@ export function useChestContainer(
               })),
               slotsTotal: postSummary.totalSlots,
               emptySlots: postSummary.emptySlots,
+              partialRooms: { ...postSummary.partialRooms },
               items: postSnapshot,
               remainingInContainer: postSnapshot,
             },
@@ -3407,5 +3464,523 @@ export function takeFurnaceFuel(
   return (input, ctx) => {
     const obj = input !== null && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, Json>) : {};
     return fn({ ...obj, action: 'take_fuel' }, ctx);
+  };
+}
+
+async function openAnvilWindow(
+  hostBot: McBotLike,
+  block: McBlockView,
+): Promise<McWindowLike> {
+  if (typeof hostBot.openBlock === 'function') {
+    return await hostBot.openBlock(block);
+  }
+  if (typeof hostBot.openAnvil === 'function') {
+    return await hostBot.openAnvil(block);
+  }
+  if (typeof hostBot.openContainer === 'function') {
+    return await hostBot.openContainer(block);
+  }
+  throw new Error('open_anvil_unavailable');
+}
+
+function findFirstEmptySlotInRange(
+  win: McWindowLike,
+  start: number,
+  end: number,
+): number {
+  const slots = Array.isArray(win.slots) ? win.slots : [];
+  const upper = Math.min(end, slots.length);
+  for (let i = Math.max(0, start); i < upper; i += 1) {
+    const it = slots[i];
+    if (it === null || it === undefined || !it.count || it.count <= 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function sanitizeAnvilCustomName(raw: string): string {
+  return raw.replace(/[\r\n\t\x00-\x1f]/g, '').trim();
+}
+
+function findAnvilCandidateSlot(
+  win: McWindowLike,
+  bagStart: number,
+  bagEnd: number,
+  itemName: string,
+  mode: 'rename' | 'combine',
+  excludeSlot = -1,
+): number {
+  const slots = Array.isArray(win.slots) ? win.slots : [];
+  const upper = Math.min(bagEnd, slots.length);
+  let fallback = -1;
+  let bestDamagedOrEnchanted = -1;
+
+  for (let i = Math.max(0, bagStart); i < upper; i += 1) {
+    if (i === excludeSlot) continue;
+    const it = slots[i];
+    if (it === null || it === undefined || !it.count || it.count <= 0) continue;
+    if (normalizeMcBlockName(it.name) !== itemName) continue;
+
+    if (mode === 'rename' && itemName === 'name_tag') {
+      if (!hasItemCustomName(it)) return i;
+      if (fallback < 0) fallback = i;
+      continue;
+    }
+
+    if (mode === 'combine' && excludeSlot < 0) {
+      const durUsed = typeof it.durabilityUsed === 'number' ? it.durabilityUsed : 0;
+      const rawObj = it as unknown as Record<string, unknown>;
+      const ench = rawObj['enchants'];
+      const hasEnch = Array.isArray(ench) && ench.length > 0;
+      if (durUsed > 0 || hasEnch) {
+        if (bestDamagedOrEnchanted < 0) bestDamagedOrEnchanted = i;
+      }
+    }
+
+    if (fallback < 0) fallback = i;
+  }
+
+  return bestDamagedOrEnchanted >= 0 ? bestDamagedOrEnchanted : fallback;
+}
+
+async function waitForAnvilOutputSlot(
+  hostBot: McBotLike,
+  win: McWindowLike,
+  guards: { readonly isCancelled: () => boolean; readonly abortPromise: Promise<never> },
+  ctx: PrimitiveContext,
+): Promise<void> {
+  const hasOutput = (): boolean => {
+    const out = win.slots?.[2];
+    return out !== null && out !== undefined && typeof out.count === 'number' && out.count > 0;
+  };
+  if (hasOutput()) return;
+
+  const waitOnce = (timeoutMs: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (typeof win.removeListener === 'function') {
+          win.removeListener('updateSlot:2', onSlot2);
+        } else if (typeof win.off === 'function') {
+          win.off('updateSlot:2', onSlot2);
+        }
+        resolve();
+      };
+      const onSlot2 = (): void => {
+        if (hasOutput()) finish();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      if (typeof win.on === 'function') {
+        win.on('updateSlot:2', onSlot2);
+      }
+      if (hasOutput()) finish();
+    });
+
+  await Promise.race([waitOnce(450), guards.abortPromise]);
+  if (hasOutput() || guards.isCancelled() || !ctx.checkAlive().ok) return;
+
+  if (hasSyncWindowSupport(hostBot)) {
+    try {
+      await Promise.race([syncWindowBounded(hostBot, win, 400), guards.abortPromise]);
+    } catch {
+      /* ignore sync timeout/abort */
+    }
+    if (hasOutput() || guards.isCancelled() || !ctx.checkAlive().ok) return;
+  }
+
+  await Promise.race([waitOnce(750), guards.abortPromise]);
+}
+
+/**
+ * MC 1.21.1 铁砧原语（支持 `rename` 改名/给命名牌刻字与 `combine` 修复/附魔书合成）。
+ * 共享单 Bot 窗口串行互斥锁与异常归还/关窗护栏，确保失败时不吞物品。
+ */
+export function useAnvil(
+  bot: McBotLike,
+  hooks?: ContainerHooks,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+
+    const rawMode =
+      typeof p['mode'] === 'string'
+        ? p['mode'].trim().toLowerCase()
+        : typeof p['action'] === 'string'
+          ? p['action'].trim().toLowerCase()
+          : 'rename';
+    const mode: 'rename' | 'combine' | null =
+      rawMode === 'rename' || rawMode === 'name'
+        ? 'rename'
+        : rawMode === 'combine' || rawMode === 'repair' || rawMode === 'enchant' || rawMode === 'merge'
+          ? 'combine'
+          : null;
+    if (mode === null) {
+      return failure('invalid_anvil_mode', { mode: rawMode });
+    }
+
+    const rawItemInput = [p['itemName'], p['item'], p['leftItem']].find(
+      (v): v is string => typeof v === 'string' && v.trim() !== '',
+    );
+    const itemName = rawItemInput !== undefined ? normalizeContainerItemName(rawItemInput) : '';
+    if (itemName === '') {
+      return failure('missing_item_name');
+    }
+
+    const rawNewName = [p['newName'], p['customName'], p['renameTo'], p['text']].find(
+      (v): v is string => typeof v === 'string',
+    );
+    const newName = rawNewName !== undefined ? sanitizeAnvilCustomName(rawNewName) : '';
+    if (newName.length > 50) {
+      return failure('anvil_name_too_long', {
+        length: newName.length,
+        maxLength: 50,
+      });
+    }
+    if (mode === 'rename' && newName === '') {
+      return failure('missing_new_name', { itemName });
+    }
+
+    const rawSecondInput = [p['secondItem'], p['material'], p['rightItem']].find(
+      (v): v is string => typeof v === 'string' && v.trim() !== '',
+    );
+    const secondItem = rawSecondInput !== undefined ? normalizeContainerItemName(rawSecondInput) : '';
+    if (mode === 'combine' && secondItem === '') {
+      return failure('missing_second_item', { itemName });
+    }
+
+    const renameAll = p['renameAll'] === true;
+    const rawCount = p['count'];
+    let requestedCount = 1;
+    if (rawCount !== undefined && rawCount !== null) {
+      if (typeof rawCount !== 'number' || !Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount <= 0) {
+        return failure('invalid_count');
+      }
+      requestedCount = Math.max(1, Math.min(64, rawCount));
+    }
+
+    const access = validateContainerAccess(bot, p, isAnvilBlockName, 'not_an_anvil', hooks);
+    if (!access.ok) return access.result;
+    const { pos, rawBlock, containerType } = access;
+
+    if (
+      typeof bot.openBlock !== 'function' &&
+      typeof bot.openAnvil !== 'function' &&
+      typeof bot.openContainer !== 'function'
+    ) {
+      return failure('open_anvil_unavailable', { position: jsonPos(pos), containerType });
+    }
+
+    return await executeWindowPrimitiveSession(
+      bot,
+      pos,
+      containerType,
+      'anvil_timeout',
+      'anvil_failed',
+      ['updateSlot:0', 'updateSlot:1', 'updateSlot:2'],
+      ctx,
+      async ({ scopedBot, hostBot, guards, setObservedWindow, trackUnderlying }): Promise<WindowSessionOutcome> => {
+        if (typeof hostBot.clickWindow !== 'function') {
+          return {
+            ok: false,
+            outcome: 'failure',
+            reason: 'click_window_unavailable',
+            partialOutput: { position: jsonPos(pos), containerType },
+          };
+        }
+
+        const win = await Promise.race([
+          trackUnderlying(openAnvilWindow(scopedBot, rawBlock)),
+          guards.abortPromise,
+        ]);
+        setObservedWindow(win);
+
+        let tookOutput = false;
+        let serverXpCost: number | null = null;
+        let onProgressBar: ((...args: unknown[]) => void) | null = null;
+
+        const ranges = readWindowSlotRanges(win);
+        const clickSlot = async (slotIdx: number, button: number, clickMode: number): Promise<void> => {
+          await Promise.race([
+            trackUnderlying(hostBot.clickWindow!(slotIdx, button, clickMode)),
+            guards.abortPromise,
+          ]);
+        };
+
+        try {
+          const aliveAfterOpen = ctx.checkAlive();
+          if (!aliveAfterOpen.ok) {
+            return { ok: false, outcome: 'interrupted', reason: aliveAfterOpen.reason };
+          }
+          if (win.type === '__wisp_craft_abort__' || guards.isCancelled()) {
+            return { ok: false, outcome: 'interrupted', reason: 'window_aborted' };
+          }
+          if (typeof win.type === 'string' && win.type !== '' && !/anvil/i.test(win.type)) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'not_an_anvil_window',
+              partialOutput: { position: jsonPos(pos), containerType, windowType: win.type },
+            };
+          }
+
+          const leftSlot = findAnvilCandidateSlot(win, ranges.bagStart, ranges.bagEnd, itemName, mode);
+          if (leftSlot < 0) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'item_not_in_inventory',
+              partialOutput: { position: jsonPos(pos), containerType, itemName },
+            };
+          }
+          const leftItem = win.slots?.[leftSlot] ?? null;
+          const leftCount = itemSlotCount(leftItem);
+          if (!leftItem || leftCount <= 0) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'item_not_in_inventory',
+              partialOutput: { position: jsonPos(pos), containerType, itemName },
+            };
+          }
+
+          let rightSlot = -1;
+          if (mode === 'combine') {
+            rightSlot = findAnvilCandidateSlot(win, ranges.bagStart, ranges.bagEnd, secondItem, mode, leftSlot);
+            if (rightSlot < 0) {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'second_item_not_in_inventory',
+                partialOutput: { position: jsonPos(pos), containerType, itemName, secondItem },
+              };
+            }
+          }
+
+          const isSplitRename = mode === 'rename' && !renameAll && requestedCount < leftCount;
+          if (isSplitRename && findFirstEmptySlotInRange(win, ranges.bagStart, ranges.bagEnd) < 0) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'inventory_full',
+              partialOutput: { position: jsonPos(pos), containerType, itemName },
+            };
+          }
+
+          const clientObj = hostBot._client;
+          if (clientObj && typeof clientObj.on === 'function') {
+            onProgressBar = (...args: unknown[]): void => {
+              const pkt = args[0] as { windowId?: number; property?: number; value?: number } | null | undefined;
+              if (!pkt || typeof pkt !== 'object') return;
+              if (
+                pkt.windowId === win.id &&
+                pkt.property === 0 &&
+                typeof pkt.value === 'number' &&
+                Number.isFinite(pkt.value)
+              ) {
+                serverXpCost = pkt.value;
+              }
+            };
+            clientObj.on('craft_progress_bar', onProgressBar);
+          }
+
+          // 放入左格
+          if (isSplitRename) {
+            await clickSlot(leftSlot, 0, 0);
+            const placeTimes = Math.min(requestedCount, leftCount);
+            for (let k = 0; k < placeTimes; k += 1) {
+              await clickSlot(0, 1, 0);
+            }
+            await clickSlot(leftSlot, 0, 0);
+          } else {
+            await clickSlot(leftSlot, 0, 0);
+            await clickSlot(0, 0, 0);
+          }
+
+          // combine 模式放入右格
+          if (mode === 'combine' && rightSlot >= 0) {
+            await clickSlot(rightSlot, 0, 0);
+            await clickSlot(1, 0, 0);
+          }
+
+          // 发送改名包
+          if (newName !== '' && typeof clientObj?.write === 'function') {
+            clientObj.write('name_item', { name: newName });
+          }
+
+          await waitForAnvilOutputSlot(hostBot, win, guards, ctx);
+          if (guards.isCancelled() || !ctx.checkAlive().ok) {
+            return { ok: false, outcome: 'interrupted', reason: !ctx.checkAlive().ok ? 'interrupted' : 'window_aborted' };
+          }
+
+          const outItem = win.slots?.[2] ?? null;
+          if (outItem !== null && serverXpCost === null) {
+            await Promise.race([
+              new Promise<void>((resolve) => setTimeout(resolve, 40)),
+              guards.abortPromise,
+            ]);
+          }
+
+          const currentLevel =
+            typeof hostBot.experience?.level === 'number' && Number.isFinite(hostBot.experience.level)
+              ? Math.floor(hostBot.experience.level)
+              : null;
+          const isCreative = hostBot.game?.gameMode === 'creative';
+
+          if (outItem === null || itemSlotCount(outItem) <= 0) {
+            if (!isCreative && serverXpCost !== null && serverXpCost >= 40) {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'anvil_too_expensive',
+                partialOutput: { position: jsonPos(pos), containerType, itemName, xpCost: serverXpCost },
+              };
+            }
+            if (!isCreative && serverXpCost !== null && currentLevel !== null && currentLevel < serverXpCost) {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'insufficient_xp',
+                partialOutput: {
+                  position: jsonPos(pos),
+                  containerType,
+                  itemName,
+                  requiredLevel: serverXpCost,
+                  currentLevel,
+                },
+              };
+            }
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'anvil_output_empty',
+              partialOutput: {
+                position: jsonPos(pos),
+                containerType,
+                itemName,
+                ...(secondItem !== '' ? { secondItem } : {}),
+                ...(newName !== '' ? { newName } : {}),
+              },
+            };
+          }
+
+          if (!isCreative && serverXpCost !== null && serverXpCost > 0 && currentLevel !== null && currentLevel < serverXpCost) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'insufficient_xp',
+              partialOutput: {
+                position: jsonPos(pos),
+                containerType,
+                itemName,
+                requiredLevel: serverXpCost,
+                currentLevel,
+              },
+            };
+          }
+
+          const dstSlot = findFirstEmptySlotInRange(win, ranges.bagStart, ranges.bagEnd);
+          if (dstSlot < 0) {
+            return {
+              ok: false,
+              outcome: 'failure',
+              reason: 'inventory_full',
+              partialOutput: { position: jsonPos(pos), containerType, itemName },
+            };
+          }
+
+          const expectedName = normalizeMcBlockName(outItem.name) || itemName;
+          const expectedCount = itemSlotCount(outItem);
+          const expectedCustomName = readItemCustomName(outItem);
+
+          await clickSlot(2, 0, 0);
+          await clickSlot(dstSlot, 0, 0);
+          tookOutput = true;
+
+          if (hasSyncWindowSupport(hostBot) && !guards.isCancelled() && ctx.checkAlive().ok) {
+            try {
+              await Promise.race([
+                syncWindowBounded(hostBot, win, 500),
+                guards.abortPromise,
+              ]);
+            } catch {
+              /* ignore trailing sync error */
+            }
+          }
+
+          const finalItem = win.slots?.[dstSlot] ?? null;
+          const finalItemName =
+            finalItem && normalizeMcBlockName(finalItem.name) !== ''
+              ? normalizeMcBlockName(finalItem.name)
+              : expectedName;
+          const finalCount = finalItem ? Math.max(1, itemSlotCount(finalItem)) : Math.max(1, expectedCount);
+          const finalCustomName = readItemCustomName(finalItem) ?? expectedCustomName ?? (newName !== '' ? newName : null);
+
+          return {
+            ok: true,
+            data: {
+              mode,
+              position: jsonPos(pos),
+              containerType,
+              itemName,
+              ...(secondItem !== '' ? { secondItem } : {}),
+              resultItem: finalItemName,
+              count: finalCount,
+              ...(finalCustomName !== null ? { customName: finalCustomName } : {}),
+              ...(serverXpCost !== null ? { xpCost: serverXpCost } : {}),
+            },
+          };
+        } catch (err) {
+          const aliveErr = ctx.checkAlive();
+          if (!aliveErr.ok) {
+            return { ok: false, outcome: 'interrupted', reason: aliveErr.reason };
+          }
+          if (guards.isCancelled()) {
+            return { ok: false, outcome: 'interrupted', reason: 'window_aborted' };
+          }
+          return {
+            ok: false,
+            outcome: 'failure',
+            reason: err instanceof Error ? err.message : 'anvil_failed',
+            partialOutput: { position: jsonPos(pos), containerType, itemName },
+          };
+        } finally {
+          if (onProgressBar !== null && hostBot._client) {
+            if (typeof hostBot._client.off === 'function') {
+              hostBot._client.off('craft_progress_bar', onProgressBar);
+            } else if (typeof hostBot._client.removeListener === 'function') {
+              hostBot._client.removeListener('craft_progress_bar', onProgressBar);
+            }
+          }
+          await recoverCursorInsideWindow(hostBot, win, ranges.bagStart, ranges.bagEnd, trackUnderlying, guards, ctx);
+          if (!tookOutput && !guards.isCancelled() && ctx.checkAlive().ok) {
+            for (const s of [0, 1]) {
+              const stuck = win.slots?.[s];
+              if (stuck === null || stuck === undefined || itemSlotCount(stuck) <= 0) continue;
+              const emptyBag = findFirstEmptySlotInRange(win, ranges.bagStart, ranges.bagEnd);
+              if (emptyBag < 0) break;
+              try {
+                await clickSlot(s, 0, 0);
+                await clickSlot(emptyBag, 0, 0);
+              } catch {
+                break;
+              }
+            }
+          }
+          if (!guards.isCancelled()) {
+            await safeCloseWindowQuietly(hostBot, win);
+          }
+        }
+      },
+    );
   };
 }

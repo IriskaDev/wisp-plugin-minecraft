@@ -138,6 +138,8 @@ export interface BlueprintIntegritySummary {
   readonly blockedAirCount: number;
   readonly playerModifiedCount?: number;
   readonly missingSupportCount?: number;
+  readonly supersededCount?: number;
+  readonly supersededByIds?: readonly string[];
   readonly integrityRatio: number;
   readonly enclosureStatus?: IndoorEnclosureStatus;
   readonly openGapCount?: number;
@@ -229,6 +231,8 @@ export interface BlueprintPlayerTouchRecord {
 export interface BlueprintVerifyOwnershipOptions {
   readonly isSelfPlaced?: (pos: BlockPos, actualName?: string | null) => boolean;
   readonly isPlayerTouched?: (pos: BlockPos) => BlueprintPlayerTouchRecord | null;
+  /** 同世界全部蓝图快照（用于自动计算较新非 demolished 蓝图对旧图重叠格的接管所有权）。 */
+  readonly worldBlueprints?: readonly BlueprintSpec[];
 }
 
 export interface BlueprintVerifyReport {
@@ -264,6 +268,8 @@ export interface BlueprintVerifyReport {
   }[];
   readonly playerModified?: readonly BlueprintPlayerModifiedDetail[];
   readonly missingSupport: readonly BlueprintMissingSupportDetail[];
+  readonly supersededCount?: number;
+  readonly supersededByIds?: readonly string[];
   readonly unloadedCoords: readonly BlockPos[];
   readonly requiredMaterials: Readonly<Record<string, number>>;
   readonly materialShortfall: Readonly<Record<string, number>>;
@@ -2526,6 +2532,128 @@ function compareBlueprintBlockOrientation(
   return { ok: true };
 }
 
+export interface BlueprintSupersedingIndex {
+  readonly supersededBlockOwners: ReadonlyMap<string, string>;
+  readonly supersededAirOwners: ReadonlyMap<string, string>;
+  readonly supersededByIds: readonly string[];
+}
+
+export function parseBlueprintCreatedMs(spec: Pick<BlueprintSpec, 'createdAt'>): number {
+  if (typeof spec.createdAt !== 'string' || spec.createdAt.trim() === '') return 0;
+  const ms = Date.parse(spec.createdAt);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function isBlueprintNewerThan(
+  candidate: Pick<BlueprintSpec, 'createdAt' | 'status'>,
+  target: Pick<BlueprintSpec, 'createdAt' | 'status'>,
+): boolean {
+  const cMs = parseBlueprintCreatedMs(candidate);
+  const tMs = parseBlueprintCreatedMs(target);
+  if (cMs > 0 && tMs > 0 && cMs > tMs) return true;
+  if (cMs === tMs && candidate.status === 'completed' && target.status !== 'completed') return true;
+  return false;
+}
+
+/**
+ * 计算同世界较新非 demolished 蓝图对目标旧蓝图体素与保留空气的接管索引（Newer-Wins Voxel Ownership）。
+ * 严格按 `createdAt` 排序，绝不使用会被体检刷新的 `updatedAt`。
+ */
+export function buildBlueprintSupersedingIndex(
+  target: BlueprintSpec,
+  worldBlueprints: readonly BlueprintSpec[] | undefined,
+): BlueprintSupersedingIndex {
+  const supersededBlockOwners = new Map<string, string>();
+  const supersededAirOwners = new Map<string, string>();
+  if (!worldBlueprints || worldBlueprints.length === 0) {
+    return { supersededBlockOwners, supersededAirOwners, supersededByIds: [] };
+  }
+
+  const tMinX = target.bounds.min.x - 1;
+  const tMaxX = target.bounds.max.x + 1;
+  const tMinY = target.bounds.min.y - 1;
+  const tMaxY = target.bounds.max.y + 1;
+  const tMinZ = target.bounds.min.z - 1;
+  const tMaxZ = target.bounds.max.z + 1;
+
+  const newerCandidates: BlueprintSpec[] = [];
+  for (const other of worldBlueprints) {
+    if (!other || other.id === target.id || other.status === 'demolished') continue;
+    if (target.worldKey !== '' && other.worldKey !== '' && other.worldKey !== target.worldKey) {
+      continue;
+    }
+    if (!isBlueprintNewerThan(other, target)) continue;
+    const oMinX = other.bounds.min.x - 1;
+    const oMaxX = other.bounds.max.x + 1;
+    const oMinY = other.bounds.min.y - 1;
+    const oMaxY = other.bounds.max.y + 1;
+    const oMinZ = other.bounds.min.z - 1;
+    const oMaxZ = other.bounds.max.z + 1;
+    if (
+      oMaxX < tMinX || oMinX > tMaxX ||
+      oMaxY < tMinY || oMinY > tMaxY ||
+      oMaxZ < tMinZ || oMinZ > tMaxZ
+    ) {
+      continue;
+    }
+    newerCandidates.push(other);
+  }
+
+  if (newerCandidates.length === 0) {
+    return { supersededBlockOwners, supersededAirOwners, supersededByIds: [] };
+  }
+
+  // 旧 → 新排序，确保重叠时由最新蓝图覆盖归属 ID
+  newerCandidates.sort((a, b) => {
+    const diff = parseBlueprintCreatedMs(a) - parseBlueprintCreatedMs(b);
+    if (diff !== 0) return diff;
+    const aDone = a.status === 'completed' ? 1 : 0;
+    const bDone = b.status === 'completed' ? 1 : 0;
+    if (aDone !== bDone) return aDone - bDone;
+    return a.id.localeCompare(b.id);
+  });
+
+  const targetBlockKeys = new Set<string>(target.blocks.map((b) => posKey(b)));
+  const targetReservedAirKeys = new Set<string>(target.reservedAir.map((a) => posKey(a)));
+  for (const appCell of deriveDoorApproachCells(target.blocks, target.bounds)) {
+    targetReservedAirKeys.add(posKey(appCell));
+  }
+
+  for (const other of newerCandidates) {
+    const claimedKeys = new Set<string>();
+    for (const b of other.blocks) {
+      claimedKeys.add(posKey(b));
+      if (b.role === 'door' || isDoorBlockName(normalizeMcBlockName(b.itemName))) {
+        claimedKeys.add(posKey({ x: b.x, y: b.y + 1, z: b.z }));
+      }
+    }
+    for (const a of other.reservedAir) {
+      claimedKeys.add(posKey(a));
+    }
+    for (const appCell of deriveDoorApproachCells(other.blocks, other.bounds)) {
+      claimedKeys.add(posKey(appCell));
+    }
+
+    for (const k of claimedKeys) {
+      if (targetBlockKeys.has(k)) {
+        supersededBlockOwners.set(k, other.id);
+      }
+      if (targetReservedAirKeys.has(k)) {
+        supersededAirOwners.set(k, other.id);
+      }
+    }
+  }
+
+  const byIds = new Set<string>();
+  for (const ownerId of supersededBlockOwners.values()) byIds.add(ownerId);
+  for (const ownerId of supersededAirOwners.values()) byIds.add(ownerId);
+  return {
+    supersededBlockOwners,
+    supersededAirOwners,
+    supersededByIds: [...byIds].sort((a, b) => a.localeCompare(b)),
+  };
+}
+
 /**
  * 严格反透视的蓝图完整性实景校验：逐格比对已加载方块并结合 `diagnoseIndoorStatus` 判断是否封闭。
  */
@@ -2626,6 +2754,11 @@ export function verifyBlueprintIntegrity(
     }
   }
 
+  // 自动计算较新非 demolished 蓝图对旧图重叠体素与保留空气的接管关系
+  const { supersededBlockOwners, supersededAirOwners, supersededByIds } =
+    buildBlueprintSupersedingIndex(blueprint, options?.worldBlueprints);
+  let supersededBlockCount = 0;
+
   // 计算高层结构水平连通支撑域：y >= blueprintMinY + 2 的楼板/阳台/桥面若经由同层承重块连通到下层立柱或墙体，允许下方保持净空
   const HORIZONTAL_SPAN_ROLES = new Set<BlueprintBlockRole>(['foundation', 'floor', 'wall', 'roof']);
   const elevatedSpanByY = new Map<number, Map<string, BlockPos>>();
@@ -2697,6 +2830,10 @@ export function verifyBlueprintIntegrity(
   }
 
   for (const spec of blueprint.blocks) {
+    if (supersededBlockOwners.has(posKey(spec))) {
+      supersededBlockCount += 1;
+      continue;
+    }
     const effectiveAxis = resolveEffectiveAxis(spec, blueprintBlockMap);
     const effectiveSpec: BlueprintBlockSpec =
       effectiveAxis !== undefined && spec.axis === undefined
@@ -2903,7 +3040,7 @@ export function verifyBlueprintIntegrity(
     for (let d = 0; d < maxDepth; d += 1) {
       const pos: BlockPos = { x: topPos.x, y: topPos.y - d, z: topPos.z };
       const k = posKey(pos);
-      if (blueprintBlockKeys.has(k) || (isWaterContext && blueprintWaterKeys.has(k))) break;
+      if (blueprintBlockKeys.has(k) || supersededBlockOwners.has(k) || (isWaterContext && blueprintWaterKeys.has(k))) break;
       if (!isWaterContext && (reservedAirKeySet.has(k) || doorUpperKeys.has(k) || farmlandAboveKeys.has(k))) {
         break;
       }
@@ -2914,8 +3051,9 @@ export function verifyBlueprintIntegrity(
     }
   };
 
-  const ALWAYS_GROUNDED_ROLES = new Set<BlueprintBlockRole>(['foundation', 'farmland', 'door']);
+  const ALWAYS_GROUNDED_ROLES = new Set<BlueprintBlockRole>(['farmland', 'door']);
   for (const spec of blueprint.blocks) {
+    if (supersededBlockOwners.has(posKey(spec))) continue;
     if (GROUND_SUPPORT_ROLES.has(spec.role)) {
       const isElevatedStructuralSpan =
         !ALWAYS_GROUNDED_ROLES.has(spec.role) &&
@@ -2942,6 +3080,7 @@ export function verifyBlueprintIntegrity(
   }
 
   for (const airSpec of effectiveReservedAir) {
+    if (supersededAirOwners.has(posKey(airSpec))) continue;
     const actual = safeBlockNameAt(bot, airSpec);
     if (actual === null) continue;
     if (airSpec.reason === 'farmland_above' || farmlandAboveKeys.has(posKey(airSpec))) {
@@ -2965,7 +3104,27 @@ export function verifyBlueprintIntegrity(
       continue;
     }
     if (airSpec.reason === 'terrain_clear') {
-      if (actual === 'air' || actual === 'cave_air' || actual === 'void_air') continue;
+      // 施工期清坡/削坡仅在首建未完工时强校验；一旦竣工，不再因草长回来或后续放置箱子/火把而误报受损
+      if (blueprint.everCompleted === true) continue;
+      if (actual === 'air' || actual === 'cave_air' || actual === 'void_air' || isClearableFoliageName(actual)) continue;
+      const clearTouch = options?.isPlayerTouched?.(airSpec) ?? null;
+      const isPlayerAddedOnClear =
+        hasOwnershipContext &&
+        (clearTouch?.action === 'added' ||
+          clearTouch?.action === 'replaced' ||
+          (isArtificialPlayerEditBlock(actual) && options?.isSelfPlaced?.(airSpec, actual) === false));
+      if (isPlayerAddedOnClear) {
+        playerModified.push({
+          x: airSpec.x,
+          y: airSpec.y,
+          z: airSpec.z,
+          kind: 'added_in_air',
+          actual,
+          actualCn: labelBlockCn(actual),
+          ...(clearTouch?.byPlayer ? { byPlayer: clearTouch.byPlayer } : {}),
+        });
+        continue;
+      }
       blockedAir.push({
         x: airSpec.x,
         y: airSpec.y,
@@ -3018,13 +3177,26 @@ export function verifyBlueprintIntegrity(
   }
 
   const mats = computeMaterialSummary(missing, inventoryCounts, bot, { allowAnyWoodTone });
-  const integrityRatio =
+  const activeTotalBlocks = Math.max(0, blueprint.blocks.length - supersededBlockCount);
+  let integrityRatio =
     checkedBlocks > 0 ? Number((intactCount / checkedBlocks).toFixed(3)) : 0;
 
   let state: BlueprintIntegritySummary['state'];
   let recommendedStatus: BlueprintStatus;
 
-  if (checkedBlocks === 0) {
+  if (activeTotalBlocks === 0) {
+    if (blockedAir.length === 0 && missingSupport.length === 0) {
+      state = 'intact';
+      recommendedStatus = 'completed';
+      integrityRatio = 1;
+    } else if (blueprint.everCompleted) {
+      state = 'damaged';
+      recommendedStatus = 'damaged';
+    } else {
+      state = 'in_progress';
+      recommendedStatus = 'in_progress';
+    }
+  } else if (checkedBlocks === 0) {
     state = 'unloaded';
     recommendedStatus = blueprint.status;
   } else if (
@@ -3033,7 +3205,7 @@ export function verifyBlueprintIntegrity(
     blockedAir.length === 0 &&
     missingSupport.length === 0
   ) {
-    if (unloadedBlocks > 0 || checkedBlocks < blueprint.blocks.length) {
+    if (unloadedBlocks > 0 || checkedBlocks < activeTotalBlocks) {
       state = 'unloaded';
       recommendedStatus = blueprint.status;
     } else {
@@ -3070,6 +3242,8 @@ export function verifyBlueprintIntegrity(
     blockedAirCount: blockedAir.length,
     ...(playerModified.length > 0 ? { playerModifiedCount: playerModified.length } : {}),
     ...(missingSupport.length > 0 ? { missingSupportCount: missingSupport.length } : {}),
+    ...(supersededBlockCount > 0 ? { supersededCount: supersededBlockCount } : {}),
+    ...(supersededByIds.length > 0 ? { supersededByIds } : {}),
     integrityRatio,
     ...(enclosure ? { enclosureStatus: enclosure.status, openGapCount: enclosure.openGaps?.length ?? 0 } : {}),
   };
@@ -3095,6 +3269,8 @@ export function verifyBlueprintIntegrity(
     blockedAir,
     ...(playerModified.length > 0 ? { playerModified } : {}),
     missingSupport,
+    ...(supersededBlockCount > 0 ? { supersededCount: supersededBlockCount } : {}),
+    ...(supersededByIds.length > 0 ? { supersededByIds } : {}),
     unloadedCoords,
     requiredMaterials: mats.requiredMaterials,
     materialShortfall: mats.materialShortfall,
@@ -4206,6 +4382,7 @@ export function adoptLiveWorldIntoBlueprint(
     readonly adoptMissingAsRemoved?: boolean;
     readonly isSelfPlaced?: (pos: BlockPos, actualName?: string | null) => boolean;
     readonly isPlayerTouched?: (pos: BlockPos) => BlueprintPlayerTouchRecord | null;
+    readonly worldBlueprints?: readonly BlueprintSpec[];
     readonly nowIso?: string;
   },
 ): AdoptLiveBlueprintResult | { readonly ok: false; readonly reason: string; readonly detail: string } {
@@ -4254,8 +4431,17 @@ export function adoptLiveWorldIntoBlueprint(
 
   const nextBlocks: BlueprintBlockSpec[] = [];
   const nextBlockKeys = new Set<string>();
+  const { supersededBlockOwners, supersededAirOwners } = buildBlueprintSupersedingIndex(
+    blueprint,
+    options?.worldBlueprints,
+  );
 
   for (const spec of blueprint.blocks) {
+    if (supersededBlockOwners.has(posKey(spec))) {
+      nextBlocks.push(spec);
+      nextBlockKeys.add(posKey(spec));
+      continue;
+    }
     const rawBlk = safeBlockAt(bot, spec);
     if (rawBlk === null) {
       unloadedSkipped += 1;
@@ -4318,6 +4504,10 @@ export function adoptLiveWorldIntoBlueprint(
 
   const nextReservedAir: BlueprintAirSpec[] = [];
   for (const air of blueprint.reservedAir) {
+    if (supersededAirOwners.has(posKey(air))) {
+      nextReservedAir.push(air);
+      continue;
+    }
     const rawBlk = safeBlockAt(bot, air);
     if (rawBlk === null) {
       nextReservedAir.push(air);

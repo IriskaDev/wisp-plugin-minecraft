@@ -5,7 +5,7 @@
 
 export const meta = {
   name: 'follow_player',
-  description: '持续跟随指定玩家并保持目标距离，留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
+  description: '持续跟随指定玩家并保持目标距离（支持最远 96 格追踪与划船追随），留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
   params: {
     targetName: {
       type: 'string',
@@ -173,7 +173,7 @@ export async function run(api, params) {
   let targetName = String(params?.targetName || '').trim();
   if (!targetName) {
     if (typeof api.sense.findPlayer === 'function') {
-      const autoPlayer = await api.sense.findPlayer({});
+      const autoPlayer = await api.sense.findPlayer({ maxDistance: 64 });
       if (autoPlayer && autoPlayer.found === true && typeof autoPlayer.name === 'string' && autoPlayer.name.trim() !== '') {
         targetName = autoPlayer.name.trim();
       }
@@ -206,6 +206,10 @@ export async function run(api, params) {
   let iterations = 0;
   let lastEscapeAt = -Infinity;
   let lastIronDoorLogAt = -Infinity;
+  let lastSeenPos = null;
+  let lastSeenAt = 0;
+  let lastBoatPos = null;
+  let passengerStallSince = 0;
   const failedDoors = {};
 
   api.log(`开始跟随玩家 ${targetName}（目标距离 ${distance} 格）`);
@@ -227,7 +231,39 @@ export async function run(api, params) {
       const vitals = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
       if (api.aborted) break;
 
-      const player = await api.sense.findPlayer({ name: targetName });
+      let player = await api.sense.findPlayer({ name: targetName, maxDistance: 96 });
+      if (!player || player.found !== true || !player.position) {
+        const nowMissing = Date.now();
+        if (lastSeenPos && nowMissing - lastSeenAt <= 6000) {
+          const selfPosNow = vitals?.position ?? null;
+          const gap = selfPosNow ? dist3(selfPosNow, lastSeenPos) : Infinity;
+          if (gap > distance + 1) {
+            if (
+              vitals?.inVehicle === true &&
+              vitals?.inBoat === true &&
+              vitals?.isVehicleDriver !== false &&
+              typeof api.actions.steerBoat === 'function'
+            ) {
+              await api.actions.steerBoat({
+                targetName,
+                position: lastSeenPos,
+                distance: Math.max(distance, 3.0),
+                timeoutMs: Math.min(6000, remainingMs),
+                autoDismountAtShore: true,
+              });
+            } else if (typeof api.actions.moveNear === 'function') {
+              await api.actions.moveNear({
+                position: lastSeenPos,
+                distance: Math.max(distance, 2.5),
+                verticalTolerance: 3,
+                timeoutMs: Math.min(6000, remainingMs),
+              });
+            }
+            if (api.aborted) break;
+            player = await api.sense.findPlayer({ name: targetName, maxDistance: 96 });
+          }
+        }
+      }
       if (!player || player.found !== true || !player.position) {
         await api.actions.stopMove();
         api.log(`玩家 ${targetName} 已不在视野中，停止跟随`);
@@ -239,85 +275,161 @@ export async function run(api, params) {
           elapsedMs: Date.now() - startedAt,
         };
       }
+      lastSeenPos = { x: player.position.x, y: player.position.y, z: player.position.z };
+      lastSeenAt = Date.now();
 
       const currentDistance = typeof player.distance === 'number' ? player.distance : Infinity;
-      const indoorFollowDist = Math.min(distance, 2.0);
-      const outsideWhilePlayerInside =
-        player.sheltered === true &&
-        vitals?.sheltered === false &&
-        currentDistance > indoorFollowDist;
-      const separatedInterior =
-        (params?.requireLineOfSight === true && player.lineOfSight === false) ||
-        outsideWhilePlayerInside;
-      const shouldFollow = currentDistance > distance || separatedInterior;
+      const inBoat = vitals?.inVehicle === true && vitals?.inBoat === true;
       let fastContinue = false;
-      if (shouldFollow) {
-        const followStartedAt = Date.now();
-        const followDistance = distance;
-        const followRes = await api.actions.follow({
-          targetName,
-          handle: player.handle ?? null,
-          position: player.position,
-          distance: followDistance,
-          verticalTolerance: Number.isFinite(Number(params?.verticalTolerance))
-            ? Number(params.verticalTolerance)
-            : 2.0,
-          ...(params?.requireLineOfSight === true ? { requireLineOfSight: true } : {}),
-          timeoutMs: Math.min(8000, remainingMs),
-        });
-        const now = Date.now();
-        const followElapsedMs = now - followStartedAt;
-        if (
-          !api.aborted &&
-          followRes &&
-          (followRes.reason === 'no_path' ||
-            followRes.reason === 'obstacle_in_path' ||
-            followRes.reason === 'step_timeout')
-        ) {
-          let doorTry = { opened: false, ironBlocked: false };
-          if (allowOpenDoors) {
-            doorTry = await tryOpenDoorForFollow(
-              api,
-              failedDoors,
-              now,
-              player.position,
-              vitals?.position ?? null,
-            );
+      if (inBoat) {
+        const isDriver = vitals?.isVehicleDriver !== false;
+        const targetLower = targetName.toLowerCase();
+        if (isDriver && typeof api.actions.steerBoat === 'function') {
+          if (currentDistance > Math.max(distance, 3.2)) {
+            const steerRes = await api.actions.steerBoat({
+              targetName,
+              position: player.position,
+              distance: Math.max(distance, 3.0),
+              timeoutMs: Math.min(10000, remainingMs),
+              autoDismountAtShore: true,
+            });
             if (api.aborted) break;
-          }
-          if (doorTry.opened) {
-            fastContinue = true;
-          } else if (doorTry.ironBlocked) {
-            if (now - lastIronDoorLogAt >= 15_000) {
-              lastIronDoorLogAt = now;
-              api.log('前方挡路门为铁门（需红石控制），无法手动推开');
+            if (
+              !isOk(steerRes) &&
+              steerRes?.reason === 'boat_blocked_by_shore' &&
+              currentDistance > distance + 2 &&
+              typeof api.actions.dismountVehicle === 'function'
+            ) {
+              await api.actions.dismountVehicle({});
+              if (api.aborted) break;
             }
-          } else if (
-            typeof api.actions.escapePit === 'function' &&
-            now - lastEscapeAt >= 15_000 &&
-            currentDistance <= 24
-          ) {
-            lastEscapeAt = now;
-            await api.actions.escapePit({
-              targetPosition: player.position,
-              maxPillars: 3,
-              allowHarvest: true,
+            fastContinue = true;
+          } else {
+            await api.actions.lookAt({
+              position: player.position,
+              handle: player.handle ?? null,
             });
           }
-        } else if (
-          followRes &&
-          followRes.outcome !== 'success' &&
-          followRes.reason !== 'no_path' &&
-          (followElapsedMs >= 1000 ||
-            String(followRes.reason || '').startsWith('跟随超时'))
-        ) {
-          fastContinue = true;
+        } else {
+          const sameBoatWithTarget =
+            (Array.isArray(vitals?.vehiclePassengers) &&
+              vitals.vehiclePassengers.some((n) => String(n || '').toLowerCase() === targetLower)) ||
+            String(vitals?.vehicleDriverName || '').toLowerCase() === targetLower;
+          if (sameBoatWithTarget) {
+            passengerStallSince = 0;
+            lastBoatPos = vitals?.position ?? null;
+            await api.actions.lookAt({
+              position: player.position,
+              handle: player.handle ?? null,
+            });
+          } else {
+            const nowP = Date.now();
+            const curPos = vitals?.position ?? null;
+            if (lastBoatPos && curPos && dist3(lastBoatPos, curPos) >= 0.5) {
+              lastBoatPos = { ...curPos };
+              passengerStallSince = 0;
+            } else {
+              if (!lastBoatPos && curPos) lastBoatPos = { ...curPos };
+              if (passengerStallSince === 0) passengerStallSince = nowP;
+            }
+            if (
+              currentDistance > Math.max(distance + 4, 10) &&
+              passengerStallSince > 0 &&
+              nowP - passengerStallSince >= 6000 &&
+              typeof api.actions.dismountVehicle === 'function'
+            ) {
+              await api.actions.dismountVehicle({});
+              if (api.aborted) break;
+              passengerStallSince = 0;
+              fastContinue = true;
+            } else {
+              await api.actions.lookAt({
+                position: player.position,
+                handle: player.handle ?? null,
+              });
+            }
+          }
         }
       } else {
-        await api.actions.lookAt({
-          position: player.position,
-          handle: player.handle ?? null,
-        });
+        passengerStallSince = 0;
+        lastBoatPos = null;
+        const indoorFollowDist = Math.min(distance, 2.0);
+        const outsideWhilePlayerInside =
+          player.sheltered === true &&
+          vitals?.sheltered === false &&
+          currentDistance > indoorFollowDist;
+        const separatedInterior =
+          (params?.requireLineOfSight === true && player.lineOfSight === false) ||
+          outsideWhilePlayerInside;
+        const shouldFollow = currentDistance > distance || separatedInterior;
+        if (shouldFollow) {
+          const followStartedAt = Date.now();
+          const followDistance = distance;
+          const followRes = await api.actions.follow({
+            targetName,
+            handle: player.handle ?? null,
+            position: player.position,
+            distance: followDistance,
+            verticalTolerance: Number.isFinite(Number(params?.verticalTolerance))
+              ? Number(params.verticalTolerance)
+              : 2.0,
+            ...(params?.requireLineOfSight === true ? { requireLineOfSight: true } : {}),
+            timeoutMs: Math.min(currentDistance > 24 ? 12000 : 8000, remainingMs),
+          });
+          const now = Date.now();
+          const followElapsedMs = now - followStartedAt;
+          if (
+            !api.aborted &&
+            followRes &&
+            (followRes.reason === 'no_path' ||
+              followRes.reason === 'obstacle_in_path' ||
+              followRes.reason === 'step_timeout')
+          ) {
+            let doorTry = { opened: false, ironBlocked: false };
+            if (allowOpenDoors) {
+              doorTry = await tryOpenDoorForFollow(
+                api,
+                failedDoors,
+                now,
+                player.position,
+                vitals?.position ?? null,
+              );
+              if (api.aborted) break;
+            }
+            if (doorTry.opened) {
+              fastContinue = true;
+            } else if (doorTry.ironBlocked) {
+              if (now - lastIronDoorLogAt >= 15_000) {
+                lastIronDoorLogAt = now;
+                api.log('前方挡路门为铁门（需红石控制），无法手动推开');
+              }
+            } else if (
+              typeof api.actions.escapePit === 'function' &&
+              now - lastEscapeAt >= 15_000 &&
+              currentDistance <= 24
+            ) {
+              lastEscapeAt = now;
+              await api.actions.escapePit({
+                targetPosition: player.position,
+                maxPillars: 3,
+                allowHarvest: true,
+              });
+            }
+          } else if (
+            followRes &&
+            followRes.outcome !== 'success' &&
+            followRes.reason !== 'no_path' &&
+            (followElapsedMs >= 1000 ||
+              String(followRes.reason || '').startsWith('跟随超时'))
+          ) {
+            fastContinue = true;
+          }
+        } else {
+          await api.actions.lookAt({
+            position: player.position,
+            handle: player.handle ?? null,
+          });
+        }
       }
 
       iterations += 1;

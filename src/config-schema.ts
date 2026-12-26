@@ -65,6 +65,10 @@ export interface McPluginJsonConfig {
   readonly deathRecovery?: McDeathRecoveryPolicy;
   /** 后台建筑蓝图设计的思考强度（默认 `'max'`；设为 `'inherit'` 跟随伙伴主思考强度）。 */
   readonly blueprintReasoningEffort?: McBlueprintReasoningEffort;
+  /** 可选：将后台建筑蓝图设计外包给 Wisp 外部 CLI/ACP 代理的配置 ID（留空则默认使用伙伴自身 API）。 */
+  readonly blueprintAcpProfile?: string;
+  /** 可选：外部 ACP 代理不可用、超时或未完成提交时，是否自动回退到伙伴自身 API（默认 `true`）。 */
+  readonly blueprintAcpFallbackToBuiltin?: boolean;
   /** 可选：双轨视觉系统配置（真实 3D WebGL 渲染 + OpenCV WASM 景深快速识别）。 */
   readonly vision?: McVisionConfig;
 }
@@ -121,6 +125,8 @@ export interface ResolvedMcPluginConfig {
   readonly appearanceMinIntervalMs: number;
   readonly deathRecovery: McDeathRecoveryPolicy;
   readonly blueprintReasoningEffort: McBlueprintReasoningEffort;
+  readonly blueprintAcpProfile: string;
+  readonly blueprintAcpFallbackToBuiltin: boolean;
   readonly deathRespawnTimeoutMs: number;
   readonly emoteMinIntervalMs: number;
   readonly vision: McVisionConfig & { readonly enabled: boolean };
@@ -144,6 +150,8 @@ export const DEFAULT_NO_SAFE_FOOD_COOLDOWN_MS = 240_000;
 export const DEFAULT_APPEARANCE_MIN_INTERVAL_MS = 1_500;
 export const DEFAULT_DEATH_RECOVERY: McDeathRecoveryPolicy = 'respawn';
 export const DEFAULT_BLUEPRINT_REASONING_EFFORT: McBlueprintReasoningEffort = 'max';
+export const DEFAULT_BLUEPRINT_ACP_PROFILE = '';
+export const DEFAULT_BLUEPRINT_ACP_FALLBACK_TO_BUILTIN = true;
 export const DEFAULT_DEATH_RESPAWN_TIMEOUT_MS = 15_000;
 export const DEFAULT_EMOTE_MIN_INTERVAL_MS = 1_000;
 
@@ -214,6 +222,21 @@ export const MC_PLUGIN_CONFIG_SCHEMA: JsonSchema = {
         '建筑蓝图后台设计的思考强度：max 最高（默认）、inherit 跟随伙伴档案主设置，或显式指定 none / low / medium / high / max',
       enum: ['inherit', 'none', 'low', 'medium', 'high', 'max'],
       default: DEFAULT_BLUEPRINT_REASONING_EFFORT,
+    },
+    blueprintAcpProfile: {
+      type: 'string',
+      title: '蓝图设计外部 CLI 代理（ACP）',
+      description:
+        '可选：从「服务商 → 外部 CLI 代理（ACP）」中已启用的代理（如 AGY）接管建筑蓝图后台设计；留空或未启用时默认使用伙伴自身 API。',
+      format: 'acp-profile',
+      maxLength: 64,
+      default: DEFAULT_BLUEPRINT_ACP_PROFILE,
+    },
+    blueprintAcpFallbackToBuiltin: {
+      type: 'boolean',
+      title: '外部 ACP 失败时自动回退',
+      description: '外部 CLI 代理不可用、超时或未提交合法蓝图时，自动回退到伙伴自身 API 完成设计（默认开启）',
+      default: DEFAULT_BLUEPRINT_ACP_FALLBACK_TO_BUILTIN,
     },
     vision: {
       type: 'object',
@@ -658,6 +681,14 @@ export function resolveMcPluginConfig(raw?: McPluginConfig): ResolvedMcPluginCon
     ),
     deathRecovery: resolveDeathRecovery(raw?.deathRecovery),
     blueprintReasoningEffort: resolveBlueprintReasoningEffort(raw?.blueprintReasoningEffort),
+    blueprintAcpProfile:
+      typeof raw?.blueprintAcpProfile === 'string'
+        ? raw.blueprintAcpProfile.trim().slice(0, 64)
+        : DEFAULT_BLUEPRINT_ACP_PROFILE,
+    blueprintAcpFallbackToBuiltin:
+      typeof raw?.blueprintAcpFallbackToBuiltin === 'boolean'
+        ? raw.blueprintAcpFallbackToBuiltin
+        : DEFAULT_BLUEPRINT_ACP_FALLBACK_TO_BUILTIN,
     deathRespawnTimeoutMs: clampInt(
       raw?.deathRespawnTimeoutMs,
       DEFAULT_DEATH_RESPAWN_TIMEOUT_MS,

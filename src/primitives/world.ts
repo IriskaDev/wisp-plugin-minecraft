@@ -338,6 +338,13 @@ export interface McBotLike {
   /** 只读饱食度。 */
   readonly food?: number | null;
 
+  /** 只读经验等级与进度（mineflayer 玩家经验状态）。 */
+  readonly experience?: {
+    readonly level?: number;
+    readonly points?: number;
+    readonly progress?: number;
+  } | null;
+
   /** 只读世界时钟（`timeOfDay: 0..23999`）。 */
   readonly time?: {
     readonly timeOfDay?: number;
@@ -354,9 +361,12 @@ export interface McBotLike {
   /** 来自 prismarine/minecraft-data 的只读注册表。 */
   readonly registry?: McRegistryView;
 
-  /** 底层发包通道（用于窗口中止防护拦截过期 clickWindow/block_place）。 */
+  /** 底层发包通道（用于窗口中止防护拦截过期 clickWindow/block_place 及铁砧改名监听）。 */
   readonly _client?: {
     write?(name: string, params: Record<string, unknown>): unknown;
+    on?(eventName: string, listener: (...args: unknown[]) => void): unknown;
+    off?(eventName: string, listener: (...args: unknown[]) => void): unknown;
+    removeListener?(eventName: string, listener: (...args: unknown[]) => void): unknown;
   };
 
   /** 当前打开的容器/工作台窗口引用。 */
@@ -396,6 +406,9 @@ export interface McBotLike {
 
   /** 打开熔炉 / 高炉 / 烟熏炉窗口（mineflayer 4.x 原生方法）。 */
   openFurnace?(furnaceBlock: unknown): Promise<McFurnaceWindowLike>;
+
+  /** 打开铁砧窗口（mineflayer 4.x 原生方法）。 */
+  openAnvil?(anvilBlock: unknown): Promise<McWindowLike>;
 
   /** 打开任意可开窗方块。 */
   openBlock?(block: unknown, direction?: Vec3Like, cursorPos?: Vec3Like): Promise<McWindowLike>;
@@ -502,6 +515,7 @@ export interface McBotLike {
   /** 游戏维度与模式信息。 */
   readonly game?: {
     readonly dimension?: string | null;
+    readonly gameMode?: string | null;
   } | null;
 
   /** 取消装备/等待指定游戏 tick 数（真实方法名 `waitForTicks`）。 */

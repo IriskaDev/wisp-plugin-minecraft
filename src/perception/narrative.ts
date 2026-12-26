@@ -939,6 +939,7 @@ const BEHAVIOR_LABEL_CN: Readonly<Record<string, string>> = {
   sleep_in_bed: '寻床入睡',
   store_or_fetch_chest: '存取箱子',
   smelt_item: '熔炉烧炼',
+  use_anvil: '使用铁砧',
   eat_food: '进食补充',
   build_temp_shelter: '搭建临时庇护所',
   place_blocks: '批量放置方块',
@@ -1232,7 +1233,16 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   till_failed: '开垦耕地时没能成功',
   use_item_on_block_unavailable: '当前环境暂不支持对方块使用物品',
   interact_entity_unavailable: '当前环境暂不支持对生物实体右键交互',
-  nametag_not_renamed: '这块命名牌还没有在铁砧上刻字，必须先在铁砧消耗 1 级经验改名后再对着生物使用',
+  nametag_not_renamed: '这块命名牌还没有在铁砧上刻字，请先调用 use_anvil({ mode: "rename", itemName: "name_tag", newName: "想要的名字" }) 消耗 1 级经验改名后再对着生物使用',
+  not_an_anvil: '目标方块不是铁砧',
+  no_anvil_found: '附近没找到可用铁砧（需先合成或放置铁砧）',
+  insufficient_xp: '当前经验等级不足以完成这次铁砧操作',
+  anvil_too_expensive: '铁砧提示“过于昂贵”，无法直接操作',
+  anvil_output_empty: '铁砧没有生成有效成品，请检查物品组合或目标名称',
+  missing_new_name: '铁砧改名需要提供目标名称 newName',
+  missing_second_item: '铁砧合并/修复需要提供右格材料 secondItem',
+  second_item_not_in_inventory: '背包里没有铁砧右格所需的材料或副物品',
+  anvil_name_too_long: '铁砧自定义名称超过 50 字符上限',
   cannot_interact_player: '禁止对真人玩家使用生物交互（递物用 drop_to_player，贴贴用 snuggle_player）',
   entity_too_far: '目标生物距离太远，手够不到',
   entity_not_found: '附近没有找到目标生物',
@@ -2214,6 +2224,8 @@ export function formatMcSurvivalReadinessSummary(input: {
   readonly enclosedSheltered?: boolean | null;
   readonly indoorStatus?: IndoorStatusDiagnosis | null;
   readonly dimension?: string | null;
+  readonly isRaining?: boolean;
+  readonly thunderState?: number;
   readonly ownerInCombat?: boolean;
   readonly ownerName?: string | null;
 }): string {
@@ -2326,6 +2338,27 @@ export function formatMcSurvivalReadinessSummary(input: {
     }
     if (skyCue !== null) {
       exposurePart = `${exposurePart}，${skyCue}`;
+    }
+  }
+  if (
+    dim !== 'nether' &&
+    dim !== 'the_nether' &&
+    dim !== 'end' &&
+    dim !== 'the_end' &&
+    exposurePart !== '' &&
+    normalizedTod !== null
+  ) {
+    const thunder =
+      input.isRaining === true &&
+      typeof input.thunderState === 'number' &&
+      input.thunderState > 0;
+    const sleepStart = input.isRaining === true ? 12_010 : 12_541;
+    if (thunder) {
+      exposurePart = `${exposurePart}（雷暴天，现可入睡）`;
+    } else if (normalizedTod >= 12_000 && normalizedTod < sleepStart) {
+      exposurePart = `${exposurePart}（暂未到入睡时段）`;
+    } else if (normalizedTod >= sleepStart && normalizedTod < 13_000) {
+      exposurePart = `${exposurePart}（现可入睡）`;
     }
   }
 
@@ -3086,9 +3119,21 @@ export class McNarrativeTracker {
           } else if (reason === 'explosive_bed_dimension') {
             text = '非主世界或未知维度不能睡觉，会直接炸床的！';
           } else if (reason === 'not_night_or_thunderstorm') {
-            text = '现在既不是夜晚也不是雷暴，暂时还睡不了觉。';
+            const rawDetail = typeof out['detail'] === 'string' ? out['detail'].trim() : '';
+            text =
+              rawDetail !== ''
+                ? rawDetail.endsWith('。') || rawDetail.endsWith('！') || rawDetail.endsWith('～')
+                  ? rawDetail
+                  : `${rawDetail}。`
+                : '现在既不是夜晚也不是雷暴，暂时还睡不了觉。';
           } else if (reason === 'monsters_nearby') {
-            text = '附近还有敌对怪物在徘徊，现在没法安心入睡。';
+            const rawDetail = typeof out['detail'] === 'string' ? out['detail'].trim() : '';
+            text =
+              rawDetail !== ''
+                ? rawDetail.endsWith('。') || rawDetail.endsWith('！') || rawDetail.endsWith('～')
+                  ? rawDetail
+                  : `${rawDetail}。`
+                : '附近还有敌对怪物在徘徊，现在没法安心入睡。';
           } else if (reason === 'bed_occupied') {
             text = '附近的床铺已经被占用了，没法躺进去。';
           } else if (reason === 'bed_too_far') {

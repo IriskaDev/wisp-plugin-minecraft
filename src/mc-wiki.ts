@@ -276,7 +276,7 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     summary: '8 块木板围一圈在工作台合出箱子；store_or_fetch_chest 支持查看、存物与从箱内取物资（严禁破坏玩家容器）。',
     content: [
       '配方：任意木板 ×8 -> 箱子 ×1（3×3 工作台）。',
-      '行动规则：用 store_or_fetch_chest 可查看、存物或从玩家/自放的箱子与木桶拿东西（批量存箱会默认保留工具、武器、盾牌与安全食物）。禁止挖掘非自身放置的箱子或木桶！',
+      '行动规则：用 store_or_fetch_chest 可查看、存物或从玩家/自放的箱子与木桶拿东西（批量存箱默认保留工具、武器、盾牌与安全食物；mode:"store" 不指定坐标时会自动优先放入已有同类物品或贴有对应告示牌的箱子；mode:"organize" 会扫描附近多个箱子多趟跨箱归类、合并零散堆叠并逐箱排整齐，仅借用空背包格中转、绝不存走随身装备与原背包物品）。禁止挖掘非自身放置的箱子或木桶！',
     ].join('\n'),
     aliases: ['箱子', '木桶', '存东西', '取东西', '仓库', 'chest', 'barrel', 'store_or_fetch_chest'],
     relatedSections: ['safety_guardrails', 'collaboration_navigation_and_sleep'],
@@ -311,7 +311,7 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     content: [
       '1. 背包 2×2 免费二合一（无工作台/无铁砧）：任意两把同材质、同种类的无附魔受损工具（如两把快坏的铁镐）可直接合并为一把，耐久为两者剩余耐久之和再加最大耐久 5%，省出背包格且零额外消耗。调用 craft_item({ mode: "repair", itemName? }) 即可；严禁对附魔工具使用 2×2 合并（会洗掉全部附魔）。',
       '2. 砂轮 (grindstone)：2 木棍 + 1 石台阶 + 2 木板，可合并物品并洗去普通附魔返还经验。',
-      '3. 铁砧 (anvil)：3 块铁块 + 4 铁锭（共 31 铁锭），可修复带附魔工具/护甲或叠加附魔书；无附魔普通工具不值得专门造铁砧修复。',
+      '3. 铁砧 (anvil)：3 块铁块 + 4 铁锭（共 31 铁锭），可修复带附魔工具/护甲、叠加附魔书或刻字改名；调用 use_anvil({ mode: "combine", itemName, secondItem, newName? }) 即可。无附魔普通工具不值得专门造铁砧修复。',
     ].join('\n'),
     aliases: ['修工具', '修理', '二合一', '合并', '残血镐', '铁砧', '砂轮', 'anvil', 'grindstone', 'repair'],
     relatedSections: ['survival_tools_and_crafting'],
@@ -344,10 +344,23 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     summary: 'Java 版命名牌直接右键生物不会弹出输入框！必须先在铁砧里消耗 1 级经验改成目标名字，再持改好名的命名牌对生物右键（调 interact_entity）。',
     content: [
       '重要规则（Java 版）：空白命名牌对着生物右键不会弹任何输入框，对着已驯服的狼/猫用还会误变成切换坐下/站起。',
-      '正确步骤：① 准备铁砧（3 铁块 + 4 铁锭，共 31 铁锭）和至少 1 级经验；② 把命名牌放进铁砧左格，把名称改成想要的名字并取出；③ 拿改好名的命名牌对生物右键使用（或调 interact_entity({ species/handle, itemName: "name_tag" })）。',
+      '正确步骤：① 准备铁砧（3 铁块 + 4 铁锭，共 31 铁锭）和至少 1 级经验；② 调用 use_anvil({ mode: "rename", itemName: "name_tag", newName: "想要的名字" })（默认只拆 1 张命名牌刻字，不会浪费整组）；③ 拿改好名的命名牌调 interact_entity({ species/handle, itemName: "name_tag" })（会自动优先挑选已刻字的命名牌）。',
     ].join('\n'),
     aliases: ['命名牌', 'name_tag', 'name tag', '刻字', '改名', '起名', '命名', '给狼改名', '给宠物改名', '铁砧改名'],
     relatedSections: ['survival_tools_and_crafting', 'free_play'],
+  },
+  {
+    id: 'boat_rowing_and_seats',
+    title: '小船合成、主副驾座位与划船（ride_vehicle）',
+    summary: '5 块同种木板可合 1 条小船；双人船先上者为主驾负责掌舵划船，后上者为副驾乘船随行。主驾位可直接调 follow_player / goto_position / ride_vehicle({ mode: "row" }) 划船。',
+    content: [
+      '小船操作规则（Java 1.21.1）：',
+      '- 放船/上船/下船：调 ride_vehicle({ mode: "auto" | "place_and_board" | "board" | "dismount" })；',
+      '- 主驾与副驾：双人船最多坐 2 名玩家/实体，第一个上船的是主驾（passengers[0]）才能控制船向和划桨，第二个上船的是副驾只能随船同行；',
+      '- 划船前进：身处主驾位时，直接调 follow_player、goto_position 或 ride_vehicle({ mode: "row", direction/position/targetName, autoDismountAtShore: true }) 即可真实划船并挥桨（靠岸或遇陆地可自动下船）。',
+    ].join('\n'),
+    aliases: ['小船', '划船', '船', '木筏', '主驾', '副驾', '乘船', '上船', '下船', 'boat', 'row', 'ride_vehicle'],
+    relatedSections: ['collaboration_navigation_and_sleep', 'free_play'],
   },
   {
     id: 'pet_taming_and_entity_interact',

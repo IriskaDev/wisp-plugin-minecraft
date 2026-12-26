@@ -261,6 +261,9 @@ function makeFakeAutonomyBot(username, options = {}) {
     async attack() {},
     async equip(item, dest) {
       equippedHistory.push({ name: item?.name ?? null, dest });
+      if (dest === 'hand' && item) {
+        bot.heldItem = item;
+      }
     },
     ...(options.disableConsume
       ? {}
@@ -940,7 +943,15 @@ try {
       perceptionIntervalMs: 0,
       reflexIntervalMs: 0,
       botFactory: async (cfg) => {
-        const b = makeFakeAutonomyBot(cfg.username, { placedBlockName: 'chest', steveX: 0, steveZ: 0 });
+        const b = makeFakeAutonomyBot(cfg.username, {
+          placedBlockName: 'chest',
+          steveX: 0,
+          steveZ: 0,
+          items: [
+            { name: 'iron_pickaxe', count: 1 },
+            { name: 'chest', count: 2 },
+          ],
+        });
         bots.set(cfg.username, b);
         return b;
       },
@@ -976,7 +987,7 @@ try {
         const farMove = await api.actions.moveNear({ position: { x: 35, y: 64, z: 0 }, distance: 1.5 });
         const farDig = await api.actions.dig({ position: { x: 25, y: 64, z: 0 }, blockName: 'stone' });
         const farPlace = await api.actions.place({ position: { x: 35, y: 64, z: 0 }, itemName: 'iron_pickaxe' });
-        const nearPlace = await api.actions.place({ position: { x: 1, y: 64, z: 1 } });
+        const nearPlace = await api.actions.place({ position: { x: 1, y: 64, z: 1 }, itemName: 'chest' });
         const digSelfPlaced = await api.actions.dig({ position: { x: 1, y: 64, z: 1 }, blockName: 'chest' });
         return { digChest, strMove, strFollow, farFollowEnt, farMove, farDig, farPlace, nearPlace, digSelfPlaced };
       }

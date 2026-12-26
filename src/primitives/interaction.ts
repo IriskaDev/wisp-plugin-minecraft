@@ -11,6 +11,7 @@
 
 import { Vec3 } from 'vec3';
 import { classifyMcEntity, syncBotQuickBarSlotToServer } from '../connection/bot-session.js';
+import { formatMcReadableName, resolveMcReadableItemId } from '../perception/narrative.js';
 import { appendIgnoreDangerHint } from '../runtime/supervisor.js';
 import {
   lookAtWithTimeoutGuard,
@@ -287,7 +288,9 @@ export function dropItem(
       input !== null && typeof input === 'object' && !Array.isArray(input)
         ? (input as Record<string, Json>)
         : {};
-    const rawName = typeof p['itemName'] === 'string' ? normalizeName(p['itemName']) : '';
+    const rawInput = typeof p['itemName'] === 'string' ? p['itemName'].trim() : '';
+    const resolvedCn = rawInput !== '' ? resolveMcReadableItemId(rawInput) : null;
+    const rawName = normalizeName(resolvedCn ?? rawInput);
     if (rawName === '') {
       return failure('invalid_item_name');
     }
@@ -700,11 +703,27 @@ export function sleepInBed(
           thunderState: typeof bot.thunderState === 'number' ? bot.thunderState : 0,
         })
       ) {
-        return failure('not_night_or_thunderstorm', { timeOfDay });
+        return failure('not_night_or_thunderstorm', {
+          timeOfDay,
+          detail: formatNotNightSleepDetail(timeOfDay, bot.isRaining === true),
+        });
       }
 
-      if (hasNearbyHostileMonster(bot, pos)) {
-        return failure('monsters_nearby', { position: jsonPos(pos) });
+      const blockingMonsters = findNearbySleepBlockingMonsters(bot, pos);
+      if (blockingMonsters.length > 0) {
+        return failure('monsters_nearby', {
+          position: jsonPos(pos),
+          threat: blockingMonsters[0]!.name,
+          blockers: blockingMonsters.map((m) => ({
+            name: m.name,
+            distance: m.distance,
+            dx: m.dx,
+            dy: m.dy,
+            dz: m.dz,
+            position: jsonPos(m.position),
+          })),
+          detail: formatSleepBlockingMonstersDetail(blockingMonsters),
+        });
       }
     }
 
@@ -719,6 +738,43 @@ export function sleepInBed(
       const norm = normalizeSleepError(res.reason);
       if (norm === 'already_sleeping') {
         return success({ alreadySleeping: true, isSleeping: true, position: jsonPos(pos), blockName });
+      }
+      if (norm === 'monsters_nearby') {
+        const blockingMonsters = findNearbySleepBlockingMonsters(bot, pos);
+        if (blockingMonsters.length > 0) {
+          return failure(norm, {
+            position: jsonPos(pos),
+            blockName,
+            threat: blockingMonsters[0]!.name,
+            blockers: blockingMonsters.map((m) => ({
+              name: m.name,
+              distance: m.distance,
+              dx: m.dx,
+              dy: m.dy,
+              dz: m.dz,
+              position: jsonPos(m.position),
+            })),
+            detail: formatSleepBlockingMonstersDetail(blockingMonsters),
+          });
+        }
+        return failure(norm, {
+          position: jsonPos(pos),
+          blockName,
+          detail:
+            '服务端判定床旁有敌对怪物，但客户端当前视野里没找到拦睡敌怪（骷髅马等被动生物不会拦睡，建议检查屋下洞穴/地下空腔或墙外暗处）。',
+        });
+      }
+      if (norm === 'not_night_or_thunderstorm') {
+        const timeOfDay =
+          typeof bot.time?.timeOfDay === 'number' && Number.isFinite(bot.time.timeOfDay)
+            ? bot.time.timeOfDay
+            : null;
+        return failure(norm, {
+          position: jsonPos(pos),
+          blockName,
+          timeOfDay,
+          detail: formatNotNightSleepDetail(timeOfDay, bot.isRaining === true),
+        });
       }
       return failure(norm, { position: jsonPos(pos), blockName });
     }
@@ -802,10 +858,38 @@ const NON_SLEEP_BLOCKING_HOSTILES: ReadonlySet<string> = new Set([
   'hoglin',
 ]);
 
-function hasNearbyHostileMonster(bot: McBotLike, bedPos: BlockPos): boolean {
+interface SleepBlockingMonster {
+  readonly name: string;
+  readonly distance: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly dz: number;
+  readonly position: BlockPos;
+}
+
+function formatCardinalDirCn(dx: number, dz: number): string {
+  const ns = Math.abs(dz) >= 0.75 ? (dz > 0 ? '南' : '北') : '';
+  const ew = Math.abs(dx) >= 0.75 ? (dx > 0 ? '东' : '西') : '';
+  const dir = `${ew}${ns}`;
+  return dir !== '' ? dir : '身旁';
+}
+
+function formatNotNightSleepDetail(timeOfDay: number | null, isRaining: boolean): string {
+  if (typeof timeOfDay === 'number' && Number.isFinite(timeOfDay)) {
+    const tod = ((Math.floor(timeOfDay) % 24_000) + 24_000) % 24_000;
+    const sleepStart = isRaining ? 12_010 : 12_541;
+    if (tod >= 10_500 && tod < sleepStart) {
+      return '现在天还没完全黑，暂未到入睡时段，再稍等一会儿就能躺下了。';
+    }
+  }
+  return '现在还是白天，既不是夜晚也不是雷暴，暂时还睡不了觉。';
+}
+
+function findNearbySleepBlockingMonsters(bot: McBotLike, bedPos: BlockPos): SleepBlockingMonster[] {
   const entities = bot.entities;
-  if (entities === undefined || entities === null) return false;
+  if (entities === undefined || entities === null) return [];
   const selfEntityId = (bot.entity as { id?: number } | null | undefined)?.id;
+  const found: SleepBlockingMonster[] = [];
   for (const raw of Object.values(entities)) {
     if (raw === null || raw === undefined || typeof raw !== 'object') continue;
     const ent = raw as {
@@ -833,16 +917,39 @@ function hasNearbyHostileMonster(bot: McBotLike, bedPos: BlockPos): boolean {
       type: typeof ent.type === 'string' ? ent.type : null,
     });
     if (cls !== 'hostileMob') continue;
-    if (
-      Math.abs(p.x - bedPos.x) <= 8 &&
-      Math.abs(p.z - bedPos.z) <= 8 &&
-      p.y >= bedPos.y - 5 &&
-      p.y <= bedPos.y + 4
-    ) {
-      return true;
+    const dx = p.x - bedPos.x;
+    const dy = p.y - bedPos.y;
+    const dz = p.z - bedPos.z;
+    if (Math.abs(dx) <= 8 && Math.abs(dz) <= 8 && dy >= -5 && dy <= 4) {
+      found.push({
+        name: entName || 'monster',
+        distance: Number(Math.hypot(dx, dy, dz).toFixed(1)),
+        dx: Number(dx.toFixed(1)),
+        dy: Number(dy.toFixed(1)),
+        dz: Number(dz.toFixed(1)),
+        position: { x: Number(p.x.toFixed(1)), y: Number(p.y.toFixed(1)), z: Number(p.z.toFixed(1)) },
+      });
     }
   }
-  return false;
+  found.sort((a, b) => a.distance - b.distance);
+  return found.slice(0, 3);
+}
+
+function formatSleepBlockingMonstersDetail(monsters: readonly SleepBlockingMonster[]): string {
+  const nearest = monsters[0];
+  if (nearest === undefined) {
+    return '附近还有敌对怪物在徘徊，现在没法安心入睡（骷髅马等被动生物不会拦睡，建议检查屋下洞穴或墙外暗处）。';
+  }
+  const mobLabel = formatMcReadableName(nearest.name, 'entity');
+  const dir = formatCardinalDirCn(nearest.dx, nearest.dz);
+  const vert =
+    nearest.dy <= -2
+      ? `下方约 ${Math.abs(Math.round(nearest.dy))} 格（可能在屋下洞穴/地下空腔里）`
+      : nearest.dy >= 2
+        ? `上方约 ${Math.round(nearest.dy)} 格`
+        : '同层';
+  const extraCount = monsters.length > 1 ? `（视野内共 ${monsters.length} 只拦睡敌怪）` : '';
+  return `床${dir}${vert}约 ${nearest.distance} 格处有${mobLabel}在徘徊，没法安心入睡${extraCount}；骷髅马等被动生物不会拦睡。`;
 }
 
 interface CropRuleSpec {
@@ -1817,13 +1924,37 @@ export function readCurrentVehicleInfo(bot: McBotLike | null): {
   readonly vehicleName: string | null;
   readonly position: BlockPos | null;
   readonly passengerNames: readonly string[];
+  readonly isBoat: boolean;
+  readonly isDriver: boolean;
+  readonly driverName: string | null;
+  readonly yaw: number | null;
 } {
   if (bot === null) {
-    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+    return {
+      inVehicle: false,
+      vehicleId: null,
+      vehicleName: null,
+      position: null,
+      passengerNames: [],
+      isBoat: false,
+      isDriver: false,
+      driverName: null,
+      yaw: null,
+    };
   }
   const vehicle = Reflect.get(bot as object, 'vehicle');
   if (vehicle === null || vehicle === undefined || typeof vehicle !== 'object') {
-    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+    return {
+      inVehicle: false,
+      vehicleId: null,
+      vehicleName: null,
+      position: null,
+      passengerNames: [],
+      isBoat: false,
+      isDriver: false,
+      driverName: null,
+      yaw: null,
+    };
   }
   const vehId = readVehEntityId(vehicle);
   const vehPos = readVehEntityPos(vehicle);
@@ -1848,36 +1979,80 @@ export function readCurrentVehicleInfo(bot: McBotLike | null): {
     !Object.hasOwn(entities, String(vehId))
   ) {
     clearStaleVehicle();
-    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+    return {
+      inVehicle: false,
+      vehicleId: null,
+      vehicleName: null,
+      position: null,
+      passengerNames: [],
+      isBoat: false,
+      isDriver: false,
+      driverName: null,
+      yaw: null,
+    };
   }
   // 校验 2：物理上不可能坐在距离自身超过 4.2 格的船里，清理滞留的假在船状态
   if (selfPos !== undefined && vehPos !== null && distanceTo(selfPos, vehPos) > 4.2) {
     clearStaleVehicle();
-    return { inVehicle: false, vehicleId: null, vehicleName: null, position: null, passengerNames: [] };
+    return {
+      inVehicle: false,
+      vehicleId: null,
+      vehicleName: null,
+      position: null,
+      passengerNames: [],
+      isBoat: false,
+      isDriver: false,
+      driverName: null,
+      yaw: null,
+    };
   }
   const selfId = readVehEntityId(bot.entity);
-  const passengers = readVehPassengers(vehicle)
+  const rawSelfUsername = bot.entity ? Reflect.get(bot.entity as object, 'username') : undefined;
+  const selfName = typeof rawSelfUsername === 'string' ? rawSelfUsername.trim() : '';
+  const livePassengers = readVehPassengers(vehicle).filter((p) => {
+    if (
+      p.id !== null &&
+      entities !== null &&
+      entities !== undefined &&
+      Object.keys(entities).length > 0 &&
+      !Object.hasOwn(entities, String(p.id))
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const firstPassenger = livePassengers[0] ?? null;
+  const isDriver =
+    firstPassenger === null ||
+    (selfId !== null && firstPassenger.id !== null && firstPassenger.id === selfId) ||
+    (selfName !== '' && firstPassenger.name !== '' && firstPassenger.name.toLowerCase() === selfName.toLowerCase());
+  const driverName =
+    firstPassenger !== null && firstPassenger.name !== ''
+      ? firstPassenger.name
+      : isDriver && selfName !== ''
+        ? selfName
+        : null;
+  const passengers = livePassengers
     .filter((p) => {
-      if (p.id !== null && p.id === selfId) return false;
-      if (
-        p.id !== null &&
-        entities !== null &&
-        entities !== undefined &&
-        Object.keys(entities).length > 0 &&
-        !Object.hasOwn(entities, String(p.id))
-      ) {
-        return false;
-      }
+      if (p.id !== null && selfId !== null && p.id === selfId) return false;
+      if (selfId === null && selfName !== '' && p.name.toLowerCase() === selfName.toLowerCase()) return false;
       return true;
     })
     .map((p) => p.name)
     .filter((n) => n !== '');
+  const vehicleName = readVehEntityName(vehicle) || 'vehicle';
+  const rawYaw = Reflect.get(vehicle, 'yaw');
+  const yaw = typeof rawYaw === 'number' && Number.isFinite(rawYaw) ? rawYaw : null;
   return {
     inVehicle: true,
     vehicleId: vehId,
-    vehicleName: readVehEntityName(vehicle) || 'vehicle',
+    vehicleName,
     position: vehPos,
     passengerNames: passengers,
+    isBoat: isBoatItemName(vehicleName),
+    isDriver,
+    driverName,
+    yaw,
   };
 }
 
@@ -2141,6 +2316,8 @@ export function mountVehicle(bot: McBotLike) {
           vehicleName: currentVeh.vehicleName ?? 'vehicle',
           ...(currentVeh.position !== null ? { position: jsonPos(currentVeh.position) } : {}),
           ridingWith: [...currentVeh.passengerNames],
+          isDriver: currentVeh.isDriver,
+          ...(currentVeh.driverName !== null ? { driverName: currentVeh.driverName } : {}),
         });
       }
       // 当前坐在空船/另一艘船上，但指定要与 preferPlayerName 同乘，先下船再登目标船
@@ -2241,6 +2418,8 @@ export function mountVehicle(bot: McBotLike) {
           vehicleName: nowVeh.vehicleName ?? chosen.name,
           position: jsonPos(nowVeh.position ?? chosen.pos),
           ridingWith: [...(nowVeh.passengerNames.length > 0 ? nowVeh.passengerNames : chosen.passengerNames)],
+          isDriver: nowVeh.isDriver,
+          ...(nowVeh.driverName !== null ? { driverName: nowVeh.driverName } : {}),
         });
       }
       await waitAbortable(80, ctx.signal);
@@ -2313,6 +2492,611 @@ export function dismountVehicle(bot: McBotLike) {
   };
 }
 
+const BOAT_DEG2RAD = Math.PI / 180;
+const BOAT_HALF_WIDTH = 0.68;
+const BOAT_WATER_PASSTHROUGH_BLOCKS: ReadonlySet<string> = new Set([
+  'air',
+  'cave_air',
+  'void_air',
+  'water',
+  'flowing_water',
+  'bubble_column',
+  'kelp',
+  'kelp_plant',
+  'seagrass',
+  'tall_seagrass',
+  'lily_pad',
+]);
+const BOAT_ICE_BLOCKS: ReadonlySet<string> = new Set([
+  'ice',
+  'packed_ice',
+  'blue_ice',
+  'frosted_ice',
+]);
+
+function boatWrapDegrees(deg: number): number {
+  let d = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (d <= -180) d += 360;
+  return d;
+}
+
+function boatToNotchianYawDeg(rad: number): number {
+  return boatWrapDegrees(((Math.PI - rad) * 180) / Math.PI);
+}
+
+function boatFromNotchianYawRad(deg: number): number {
+  const TWO_PI = Math.PI * 2;
+  return (((Math.PI - deg * BOAT_DEG2RAD) % TWO_PI) + TWO_PI) % TWO_PI;
+}
+
+function readBlockSafeAt(bot: McBotLike, x: number, y: number, z: number): McBlockView | null {
+  if (typeof bot.blockAt !== 'function') return null;
+  try {
+    return bot.blockAt(toVec3(bot, { x, y, z }));
+  } catch {
+    return null;
+  }
+}
+
+function isBoatWaterBlock(blk: McBlockView | null): boolean {
+  if (blk === null) return false;
+  const n = normalizeName(blk.name);
+  return n === 'water' || n === 'flowing_water' || n === 'bubble_column';
+}
+
+function isBoatSolidObstacle(blk: McBlockView | null): boolean {
+  if (blk === null) return false;
+  const n = normalizeName(blk.name);
+  if (n === '' || BOAT_WATER_PASSTHROUGH_BLOCKS.has(n)) return false;
+  if (blk.boundingBox === 'empty') return false;
+  return true;
+}
+
+function hasBoatCollisionAt(bot: McBotLike, x: number, y: number, z: number): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const minX = Math.floor(x - BOAT_HALF_WIDTH);
+  const maxX = Math.floor(x + BOAT_HALF_WIDTH);
+  const minZ = Math.floor(z - BOAT_HALF_WIDTH);
+  const maxZ = Math.floor(z + BOAT_HALF_WIDTH);
+  const minY = Math.floor(y + 0.08);
+  const maxY = Math.floor(y + 0.55);
+  for (let by = minY; by <= maxY; by += 1) {
+    for (let bx = minX; bx <= maxX; bx += 1) {
+      for (let bz = minZ; bz <= maxZ; bz += 1) {
+        if (isBoatSolidObstacle(readBlockSafeAt(bot, bx, by, bz))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function sampleBoatMedium(
+  bot: McBotLike,
+  x: number,
+  y: number,
+  z: number,
+): { readonly kind: 'water' | 'ice' | 'land'; readonly invFriction: number; readonly targetY: number } {
+  if (typeof bot.blockAt !== 'function') {
+    return { kind: 'water', invFriction: 0.9, targetY: y };
+  }
+  const minX = Math.floor(x - BOAT_HALF_WIDTH);
+  const maxX = Math.floor(x + BOAT_HALF_WIDTH);
+  const minZ = Math.floor(z - BOAT_HALF_WIDTH);
+  const maxZ = Math.floor(z + BOAT_HALF_WIDTH);
+  const checkYs = [Math.floor(y), Math.floor(y - 0.5)];
+  let maxWaterY: number | null = null;
+  let foundIce = false;
+  let foundGroundTopY: number | null = null;
+  for (let bx = minX; bx <= maxX; bx += 1) {
+    for (let bz = minZ; bz <= maxZ; bz += 1) {
+      for (const cy of checkYs) {
+        const blk = readBlockSafeAt(bot, bx, cy, bz);
+        if (blk === null) continue;
+        if (isBoatWaterBlock(blk)) {
+          if (maxWaterY === null || cy > maxWaterY) maxWaterY = cy;
+        } else if (BOAT_ICE_BLOCKS.has(normalizeName(blk.name))) {
+          foundIce = true;
+          const topY = cy + 1;
+          if (foundGroundTopY === null || topY > foundGroundTopY) foundGroundTopY = topY;
+        } else if (isBoatSolidObstacle(blk)) {
+          const topY = cy + 1;
+          if (foundGroundTopY === null || topY > foundGroundTopY) foundGroundTopY = topY;
+        }
+      }
+    }
+  }
+  if (maxWaterY !== null) {
+    // Vanilla MC 1.21.1 water surface height (~8/9) minus boat submerged offset
+    return { kind: 'water', invFriction: 0.9, targetY: maxWaterY + 0.4274 };
+  }
+  if (foundIce && foundGroundTopY !== null) {
+    return { kind: 'ice', invFriction: 0.98, targetY: foundGroundTopY };
+  }
+  if (foundGroundTopY !== null) {
+    return { kind: 'land', invFriction: 0.45, targetY: foundGroundTopY };
+  }
+  return { kind: 'land', invFriction: 0.45, targetY: y };
+}
+
+function chooseBoatHeadingDeg(
+  bot: McBotLike,
+  x: number,
+  y: number,
+  z: number,
+  desiredYawDeg: number,
+): number {
+  if (typeof bot.blockAt !== 'function') return desiredYawDeg;
+  const isBlockedAlong = (deg: number): boolean => {
+    const rad = deg * BOAT_DEG2RAD;
+    const fx = -Math.sin(rad);
+    const fz = Math.cos(rad);
+    for (const dist of [1.6, 2.6]) {
+      if (hasBoatCollisionAt(bot, x + fx * dist, y, z + fz * dist)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!isBlockedAlong(desiredYawDeg)) return desiredYawDeg;
+  for (const offset of [25, -25, 50, -50]) {
+    const cand = boatWrapDegrees(desiredYawDeg + offset);
+    if (!isBlockedAlong(cand)) return cand;
+  }
+  return desiredYawDeg;
+}
+
+function resolveBoatTargetEntityPos(
+  bot: McBotLike,
+  targetName: string,
+  handle: string,
+  maxDist = 112,
+): BlockPos | null {
+  const entities = bot.entities;
+  const selfPos = bot.entity?.position;
+  if (!entities) return null;
+  const selfId = readVehEntityId(bot.entity);
+  const within = (pos: BlockPos | null): boolean => {
+    if (pos === null) return false;
+    if (!selfPos) return true;
+    return distanceTo(selfPos, pos) <= maxDist;
+  };
+  if (handle !== '' && Object.hasOwn(entities, handle)) {
+    const ent = entities[handle];
+    const eid = readVehEntityId(ent);
+    if (eid !== null && eid !== selfId) {
+      const pos = readVehEntityPos(ent);
+      if (within(pos)) return pos;
+    }
+  }
+  if (targetName !== '') {
+    const needle = targetName.trim().toLowerCase();
+    for (const ent of Object.values(entities)) {
+      if (!ent || typeof ent !== 'object') continue;
+      const eid = readVehEntityId(ent);
+      if (eid === null || eid === selfId) continue;
+      const uname = Reflect.get(ent, 'username');
+      const dname = Reflect.get(ent, 'displayName');
+      const name = readVehEntityName(ent);
+      const match =
+        (typeof uname === 'string' && uname.trim().toLowerCase() === needle) ||
+        (typeof dname === 'string' && dname.trim().toLowerCase() === needle) ||
+        name.toLowerCase() === needle;
+      if (match) {
+        const pos = readVehEntityPos(ent);
+        if (within(pos)) return pos;
+      }
+    }
+  }
+  return null;
+}
+
+function setEntityPosAndYaw(ent: unknown, x: number, y: number, z: number, yawRad: number): void {
+  if (ent === null || ent === undefined || typeof ent !== 'object') return;
+  try {
+    const pos = Reflect.get(ent, 'position');
+    if (pos !== null && pos !== undefined && typeof pos === 'object') {
+      const setFn = Reflect.get(pos, 'set');
+      if (typeof setFn === 'function') {
+        (setFn as (nx: number, ny: number, nz: number) => void).call(pos, x, y, z);
+      } else {
+        (pos as Record<string, unknown>)['x'] = x;
+        (pos as Record<string, unknown>)['y'] = y;
+        (pos as Record<string, unknown>)['z'] = z;
+      }
+    } else {
+      (ent as Record<string, unknown>)['position'] = { x, y, z };
+    }
+    (ent as Record<string, unknown>)['yaw'] = yawRad;
+  } catch {
+    /* ignore readonly proxy */
+  }
+}
+
+/**
+ * 原语：`steer-boat`——当角色处于小船/木筏主驾位时，按 MC 1.21.1 物理模拟 20Hz 划船运动并发送 `steer_boat` + `vehicle_move`。
+ */
+export function steerBoat(bot: McBotLike) {
+  return async (args: Json, ctx: PrimitiveContext): Promise<PrimitiveResult> => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason ?? 'interrupted');
+
+    const veh0 = readCurrentVehicleInfo(bot);
+    if (!veh0.inVehicle) {
+      return failure('not_in_vehicle', { detail: '当前未乘坐小船或载具' });
+    }
+    if (!veh0.isBoat) {
+      return failure('not_in_boat', {
+        vehicleName: veh0.vehicleName ?? 'vehicle',
+        detail: '当前乘坐的不是小船，无法划船',
+      });
+    }
+    if (!veh0.isDriver) {
+      return failure('not_vehicle_driver', {
+        vehicleName: veh0.vehicleName ?? 'boat',
+        ...(veh0.driverName !== null ? { driverName: veh0.driverName } : {}),
+        detail: '当前坐在副驾位，只有主驾位可以掌舵划船',
+      });
+    }
+
+    const p: Record<string, Json> =
+      args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? (args as Record<string, Json>)
+        : {};
+    const rawPos = parseBlockPos(p['position'] ?? null);
+    const targetName = typeof p['targetName'] === 'string' ? p['targetName'].trim() : '';
+    const handle = typeof p['handle'] === 'string' ? p['handle'].trim() : '';
+    const rawDir =
+      p['direction'] !== null && typeof p['direction'] === 'object' && !Array.isArray(p['direction'])
+        ? (p['direction'] as Record<string, Json>)
+        : null;
+    const dirDx = rawDir && typeof rawDir['dx'] === 'number' && Number.isFinite(rawDir['dx']) ? rawDir['dx'] : 0;
+    const dirDz = rawDir && typeof rawDir['dz'] === 'number' && Number.isFinite(rawDir['dz']) ? rawDir['dz'] : 0;
+    const hasDirection = Math.hypot(dirDx, dirDz) > 0.01;
+    const distance =
+      typeof p['distance'] === 'number' && Number.isFinite(p['distance'])
+        ? Math.min(12.0, Math.max(1.0, p['distance']))
+        : 3.0;
+    const reqTimeout =
+      typeof p['timeoutMs'] === 'number' && Number.isFinite(p['timeoutMs'])
+        ? p['timeoutMs']
+        : typeof p['durationMs'] === 'number' && Number.isFinite(p['durationMs'])
+          ? p['durationMs']
+          : 10_000;
+    const timeoutMs = Math.min(30_000, Math.max(300, reqTimeout));
+    const continuous = p['continuous'] === true;
+    const autoDismountAtShore = p['autoDismountAtShore'] === true;
+
+    const initialPos = veh0.position ?? bot.entity?.position;
+    if (!initialPos) return invalidated('self_position_unavailable');
+
+    let x = initialPos.x;
+    let y = initialPos.y;
+    let z = initialPos.z;
+    const startX = x;
+    const startZ = z;
+    const rawEntityYaw = bot.entity ? Reflect.get(bot.entity as object, 'yaw') : undefined;
+    let yawDeg =
+      veh0.yaw !== null
+        ? boatToNotchianYawDeg(veh0.yaw)
+        : typeof rawEntityYaw === 'number' && Number.isFinite(rawEntityYaw)
+          ? boatToNotchianYawDeg(rawEntityYaw)
+          : 0;
+    let vx = 0;
+    let vz = 0;
+    let deltaRotation = 0;
+    let lastLeftPaddle = false;
+    let lastRightPaddle = false;
+    let ticks = 0;
+    let landMs = 0;
+    let stallWindowStartMs = Date.now();
+    let stallWindowX = x;
+    let stallWindowZ = z;
+    let goalWindowDist = Number.POSITIVE_INFINITY;
+    let goalWindowStartMs = Date.now();
+    let lastGoalX = Number.NaN;
+    let lastGoalZ = Number.NaN;
+    let setbackResets = 0;
+    let lastHorizDist = 0;
+
+    const client = bot._client;
+    const writePacket = (name: string, payload: Record<string, unknown>): void => {
+      if (client && typeof client.write === 'function') {
+        try {
+          client.write(name, payload);
+        } catch {
+          /* ignore socket error on disconnect */
+        }
+      }
+    };
+    const sendStopPaddles = (): void => {
+      writePacket('steer_boat', { leftPaddle: false, rightPaddle: false });
+      lastLeftPaddle = false;
+      lastRightPaddle = false;
+    };
+
+    const onServerVehicleMove = (packet: unknown): void => {
+      if (packet === null || packet === undefined || typeof packet !== 'object') return;
+      const px = Reflect.get(packet, 'x');
+      const py = Reflect.get(packet, 'y');
+      const pz = Reflect.get(packet, 'z');
+      const pyaw = Reflect.get(packet, 'yaw');
+      if (
+        typeof px !== 'number' || !Number.isFinite(px) ||
+        typeof py !== 'number' || !Number.isFinite(py) ||
+        typeof pz !== 'number' || !Number.isFinite(pz)
+      ) {
+        return;
+      }
+      x = px;
+      y = py;
+      z = pz;
+      if (typeof pyaw === 'number' && Number.isFinite(pyaw)) {
+        yawDeg = boatWrapDegrees(pyaw);
+      }
+      vx *= 0.2;
+      vz *= 0.2;
+      deltaRotation *= 0.2;
+      if (setbackResets < 3) {
+        setbackResets += 1;
+        const resetNow = Date.now();
+        goalWindowDist = Number.POSITIVE_INFINITY;
+        goalWindowStartMs = resetNow;
+        stallWindowStartMs = resetNow;
+        stallWindowX = x;
+        stallWindowZ = z;
+      }
+    };
+
+    if (client && typeof client.on === 'function') {
+      client.on('vehicle_move', onServerVehicleMove);
+    }
+
+    const resolveGoalPos = (): BlockPos | null => {
+      if (targetName !== '' || handle !== '') {
+        const live = resolveBoatTargetEntityPos(bot, targetName, handle);
+        if (live !== null) return live;
+      }
+      if (rawPos !== null) return rawPos;
+      return null;
+    };
+
+    if (!hasDirection && resolveGoalPos() === null) {
+      if (client && typeof client.removeListener === 'function') {
+        client.removeListener('vehicle_move', onServerVehicleMove);
+      }
+      return failure('missing_target', { detail: 'steerBoat 需要提供 position、targetName/handle 或 direction' });
+    }
+
+    const startMs = Date.now();
+    const deadlineMs = startMs + Math.min(timeoutMs, Math.max(300, ctx.remainingMs));
+
+    try {
+      while (Date.now() < deadlineMs) {
+        const stepAlive = ctx.checkAlive();
+        if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+
+        const curVeh = readCurrentVehicleInfo(bot);
+        if (!curVeh.inVehicle) {
+          return failure('not_in_vehicle', {
+            position: jsonPos({ x, y, z }),
+            moved: Number(Math.hypot(x - startX, z - startZ).toFixed(2)),
+            detail: '划船途中已离开小船',
+          });
+        }
+        if (!curVeh.isDriver) {
+          return failure('not_vehicle_driver', {
+            vehicleName: curVeh.vehicleName ?? 'boat',
+            detail: '已不在小船主驾位，停止划船',
+          });
+        }
+
+        let desiredYawDeg = yawDeg;
+        let horizDist = 999;
+        let curGoalPos: BlockPos | null = null;
+        if (hasDirection) {
+          desiredYawDeg = (-Math.atan2(dirDx, dirDz) * 180) / Math.PI;
+          horizDist = 999;
+        } else {
+          const goalPos = resolveGoalPos();
+          if (goalPos === null) {
+            sendStopPaddles();
+            return failure('target_lost', {
+              position: jsonPos({ x, y, z }),
+              moved: Number(Math.hypot(x - startX, z - startZ).toFixed(2)),
+              detail: '划船目标已丢失',
+            });
+          }
+          curGoalPos = goalPos;
+          const dx = goalPos.x - x;
+          const dz = goalPos.z - z;
+          horizDist = Math.hypot(dx, dz);
+          lastHorizDist = horizDist;
+          if (horizDist <= distance) {
+            sendStopPaddles();
+            if (!continuous) {
+              return success({
+                action: 'steered_boat',
+                status: 'arrived',
+                position: jsonPos({ x, y, z }),
+                moved: Number(Math.hypot(x - startX, z - startZ).toFixed(2)),
+                distance: Number(horizDist.toFixed(2)),
+              });
+            }
+            await waitAbortable(50, ctx.signal);
+            if (ctx.signal?.aborted || !ctx.checkAlive().ok) return interrupted('interrupted');
+            stallWindowStartMs = Date.now();
+            stallWindowX = x;
+            stallWindowZ = z;
+            continue;
+          }
+          desiredYawDeg = (-Math.atan2(dx, dz) * 180) / Math.PI;
+        }
+
+        const steeredYawDeg = chooseBoatHeadingDeg(bot, x, y, z, desiredYawDeg);
+        const yawErr = boatWrapDegrees(steeredYawDeg - yawDeg);
+        const predictedYawErr = boatWrapDegrees(steeredYawDeg - (yawDeg + deltaRotation * 3.5));
+        const inputLeft = predictedYawErr < -5;
+        const inputRight = predictedYawErr > 5;
+        const speedNow = Math.hypot(vx, vz);
+        const inputUp =
+          Math.abs(yawErr) < 65 &&
+          (hasDirection || !(horizDist < distance + 1.4 && speedNow > 0.22));
+        const inputDown = false;
+
+        // Vanilla MC 1.21.1 Boat.controlBoat()
+        if (inputLeft) deltaRotation -= 1.0;
+        if (inputRight) deltaRotation += 1.0;
+        let accel = 0;
+        if (inputRight !== inputLeft && !inputUp && !inputDown) accel += 0.005;
+        yawDeg = boatWrapDegrees(yawDeg + deltaRotation);
+        if (inputUp) accel += 0.04;
+        if (inputDown) accel -= 0.005;
+        const yawRadNext = yawDeg * BOAT_DEG2RAD;
+        vx += Math.sin(-yawRadNext) * accel;
+        vz += Math.cos(yawRadNext) * accel;
+
+        const medium = sampleBoatMedium(bot, x, y, z);
+        if (medium.kind === 'land') {
+          landMs += 50;
+        } else {
+          landMs = 0;
+        }
+        vx *= medium.invFriction;
+        vz *= medium.invFriction;
+        deltaRotation *= medium.invFriction;
+
+        const maxSpeed = medium.kind === 'land' ? 0.1 : 0.42;
+        const nextSpeed = Math.hypot(vx, vz);
+        if (nextSpeed > maxSpeed && nextSpeed > 0) {
+          const scale = maxSpeed / nextSpeed;
+          vx *= scale;
+          vz *= scale;
+        }
+
+        // Axis-separated AABB collision test
+        let nextX = x + vx;
+        if (hasBoatCollisionAt(bot, nextX, y, z)) {
+          nextX = x;
+          vx = 0;
+        }
+        let nextZ = z + vz;
+        if (hasBoatCollisionAt(bot, nextX, y, nextZ)) {
+          nextZ = z;
+          vz = 0;
+        }
+        const dy = Math.max(-0.12, Math.min(0.12, medium.targetY - y));
+        x = nextX;
+        y += dy;
+        z = nextZ;
+
+        const leftPaddle = (inputRight && !inputLeft) || inputUp;
+        const rightPaddle = (inputLeft && !inputRight) || inputUp;
+        if (leftPaddle !== lastLeftPaddle || rightPaddle !== lastRightPaddle || ticks % 4 === 0) {
+          writePacket('steer_boat', { leftPaddle, rightPaddle });
+          lastLeftPaddle = leftPaddle;
+          lastRightPaddle = rightPaddle;
+        }
+        writePacket('vehicle_move', {
+          x,
+          y,
+          z,
+          yaw: Math.fround(yawDeg),
+          pitch: 0,
+        });
+
+        const mcYawRad = boatFromNotchianYawRad(yawDeg);
+        const vehicleObj = Reflect.get(bot as object, 'vehicle');
+        setEntityPosAndYaw(vehicleObj, x, y, z, mcYawRad);
+        setEntityPosAndYaw(bot.entity, x, y + 0.3, z, mcYawRad);
+
+        ticks += 1;
+
+        const now = Date.now();
+        const movedInWindow = Math.hypot(x - stallWindowX, z - stallWindowZ);
+        if (movedInWindow >= 0.4) {
+          stallWindowStartMs = now;
+          stallWindowX = x;
+          stallWindowZ = z;
+        }
+        if (!hasDirection && curGoalPos !== null) {
+          if (
+            Number.isFinite(lastGoalX) &&
+            Math.hypot(curGoalPos.x - lastGoalX, curGoalPos.z - lastGoalZ) >= 0.8
+          ) {
+            goalWindowDist = horizDist;
+            goalWindowStartMs = now;
+          }
+          lastGoalX = curGoalPos.x;
+          lastGoalZ = curGoalPos.z;
+          if (goalWindowDist === Number.POSITIVE_INFINITY || horizDist <= goalWindowDist - 0.5) {
+            goalWindowDist = horizDist;
+            goalWindowStartMs = now;
+          }
+        }
+        const stalledMs = now - stallWindowStartMs;
+        const noGoalProgressMs = hasDirection ? 0 : now - goalWindowStartMs;
+        if (
+          (stalledMs >= 2_000 || noGoalProgressMs >= 2_200 || landMs >= 1_500) &&
+          (hasDirection || horizDist > distance)
+        ) {
+          sendStopPaddles();
+          const movedTotal = Number(Math.hypot(x - startX, z - startZ).toFixed(2));
+          if (autoDismountAtShore) {
+            await dismountVehicle(bot)({}, ctx);
+            return success({
+              action: 'steered_boat',
+              status: 'reached_shore_dismounted',
+              position: jsonPos({ x, y, z }),
+              moved: movedTotal,
+              ...(hasDirection ? {} : { remainingDistance: Number(horizDist.toFixed(2)) }),
+            });
+          }
+          return failure('boat_blocked_by_shore', {
+            position: jsonPos({ x, y, z }),
+            moved: movedTotal,
+            ...(hasDirection ? {} : { remainingDistance: Number(horizDist.toFixed(2)) }),
+            detail: '小船前方已靠岸或被地形挡住，需要绕行或下船步行',
+          });
+        }
+
+        await waitAbortable(50, ctx.signal);
+        if (ctx.signal?.aborted || !ctx.checkAlive().ok) return interrupted('interrupted');
+      }
+
+      sendStopPaddles();
+      const moved = Number(Math.hypot(x - startX, z - startZ).toFixed(2));
+      if (continuous || moved >= 1.5) {
+        return success({
+          action: 'steered_boat',
+          status: continuous ? 'duration_completed' : 'progress',
+          position: jsonPos({ x, y, z }),
+          moved,
+          ...(hasDirection ? {} : { remainingDistance: Number(lastHorizDist.toFixed(2)) }),
+        });
+      }
+      return failure('boat_steer_timeout', {
+        position: jsonPos({ x, y, z }),
+        moved,
+        ...(hasDirection ? {} : { remainingDistance: Number(lastHorizDist.toFixed(2)) }),
+        detail: '划船超时且位移过小',
+      });
+    } finally {
+      if (client) {
+        if (typeof client.off === 'function') {
+          client.off('vehicle_move', onServerVehicleMove);
+        } else if (typeof client.removeListener === 'function') {
+          client.removeListener('vehicle_move', onServerVehicleMove);
+        }
+      }
+      if (readCurrentVehicleInfo(bot).inVehicle) {
+        sendStopPaddles();
+      }
+    }
+  };
+}
+
 function readInventoryItemCountMap(bot: McBotLike): Map<string, number> {
   const counts = new Map<string, number>();
   const items = bot.inventory?.items?.();
@@ -2329,7 +3113,12 @@ function readInventoryItemCountMap(bot: McBotLike): Map<string, number> {
   return counts;
 }
 
-function findReachableFishingWater(bot: McBotLike, selfPos: BlockPos, maxRadius: number): BlockPos | null {
+function findReachableFishingWater(
+  bot: McBotLike,
+  selfPos: BlockPos,
+  maxRadius: number,
+  excludePos?: BlockPos | null,
+): BlockPos | null {
   const r = Math.max(2, Math.min(10, Math.floor(maxRadius)));
   const fx = Math.floor(selfPos.x);
   const fy = Math.floor(selfPos.y);
@@ -2339,6 +3128,26 @@ function findReachableFishingWater(bot: McBotLike, selfPos: BlockPos, maxRadius:
     for (let dz = -r; dz <= r; dz += 1) {
       const hDist = Math.hypot(dx, dz);
       if (hDist < 1.2 || hDist > r + 0.5) continue;
+      const ux = dx / hDist;
+      const uz = dz / hDist;
+      const eyeBlock = bot.blockAt(
+        toVec3(bot, {
+          x: Math.floor(selfPos.x + ux),
+          y: fy + 1,
+          z: Math.floor(selfPos.z + uz),
+        }),
+      );
+      const eyeName = (eyeBlock?.name ?? 'air').trim().toLowerCase().replace(/^minecraft:/, '');
+      const sightlineBlocked =
+        eyeBlock !== null &&
+        eyeBlock.boundingBox !== 'empty' &&
+        eyeName !== 'air' &&
+        eyeName !== 'cave_air' &&
+        eyeName !== 'void_air' &&
+        eyeName !== 'water' &&
+        eyeName !== 'flowing_water';
+      const sightlinePenalty = sightlineBlocked ? 14 : 0;
+
       for (let dy = -8; dy <= 1; dy += 1) {
         const pos: BlockPos = { x: fx + dx, y: fy + dy, z: fz + dz };
         const blk = bot.blockAt(toVec3(bot, pos));
@@ -2364,15 +3173,29 @@ function findReachableFishingWater(bot: McBotLike, selfPos: BlockPos, maxRadius:
           else if (nName === 'farmland') farmlandNeighbors += 1;
         }
         const isSource = isWaterSourceBlock(blk);
-        // 优先开阔河湖水源（支持从高岸/钓亭向下垂钓），重罚 1×1 孤立小水坑与紧贴耕地的灌溉水格
+        // 优先开阔河湖水源（支持从高岸/钓亭向下垂钓），避开护栏遮挡视线，重罚 1×1 孤立小水坑与紧贴耕地的灌溉水格
         const isolatedPenalty = waterNeighbors === 0 ? 12 : waterNeighbors === 1 ? 4 : 0;
-        const idealDistPenalty = Math.abs(hDist - 3.8) * 1.1;
+        const openCenterBonus = waterNeighbors === 4 ? -1.2 : 0;
+        const bankDrop = Math.max(0, selfPos.y - pos.y);
+        const idealH = bankDrop >= 2 ? 4.8 : 3.8;
+        const idealDistPenalty = Math.abs(hDist - idealH) * 1.1;
+        const excludePenalty =
+          excludePos !== null &&
+          excludePos !== undefined &&
+          pos.x === excludePos.x &&
+          pos.y === excludePos.y &&
+          pos.z === excludePos.z
+            ? 6
+            : 0;
         const score =
           idealDistPenalty -
-          waterNeighbors * 1.6 -
+          waterNeighbors * 1.6 +
+          openCenterBonus -
           (isSource ? 1.5 : 0) +
           Math.abs(dy + 1) * 0.35 +
           isolatedPenalty +
+          sightlinePenalty +
+          excludePenalty +
           farmlandNeighbors * 15;
         if (best === null || score < best.score) {
           best = { pos, score };
@@ -2469,13 +3292,17 @@ function computeFishingAimTarget(
   selfPos: BlockPos,
   waterPos: BlockPos,
   attempt: number,
+  missAdjustment?: { readonly shortCount: number; readonly longCount: number },
 ): Vec3 {
+  const shortCount = missAdjustment?.shortCount ?? 0;
+  const longCount = missAdjustment?.longCount ?? 0;
+  const isOvershoot = longCount > shortCount;
   let tx = waterPos.x + 0.5;
   let tz = waterPos.z + 0.5;
   const dx = tx - selfPos.x;
   const dz = tz - selfPos.z;
   const horiz = Math.hypot(dx, dz);
-  if (horiz > 0.01) {
+  if (horiz > 0.01 && !isOvershoot) {
     const ux = dx / horiz;
     const uz = dz / horiz;
     const maxStep = attempt >= 1 ? 3 : 2;
@@ -2494,7 +3321,10 @@ function computeFishingAimTarget(
   }
   const hDist = Math.hypot(tx - selfPos.x, tz - selfPos.z);
   const bankDrop = Math.max(0, selfPos.y - waterPos.y);
-  const lift = Math.min(5.2, hDist * 0.28 + bankDrop * 0.42 + attempt * 1.15);
+  const baseLift = hDist * 0.28 + bankDrop * 0.42;
+  const lift = isOvershoot
+    ? Math.max(-0.5, baseLift - longCount * 1.35)
+    : Math.min(5.2, baseLift + Math.max(attempt, shortCount) * 1.15);
   return new Vec3(tx, waterPos.y + 0.85 + lift, tz);
 }
 
@@ -2591,13 +3421,18 @@ export function castFishing(bot: McBotLike) {
     };
 
     let lastLandedOn = 'ground';
+    let shortMissCount = 0;
+    let longMissCount = 0;
     for (let attempt = 0; attempt < MAX_BOBBER_CAST_ATTEMPTS; attempt += 1) {
       const curSelfPos = bot.entity?.position ?? selfPos;
-      if (attempt === 1) {
-        waterPos = findReachableFishingWater(bot, curSelfPos, searchRadius) ?? waterPos;
+      if (attempt >= 1 && shortMissCount > 0) {
+        waterPos = findReachableFishingWater(bot, curSelfPos, searchRadius, waterPos) ?? waterPos;
       }
 
-      const aimTarget = computeFishingAimTarget(bot, curSelfPos, waterPos, attempt);
+      const aimTarget = computeFishingAimTarget(bot, curSelfPos, waterPos, attempt, {
+        shortCount: shortMissCount,
+        longCount: longMissCount,
+      });
       const lookRes = await lookAtWithTimeoutGuard(bot, aimTarget, ctx, 1_000, { force: true });
       if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
 
@@ -2609,11 +3444,13 @@ export function castFishing(bot: McBotLike) {
         abortReason: string;
         errorDetail: string;
         landedOn: string;
+        landedPos: BlockPos | null;
       } = {
         kind: 'caught',
         abortReason: 'interrupted',
         errorDetail: '',
         landedOn: '',
+        landedPos: null,
       };
       let timerId: ReturnType<typeof setTimeout> | null = null;
       let bobberTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -2675,6 +3512,7 @@ export function castFishing(bot: McBotLike) {
             }
             fishState.kind = 'missed_water';
             fishState.landedOn = check.blockName;
+            fishState.landedPos = bobber.pos;
             finish(() => resolve());
           };
 
@@ -2723,6 +3561,20 @@ export function castFishing(bot: McBotLike) {
       }
       if (fishState.kind === 'missed_water') {
         lastLandedOn = fishState.landedOn || 'ground';
+        if (fishState.landedPos !== null) {
+          const bobberDist = Math.hypot(
+            fishState.landedPos.x - curSelfPos.x,
+            fishState.landedPos.z - curSelfPos.z,
+          );
+          const aimDist = Math.hypot(aimTarget.x - curSelfPos.x, aimTarget.z - curSelfPos.z);
+          if (bobberDist > aimDist + 0.35) {
+            longMissCount += 1;
+          } else {
+            shortMissCount += 1;
+          }
+        } else {
+          shortMissCount += 1;
+        }
         retractLineIfActive();
         if (attempt + 1 < MAX_BOBBER_CAST_ATTEMPTS && castDeadline - Date.now() >= 2_500) {
           await waitAbortable(350, ctx.signal);
@@ -2833,16 +3685,94 @@ function readEntityTextComponent(value: unknown): string | null {
   return null;
 }
 
+function unwrapItemNameText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const text = readEntityTextComponent(parsed);
+        if (text !== null) return text;
+      } catch {
+        /* treat as literal text */
+      }
+    }
+    return trimmed;
+  }
+  if (value !== null && value !== undefined && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if ('data' in rec && rec['data'] !== undefined) {
+      const fromData = unwrapItemNameText(rec['data']);
+      if (fromData !== null) return fromData;
+    }
+    return readEntityTextComponent(value);
+  }
+  return null;
+}
+
+/**
+ * 读取物品经铁砧改名后的自定义名称（兼容 Mineflayer 1.20.5+ `components` / `componentMap` 与旧版 NBT）。
+ */
+export function readItemCustomName(item: unknown): string | null {
+  if (item === null || item === undefined || typeof item !== 'object') return null;
+  const rec = item as Record<string, unknown>;
+  if (rec['customName'] !== undefined && rec['customName'] !== null) {
+    const fromCustom = unwrapItemNameText(rec['customName']);
+    if (fromCustom !== null) return fromCustom;
+  }
+  const compMap = rec['componentMap'];
+  if (compMap !== null && compMap !== undefined && typeof compMap === 'object') {
+    const getter = Reflect.get(compMap, 'get');
+    if (typeof getter === 'function') {
+      try {
+        const got = (getter as (k: string) => unknown).call(compMap, 'custom_name');
+        const fromMap = unwrapItemNameText(got);
+        if (fromMap !== null) return fromMap;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (Array.isArray(rec['components'])) {
+    for (const c of rec['components']) {
+      if (c === null || c === undefined || typeof c !== 'object') continue;
+      const cRec = c as Record<string, unknown>;
+      const t = typeof cRec['type'] === 'string' ? cRec['type'].toLowerCase() : '';
+      if (t === 'custom_name' || t === 'minecraft:custom_name') {
+        const fromArr = unwrapItemNameText(cRec['data']);
+        if (fromArr !== null) return fromArr;
+      }
+    }
+  }
+  const nbt = rec['nbt'];
+  if (nbt !== null && nbt !== undefined && typeof nbt === 'object') {
+    const nbtVal = (nbt as Record<string, unknown>)['value'];
+    if (nbtVal !== null && nbtVal !== undefined && typeof nbtVal === 'object') {
+      const display = (nbtVal as Record<string, unknown>)['display'];
+      if (display !== null && display !== undefined && typeof display === 'object') {
+        const dVal = (display as Record<string, unknown>)['value'];
+        if (dVal !== null && dVal !== undefined && typeof dVal === 'object') {
+          const nameTag = (dVal as Record<string, unknown>)['Name'];
+          if (nameTag !== null && nameTag !== undefined && typeof nameTag === 'object') {
+            const nameVal = (nameTag as Record<string, unknown>)['value'];
+            const fromNbt = unwrapItemNameText(nameVal);
+            if (fromNbt !== null) return fromNbt;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 判断物品是否带有铁砧改名后的自定义名称（兼容 Mineflayer 1.20.5+ `components` / `componentMap` 与旧版 NBT）。
  */
 export function hasItemCustomName(item: unknown): boolean {
+  if (readItemCustomName(item) !== null) return true;
   if (item === null || item === undefined || typeof item !== 'object') return false;
   const rec = item as Record<string, unknown>;
-  if (typeof rec['customName'] === 'string' && rec['customName'].trim() !== '') return true;
-  if (rec['customName'] !== null && rec['customName'] !== undefined && typeof rec['customName'] === 'object') {
-    if (readEntityTextComponent(rec['customName']) !== null) return true;
-  }
   const compMap = rec['componentMap'];
   if (compMap !== null && compMap !== undefined && typeof compMap === 'object') {
     const getter = Reflect.get(compMap, 'get');
@@ -2864,23 +3794,6 @@ export function hasItemCustomName(item: unknown): boolean {
       const t = typeof cRec['type'] === 'string' ? cRec['type'].toLowerCase() : '';
       if ((t === 'custom_name' || t === 'minecraft:custom_name') && cRec['data'] !== undefined && cRec['data'] !== null) {
         return true;
-      }
-    }
-  }
-  const nbt = rec['nbt'];
-  if (nbt !== null && nbt !== undefined && typeof nbt === 'object') {
-    const nbtVal = (nbt as Record<string, unknown>)['value'];
-    if (nbtVal !== null && nbtVal !== undefined && typeof nbtVal === 'object') {
-      const display = (nbtVal as Record<string, unknown>)['display'];
-      if (display !== null && display !== undefined && typeof display === 'object') {
-        const dVal = (display as Record<string, unknown>)['value'];
-        if (dVal !== null && dVal !== undefined && typeof dVal === 'object') {
-          const nameTag = (dVal as Record<string, unknown>)['Name'];
-          if (nameTag !== null && nameTag !== undefined && typeof nameTag === 'object') {
-            const nameVal = (nameTag as Record<string, unknown>)['value'];
-            if (typeof nameVal === 'string' && nameVal.trim() !== '') return true;
-          }
-        }
       }
     }
   }
@@ -3095,26 +4008,58 @@ export function interactEntity(
       });
     }
 
-    // 装备物品或强制空手；对命名牌做铁砧刻字前置校验
+    // 装备物品或强制空手；对命名牌优先挑选已铁砧刻字的那张，若全为空白则拦截并提示 use_anvil
     if (rawItemInput !== null && !bareHand) {
-      const eqRes = await equipItem(bot)({ itemName: rawItemInput, destination: 'hand' }, ctx);
-      if (eqRes.outcome !== 'success') {
-        return eqRes;
-      }
-      syncBotQuickBarSlotToServer(bot);
-      const postEqAlive = ctx.checkAlive();
-      if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
       if (rawItemInput === 'name_tag') {
-        const heldNamed = hasItemCustomName(bot.heldItem);
-        const invNamed = hasItemCustomName(bot.itemByName('name_tag'));
-        if (!heldNamed && !invNamed) {
-          return failure('nametag_not_renamed', {
-            handle: String(resolvedId),
-            entityName,
-            itemName: 'name_tag',
-            detail: '这块命名牌还没有在铁砧上刻字！必须先在铁砧消耗 1 级经验把命名牌改名为想要的名字，再拿来对生物右键使用。',
-          });
+        const held = bot.heldItem;
+        const heldIsNamedTag =
+          held !== null &&
+          normalizeName(held.name ?? '') === 'name_tag' &&
+          hasItemCustomName(held);
+        if (!heldIsNamedTag) {
+          const invItems = typeof bot.inventory?.items === 'function' ? bot.inventory.items() : [];
+          const namedTag =
+            invItems.find(
+              (it) =>
+                it !== null &&
+                it !== undefined &&
+                normalizeName(it.name) === 'name_tag' &&
+                hasItemCustomName(it),
+            ) ?? null;
+          if (namedTag === null) {
+            const anyTag =
+              (held !== null && normalizeName(held.name ?? '') === 'name_tag') ||
+              invItems.some((it) => it !== null && it !== undefined && normalizeName(it.name) === 'name_tag');
+            if (!anyTag) {
+              return failure('item_not_in_inventory', { itemName: 'name_tag' });
+            }
+            return failure('nametag_not_renamed', {
+              handle: String(resolvedId),
+              entityName,
+              itemName: 'name_tag',
+              detail: '这块命名牌还没有在铁砧上刻字！请先调用 use_anvil({ mode: "rename", itemName: "name_tag", newName: "想要的名字" }) 在铁砧消耗 1 级经验改名后再对生物使用。',
+            });
+          }
+          try {
+            await bot.equip(namedTag, 'hand');
+          } catch (err) {
+            return failure('equip_failed', {
+              itemName: 'name_tag',
+              detail: err instanceof Error ? err.message : String(err),
+            });
+          }
+          syncBotQuickBarSlotToServer(bot);
+          const postEqAlive = ctx.checkAlive();
+          if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
         }
+      } else {
+        const eqRes = await equipItem(bot)({ itemName: rawItemInput, destination: 'hand' }, ctx);
+        if (eqRes.outcome !== 'success') {
+          return eqRes;
+        }
+        syncBotQuickBarSlotToServer(bot);
+        const postEqAlive = ctx.checkAlive();
+        if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
       }
     } else if (bareHand && bot.heldItem !== null) {
       if (typeof bot.unequip === 'function') {

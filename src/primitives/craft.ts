@@ -615,10 +615,64 @@ export async function safeCloseWindowQuietly(
     return;
   }
   if (typeof hostBot.closeWindow === 'function') {
+    const winSlots = Array.isArray(activeWin.slots) ? (activeWin.slots as unknown[]) : null;
+    const invObj = hostBot.inventory;
+    const invSlots = Array.isArray(invObj?.slots) ? (invObj.slots as unknown[]) : null;
+    const restores: Array<readonly [number, unknown]> = [];
+    if (
+      typeof closable.close !== 'function' &&
+      activeWin !== invObj &&
+      winSlots !== null &&
+      invSlots !== null
+    ) {
+      const winStart =
+        typeof activeWin.inventoryStart === 'number' && Number.isFinite(activeWin.inventoryStart)
+          ? activeWin.inventoryStart
+          : -1;
+      const winEnd =
+        typeof activeWin.inventoryEnd === 'number' && Number.isFinite(activeWin.inventoryEnd)
+          ? activeWin.inventoryEnd
+          : -1;
+      if (winStart >= 0 && winEnd > winStart) {
+        const botStart =
+          typeof invObj?.inventoryStart === 'number' && Number.isFinite(invObj.inventoryStart)
+            ? invObj.inventoryStart
+            : 9;
+        const slotOffset = winStart - botStart;
+        const upper = Math.min(winEnd, winSlots.length);
+        let allEmptyInWin = true;
+        let hasAnyInvItem = false;
+        for (let i = winStart; i < upper; i += 1) {
+          if (winSlots[i] !== null && winSlots[i] !== undefined) {
+            allEmptyInWin = false;
+            break;
+          }
+          const invSlot = i - slotOffset;
+          if (invSlot >= 0 && invSlot < invSlots.length && invSlots[invSlot] !== null && invSlots[invSlot] !== undefined) {
+            hasAnyInvItem = true;
+          }
+        }
+        if (allEmptyInWin && hasAnyInvItem) {
+          for (let i = winStart; i < upper; i += 1) {
+            const invSlot = i - slotOffset;
+            if (invSlot >= 0 && invSlot < invSlots.length && invSlots[invSlot] !== null && invSlots[invSlot] !== undefined) {
+              restores.push([i, winSlots[i]]);
+              winSlots[i] = invSlots[invSlot];
+            }
+          }
+        }
+      }
+    }
     try {
       await Promise.resolve(hostBot.closeWindow(activeWin)).catch(() => {});
     } catch {
       /* ignore cleanup error */
+    } finally {
+      if (winSlots !== null && restores.length > 0) {
+        for (const [idx, prev] of restores) {
+          winSlots[idx] = prev;
+        }
+      }
     }
     try {
       closable.emit?.('close');

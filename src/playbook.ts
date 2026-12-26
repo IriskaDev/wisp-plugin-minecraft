@@ -25,6 +25,7 @@ const MC_PLAYBOOK_GUARDRAILS: readonly string[] = [
   '禁打真人玩家；非标准目标、他人归属物（建筑/箱/炉/台/床/牌/耕地）与高风险动作默认拦截并提示，确认后可在mc_run_behavior带ignoreDanger:true放行。',
   '默认自由远行不限半径；仅显式配置围栏时受限（out_of_autonomy_radius）。',
   '游戏用 mc_say、桌面用 ui_say；公屏对话先判断是否对你说，不是且无需插嘴直接 stay_silent 不回应；全用自然中文，勿说 X/20、英文 ID 或“小脑/副脑/出图服务”等工程术语。',
+  '若怀疑背包/容器出现异常失步（如随身物品突然全空、开箱炉反复超时、空包却捡不起掉落物），物品通常仍在服务端未丢；可先 play_leave_world 再 play_join_world 退游重进刷新同步。',
 ];
 
 const MC_PLAYBOOK_SECTION_SPECS: readonly McPlaybookSectionSpec[] = [
@@ -49,7 +50,7 @@ const MC_PLAYBOOK_SECTION_SPECS: readonly McPlaybookSectionSpec[] = [
           '4. 感知查询与常用原子行动参数速查：',
           '   - 感知与清单：mc_observe({ scope?: "local"|"macro"|"memory"|"full"|"player_gaze", playerName?, includeGrid?, direction?, lookAt? })（需要知道某位玩家此刻正看向哪个方块/实体/同伴时按需传 scope:"player_gaze"）；mc_inspect_blocks({ targetPos?, from?, to?, blockName?, radius?, limit?, crossSection?, yMin?, yMax? })；mc_inventory({ itemFilter?, includeLedger? })；mc_list_behaviors({ name?, names? })（查单/多脚本完整 paramsSchema）；mc_set_idle({ name, params? })；mc_tactic({ op:"list"|"set_route"|"remove_route"|"reset", slot, matcher, tacticId, ruleId })。',
           '   - 建造、挖掘与交互：mc_blueprint({ op:"design"|"revise"|"list"|"get"|"verify"|"inspect_interior"|"delete", id, label, anchor, footprintHint, terrainSummary, prompt })；build_blueprint({ id, maxPasses, autoCraftDoor, allowPartial })；dig_blocks({ blockName | positions | from+to | pattern:"stairs_down"|"stairs_up"|"tunnel"|"straight_down"|"straight_up", direction, steps, count, stopOnOre, stopOnCopper })；place_blocks({ blocks | positions | pattern:"wall"|"floor"|"roof"|"stairs"|"bridge"|"line"|"pillar", direction, size, itemName | material, signText, backText })；use_item_on_block({ itemName, position|positions, face })；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle", text, backText, back })；interact_entity({ species|handle, itemName?, bareHand?, count?, untilTamed?, maxTargets? })。',
-          '   - 生计、移动与容器：harvest_crops({ maxDistance, maxCount, replant })；goto_position({ position|x,y,z, arriveRadius, allowDig, allowPlace, allowPillar, allowParkour, maxDropDown })；move_direction({ direction, distance, maxDropDown })；fight_hostile({ targetName, maxDistance, minHp, mode, tacticId })；hunt_animal({ species, maxKills, maxDistance, collectDrops })；smelt_item({ inputItem, count, fuelItem, maxWaitMs, mode })（默认装料即走后台自动烧，过会儿再 mode:"take_output" 一次取回）；place_torches({ count, radius, positions })；place_utility({ itemName, position, facing })；sleep_in_bed({ position, maxDistance, waitUntilMorning })；build_temp_shelter({ preferBurrow, trySleep, forceBuild })；eat_food({ itemName })；collect_drops({ maxDistance, itemName, maxItems })；store_or_fetch_chest({ mode:"inspect"|"store"|"fetch", itemName, count, items, position })；craft_item({ itemName, count, mode:"craft"|"repair" })；ensure_tools({ maxUpgrades, equipBestPickaxe })。',
+          '   - 生计、移动与容器：harvest_crops({ maxDistance, maxCount, replant })；goto_position({ position|x,y,z, arriveRadius, allowDig, allowPlace, allowPillar, allowParkour, maxDropDown })；move_direction({ direction, distance, maxDropDown })；fight_hostile({ targetName, maxDistance, minHp, mode, tacticId })；hunt_animal({ species, maxKills, maxDistance, collectDrops })；smelt_item({ inputItem, count, fuelItem, maxWaitMs, mode })（默认装料即走后台自动烧，过会儿再 mode:"take_output" 一次取回）；use_anvil({ mode:"rename"|"combine", itemName, newName?, secondItem?, position? })；place_torches({ count, radius, positions })；place_utility({ itemName, position, facing })；sleep_in_bed({ position, maxDistance, waitUntilMorning })；build_temp_shelter({ preferBurrow, trySleep, forceBuild })；eat_food({ itemName })；collect_drops({ maxDistance, itemName, maxItems })；store_or_fetch_chest({ mode:"inspect"|"store"|"fetch"|"sort"|"organize", itemName, count, items, position })（store 优先存同类/告示牌箱；organize 多箱归类并合堆，不动随身装备）；craft_item({ itemName, count, mode:"craft"|"repair" })；ensure_tools({ maxUpgrades, equipBestPickaxe })。',
           '5. 双轨视觉（启用时按需使用）：真实看图调 mc_vision_look（慢速）；快速 OpenCV+景深识别调 mc_vision_cv（默认纯文字极快，传 returnAnnotatedImage:true 附标注图但速度同看图）；自编模式调 mc_vision_pattern。',
         ].join('\n'),
       },
@@ -70,6 +71,7 @@ const MC_PLAYBOOK_SECTION_SPECS: readonly McPlaybookSectionSpec[] = [
           '4. 反卡死看门狗：连续移动类行动连续约 12 秒无位移与进展时触发轻量退步脱困，仍无进展则终止并上报卡死原因；空闲小动作插槽（Idle Slot）不会触发任务卡死误报。',
           '5. 统一危险与归属权总闸门（mc_run_behavior.ignoreDanger，默认 false）：高风险动作（自挖脚下支撑/岩浆/深坑、垂直直挖 straight_down/straight_up、缺镐强行徒手破开方块（无掉落）、非标准燃料烧炼、自封活埋、回收固定基地或非空熔炉、引爆 TNT/非主世界床/重生锚、用岩浆打火石、攻击村民/铁傀儡/驯服宠物或苦力怕/红线接敌）与触碰他人归属物（他人建筑、他人箱子/容器、他人告示牌、圈养牲畜）默认都会拦截一次并说明具体风险与归属情况；若大脑确认仍要执行，在 mc_run_behavior 顶层（或 queue 单步）带 ignoreDanger: true 调用即可直接放行。物理不可达（基岩/未加载/超距/缺物）与沙箱隔离、急停、禁打真人玩家等底层硬线永不放开，默认 deathRecovery="respawn" 原地重生。',
           '6. 本能反射自主开关（mc_set_reflex_policy）：全部 9 条反射通道默认全开（着火避险、方块窒息脱困、水下上浮换气、苦力怕撤离及遇袭躲避等）；需要强行潜水作业、贴脸不退或刻意保留风险时，可主动调 mc_set_reflex_policy({ channel, policy: { enabled: false } }) 关闭对应反射（关闭 on-drowning 也会暂停空闲期自动踩水），事后再重新启用。已关闭通道会在世界视野里列出，且死亡重生后保留你的设置；player/knownAlly/unknown 禁攻击底线永不放开。',
+          '7. 异常状态失步自救：若出现明显反常的客户端/服务端状态失步迹象（例如随身物品毫无征兆突然全空、连续开箱/熔炉/合成全部超时、明明空包却反复捡不起地上掉落物），并非真的丢失物品或“闹鬼”，物品通常仍完好保存在服务端；可先退到安全处主动调用 play_leave_world 退出，再调用 play_join_world 重新进入以触发全量重同步，避免继续空手硬拼或反复卡死。',
         ].join('\n'),
       },
     ],
@@ -156,6 +158,7 @@ const MC_PLAYBOOK_SECTION_SPECS: readonly McPlaybookSectionSpec[] = [
           '3. 受控过门（actions.activateBlock）：仅可开关木门/铜门/栅栏门/活板门等；铁门需红石开关，右键无法直接打开（返回 redstone_only_door），开箱/炉请用 useChest / useFurnace。',
           '4. 入睡、照明与临时庇护所（sleep_in_bed / place_torches / build_temp_shelter）：在主世界夜晚或雷暴时可找未占用床入睡过夜；非主世界（如下界/末地）不额外前置拦床，按原生游戏机制处理；黄昏野外无严格封闭掩体时可调用 build_temp_shelter（半遮蔽或凹坑不会被误当已造小屋；需要跳过已有掩体强行建造可传 forceBuild: true）分层找床、合床、沿斜坡山壁挖洞（2x2x3 或陡坡紧凑 1x2x2）或用充足/少量建材（最少 13 方块或 4 原木即可封闭防怪）搭建临时避难小屋。',
           '5. 室内外门前跟随：玩家在室内或门后时按直线视线与遮蔽状态跟入，仅开启挡路可开门并保持敞开（不自动关门），遇铁门停止且不绕去翻墙翻屋顶。',
+          '6. 动态跟随与划船乘载：跟随移动中的玩家请优先用 follow_player（支持最远 96 格追踪并在主驾位自动划船），不要反复拆成多段旧坐标 goto_position；双人船先上船者为主驾负责划船（可直接调 follow_player / goto_position / ride_vehicle mode="row"），后上船者为副驾乖乖坐稳即可，靠岸目标会自动下船。',
         ].join('\n'),
       },
     ],

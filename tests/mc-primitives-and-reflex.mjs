@@ -2247,7 +2247,7 @@ await test('world.findSafeSpotAround & movement.emote：避险筛点/found:false
     assert.equal(sneakLog[sneakLog.length - 1], false);
   }
 
-  // emote kind="snuggle"：全程按住 sneak，距玩家 >0.9 且 <=3.5 格时短暂向前挪近，完成与急停时必松开 sneak/forward
+  // emote kind="snuggle"：不潜行蹲下，低头微仰靠过去；距玩家 >0.9 且 <=3.5 格时短暂向前挪近，完成与急停时必松开 forward
   const snuggleStates = { sneak: [], forward: [] };
   const snuggleLooks = [];
   let snuggleBotPos = new Vec3(0.5, 64, 0.5);
@@ -2279,13 +2279,13 @@ await test('world.findSafeSpotAround & movement.emote：避险筛点/found:false
   assert.equal(snuggleOk.outcome, 'success');
   assert.equal(snuggleOk.output?.kind, 'snuggle');
   assert.equal(snuggleOk.output?.snuggledClose, true);
-  assert.equal(snuggleStates.sneak[0], true);
-  assert.equal(snuggleStates.sneak[snuggleStates.sneak.length - 1], false);
-  assert.ok(snuggleStates.forward.includes(true), 'snuggle 距离 >0.9 格时应蹲着往前挪近贴贴');
+  assert.equal(snuggleStates.sneak.length, 0, 'snuggle 不应触发 sneak 潜行蹲下');
+  assert.ok(snuggleLooks.some((l) => l.p <= -0.35), 'snuggle 应低头轻靠（pitch <= -0.35）');
+  assert.ok(snuggleStates.forward.includes(true), 'snuggle 距离 >0.9 格时应往前挪近贴贴');
   assert.equal(snuggleStates.forward[snuggleStates.forward.length - 1], false);
   assert.ok(snuggleLooks.length >= 2);
 
-  // 中途急停必须立即中断并释放 sneak 与 forward
+  // 中途急停必须立即中断并释放 forward，且全程不触发 sneak
   let snuggleAlive = true;
   snuggleBotPos.x = 0.5;
   snuggleStates.sneak.length = 0;
@@ -2303,7 +2303,7 @@ await test('world.findSafeSpotAround & movement.emote：避险筛点/found:false
     },
   );
   assert.equal(snuggleInt.outcome, 'interrupted');
-  assert.equal(snuggleStates.sneak[snuggleStates.sneak.length - 1], false);
+  assert.equal(snuggleStates.sneak.length, 0);
   assert.equal(snuggleStates.forward[snuggleStates.forward.length - 1], false);
 });
 

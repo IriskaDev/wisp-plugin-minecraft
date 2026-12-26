@@ -32,6 +32,7 @@ export const BUILTIN_TASK_NAMES = [
   'place_torches',
   'store_or_fetch_chest',
   'smelt_item',
+  'use_anvil',
   'eat_food',
   'build_temp_shelter',
   'place_blocks',
@@ -75,6 +76,7 @@ export const BUILTIN_BEHAVIOR_NAMES = [
   'place_torches',
   'store_or_fetch_chest',
   'smelt_item',
+  'use_anvil',
   'eat_food',
   'build_temp_shelter',
   'place_blocks',
@@ -190,7 +192,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   follow_player: {
     name: 'follow_player',
-    description: '持续跟随指定玩家并保持目标距离，留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
+    description: '持续跟随指定玩家并保持目标距离（支持最远 96 格追踪与划船追随），留空目标名时自动锁定主人或视野内唯一/最近玩家；目标消失后诚实回报 target_lost。',
     params: {
       targetName: {
         type: 'string',
@@ -753,12 +755,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   store_or_fetch_chest: {
     name: 'store_or_fetch_chest',
-    description: '查看、存入、取出或整理附近/指定箱子与木桶中的物品（支持 sort 单箱合并排序、organize 多箱自动分类归仓，批量存箱默认保留必需工具、武器、护甲与随身食物）。',
+    description: '查看、存入、取出或整理附近/指定箱子与木桶中的物品（store 自动优先存入已有同类或告示牌匹配的箱子并保留随身必需装备与食物；sort 单箱合并排序；organize 扫描附近多箱多趟跨箱归类、合并零散堆叠并逐箱排整齐，绝不动随身背包原有物品）。',
     params: {
       mode: {
         type: 'string',
         default: 'store',
-        description: '操作模式：inspect（查看）/ store（存入）/ fetch（取出）/ sort（单箱合并堆叠并按类别排整齐）/ organize（盘点附近多个箱子，按告示牌或主导类别跨箱归类并逐箱排整齐）',
+        description: '操作模式：inspect（查看）/ store（存入，未指定坐标时自动优先存入已有同类或告示牌匹配的箱子）/ fetch（取出）/ sort（单箱合并堆叠并按类别排整齐）/ organize（盘点附近多个箱子，按告示牌、主导类别或同物归集多趟跨箱整理并逐箱排整齐，仅借用空背包中转、绝不存走随身装备与原背包物品）',
       },
       itemName: {
         type: 'string',
@@ -779,12 +781,52 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       searchRadius: {
         type: 'number',
         default: 16,
-        description: '未指定坐标时查找附近容器的半径（格，4–32）',
+        description: '未指定坐标时查找附近容器的半径（格，4–32，默认 16）',
       },
       keepEssentialGear: {
         type: 'boolean',
         default: true,
         description: '批量 store 时是否保留工具、武器、护甲、盾牌、弓箭、少量火把与随身食物（默认 true）',
+      },
+    },
+  },
+  use_anvil: {
+    name: 'use_anvil',
+    description: '走到附近或指定铁砧处给命名牌/装备改名刻字（mode:"rename"，默认只改 1 张命名牌不浪费），或修复/合并附魔装备（mode:"combine"）。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'rename',
+        description: '操作模式：rename（改名/给命名牌刻字，默认）/ combine（合并修理或打附魔书；兼容 repair/enchant/merge 别名）',
+      },
+      itemName: {
+        type: 'string',
+        required: true,
+        description: '左格物品 ID 或中文名（如 name_tag / 命名牌 / iron_pickaxe / 铁镐）',
+      },
+      newName: {
+        type: 'string',
+        default: '',
+        description: '目标自定义名称（rename 模式必填，最多 50 字符；combine 模式可选顺带改名）',
+      },
+      secondItem: {
+        type: 'string',
+        default: '',
+        description: '右格材料或副物品 ID/中文名（combine 模式必填，如 iron_ingot / 铁锭 / enchanted_book）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: 'rename 模式下一次改名的堆叠数量（默认 1，避免一次改掉整组命名牌）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：指定铁砧坐标 { x, y, z }；留空自动查找附近铁砧',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 24,
+        description: '未指定坐标时搜寻铁砧的最大距离（格，4–48，默认 24）',
       },
     },
   },
@@ -1243,12 +1285,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   ride_vehicle: {
     name: 'ride_vehicle',
-    description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾，以及安全下船。',
+    description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾、主驾位划船前进/跟随目标以及安全下船。',
     params: {
       mode: {
         type: 'string',
         default: 'auto',
-        description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ dismount（下船/下马）',
+        description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ row（划船前往坐标、朝方向行驶或跟随玩家）/ dismount（下船/下马）',
       },
       itemName: {
         type: 'string',
@@ -1260,9 +1302,34 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         default: '',
         description: '可选：优先乘坐该玩家所在双人船的空位（如主人玩家名）；留空时也会自动优先就近同乘有空位的双人船',
       },
+      targetName: {
+        type: 'string',
+        default: '',
+        description: '可选：划船模式（row）下要追随的玩家或实体名',
+      },
+      direction: {
+        type: 'string',
+        default: '',
+        description: '可选：划船模式（row）下的航行方向（north/south/east/west/northeast/northwest/southeast/southwest 或 北/南/东/西/东北/东南/西北/西南）',
+      },
       position: {
         type: 'object',
-        description: '可选：指定放船水面坐标或目标载具附近坐标 { x, y, z }',
+        description: '可选：指定放船水面坐标、目标载具附近坐标或划船目的地坐标 { x, y, z }',
+      },
+      distance: {
+        type: 'number',
+        default: 3,
+        description: '划船模式（row）的到达判定距离（格，1–12，默认 3）',
+      },
+      durationMs: {
+        type: 'number',
+        default: 12000,
+        description: '划船模式（row）的最长持续时间（毫秒，500–30000，默认 12000）',
+      },
+      autoDismountAtShore: {
+        type: 'boolean',
+        default: false,
+        description: '划船模式（row）靠岸或遇陆地阻挡时是否自动下船（默认 false）',
       },
       maxDistance: {
         type: 'number',
@@ -1396,7 +1463,7 @@ export async function run(api, params) {
 - \`api.sense.findPlayer({ name?, maxDistance? })\`: returns \`{ found, handle?, name?, position?, distance?, crouching?, lookingAtSelf?, gazeDot?, lineOfSight?, sheltered? }\`.
 - \`api.sense.findEntity({ name?, kind?, category?, maxDistance? })\`: searches visible entities (pass \`kind: 'item'\` or \`category: 'hostileMob'\`).
 - \`api.sense.findBlock({ blockName?, blockNames?, minDy?, maxDy?, excludePositions?, naturalResourceOnly?, maxDistance? })\`: searches visible diggable blocks (\`maxDistance\` 1..32, default 16).
-- \`api.sense.findUtilityBlock({ kind?, maxDistance?, includeBaseAnchor?, onlyClosed?, onlyInteractable?, onlyUnoccupied?, preferNear?, excludePositions? })\`: finds nearby utility block (\`'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door'\`, \`maxDistance\` 1..48, default 12, consults WorldLedger fixed-base anchors when \`includeBaseAnchor !== false\`); returns \`{ found, kind?, name?, position?, distance?, selfPlaced?, isFixedBase?, source?, open?, interactable?, occupied? }\`.
+- \`api.sense.findUtilityBlock({ kind?, maxDistance?, includeBaseAnchor?, onlyClosed?, onlyInteractable?, onlyUnoccupied?, preferNear?, excludePositions? })\`: finds nearby utility block (\`'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door' | 'anvil'\`, \`maxDistance\` 1..48, default 12, consults WorldLedger fixed-base anchors when \`includeBaseAnchor !== false\`); returns \`{ found, kind?, name?, position?, distance?, selfPlaced?, isFixedBase?, source?, open?, interactable?, occupied? }\`.
 - \`api.sense.findMineRoute({ target, from?, minYDelta?, maxEnterDist?, maxExitHorizDist? })\`: finds a recorded mine passage or staircase tunnel bridging cross-layer vertical travel (\`minYDelta\` default 12); returns \`{ found, direction?, waypoints?, passage?, verticalCovered?, totalEstimatedDistance?, reason? }\`.
 - \`api.sense.findSafeSpot({ around?, minRadius?, maxRadius?, avoidSelfRadius?, maxYDelta?, requireLineOfSight?, requireAirFeet?, requireSheltered?, requireEnclosedShelter?, preferSheltered?, seed? })\`: finds a safe walkable stroll or sheltered spot within radius.
 - \`api.sense.inspectShelterArea({ searchRadius?, allowStoneBurrow?, pickaxeTier? })\`: returns \`{ playerStructureNearby: { blocked, reason, structureName?, position? }, burrow: { found, burrowStyle?, clearPositions?, alternatives?, ... }, flatHut: { found, clearPositions?, alternatives?, ... } }\` after checking player structure protection, hillside burrow (\`2x2x3\` / \`1x2x2\`), and flat \`3x3\` hut candidates.
@@ -1409,7 +1476,7 @@ export async function run(api, params) {
 - \`api.sense.worldLedger({ action?: 'fingerprint' | 'find_base_utility' | 'list_containers', kind?, maxDistance?, excludePositions?, limit? })\`: read-only query of isolated per-world \`WorldLedger\` fingerprint, fixed-base utility anchors, & honest chest container snapshots (no chest locks or missing-item alerts).
 - \`api.sense.combatReadiness({ ownerName?, targetName?, targetHandle?, maxDistance?, ownerCombat? })\`: deterministic readonly combat readiness evaluation returning \`{ action: 'engage' | 'skirmish_assist' | 'retreat', reason, hardRedline, hardRedlines, weaponTier, bestWeapon, hasShield, shieldEquipped, powerScore, rawThreatScore, effectiveThreatScore, creeperWithinRedline, nearestCreeperPosition, nearestThreatPosition, ownerInCombat, suppressed, recentAttacker, recommendedTarget, shouldInterject }\`.
 - \`api.sense.inventory({ tableSearchRadius? })\`: returns \`{ readable, emptySlots, totalSlots, usedSlots, items, partialSlotRooms, tools, keyMaterials, heldItemName, offHandItemName, recommendedToolUpgrade }\`.
-- \`api.sense.vitals()\`: returns \`{ health, food, airborne, onGround, position, heldItem, timeOfDay, day, isRaining, thunderState, isSleeping, dimension, msSinceLastDrop, sheltered, enclosedSheltered, inWater, onDryLand, oxygenLevel, inVehicle, vehicleName, vehiclePassengers }\`.
+- \`api.sense.vitals()\`: returns \`{ health, food, airborne, onGround, position, heldItem, timeOfDay, day, isRaining, thunderState, isSleeping, dimension, msSinceLastDrop, sheltered, enclosedSheltered, inWater, onDryLand, oxygenLevel, inVehicle, inBoat, isVehicleDriver, vehicleDriverName, vehicleName, vehiclePassengers }\`.
 - \`api.sense.blueprintStore({ action?: 'list' | 'get' | 'verify', id? })\`: reads persisted per-world architectural blueprints and live anti-x-ray integrity reports (\`missing\`, \`wrongBlocks\`, \`blockedAir\`, \`materialShortfall\`).
 - \`api.actions.moveNear({ position, finalPosition?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: pathfinds near target position (optional \`finalPosition\` is only pre-checked against autonomy radius before multi-hop movement; \`optional: true\` prevents transient path/timeout failures from tripping stuck watchdog).
 - \`api.actions.moveTo({ position, x?, y?, z?, distance?, verticalTolerance?, requireLineOfSight?, timeoutMs?, optional? })\`: harmlessly walks near a target coordinate (in Idle Slot, strictly read-only movement without digging or placing).
@@ -1429,6 +1496,7 @@ export async function run(api, params) {
 - \`api.actions.placeBoat({ position?, itemName?, radius? })\`: launches a \`*_boat\` / \`*_raft\` item from inventory onto reachable open water (or land fallback) and verifies the spawned boat entity.
 - \`api.actions.mountVehicle({ handle?, vehicleName?, preferPlayerName?, maxDistance? })\`: boards a reachable nearby boat/minecart (prefers an open seat in \`preferPlayerName\`'s 2-person boat; skips full vehicles).
 - \`api.actions.dismountVehicle()\`: safely dismounts the currently ridden boat/vehicle.
+- \`api.actions.steerBoat({ position?, targetName?, handle?, direction?, distance?, timeoutMs?, continuous?, autoDismountAtShore? })\`: rows a ridden boat when seated in the driver seat (\`passengers[0]\`) with 20Hz vanilla physics, obstacle lookahead, and \`steer_boat\` + \`vehicle_move\` packets.
 - \`api.actions.castFishing({ position?, radius?, timeoutMs? })\`: aims at reachable open water with \`fishing_rod\`, casts and reels in on bite (retracting cleanly on abort/timeout), returning caught item deltas.
 - \`api.actions.manageBlueprint({ action: 'sync_verify' | 'delete', id? })\`: syncs post-build integrity verification or removes persisted architectural blueprints.
 - \`api.actions.noteProgress({ label? })\`: throttled (>=1000ms) progress heart-beat requiring genuine position shift (>=2 blocks) or newly visited sector before refreshing supervisor progress.
@@ -1451,6 +1519,7 @@ export async function run(api, params) {
 - \`api.actions.huntPassiveFood({ handle?, species?, maxKills?, maxDistance?, minHp?, creeperSafeDistance?, hostileSafeDistance? })\`: engine-gated hunting of edible wildlife (max 64 kills per run; blocks players, allies, hostiles/creepers, villagers, golems, tameables, named/leashed/tamed/enclosed livestock).
 - \`api.actions.useChest({ position, action?: 'inspect' | 'deposit' | 'withdraw' | 'sort', itemName?, count?, items? })\`: inspects, deposits to, withdraws from, or merges & sorts slots inside reachable chests, trapped chests, or barrels with shared 1.21.1 window lock & ActionLog audit.
 - \`api.actions.useFurnace({ position, action?: 'inspect' | 'load' | 'take_output' | 'take_fuel' | 'take_all', inputItem?, inputCount?, fuelItem?, fuelCount?, collectExistingOutputFirst? })\`: inspects, auto-picks standard fuel (or accepts non-standard \`fuelItem\` only when \`mc_run_behavior\` sets \`ignoreDanger: true\`), or takes output/fuel from reachable furnaces, blast furnaces, or smokers with shared 1.21.1 window lock & ActionLog audit.
+- \`api.actions.useAnvil({ position, mode?: 'rename' | 'combine', itemName, newName?, secondItem?, count?, renameAll? })\`: renames name tags/gear (splitting 1 item by default on stacks) or combines/repairs enchanted gear at a reachable anvil with shared 1.21.1 window lock, XP validation, item-safe cleanup, and ActionLog audit.
 - \`api.actions.stopMove()\` / \`api.actions.stopMovement()\`: clears movement goals and control states.
 - \`api.sleep(ms)\`: sleeps up to \`ms\` ms; resolves early with \`false\` when aborted.
 - \`api.log(msg)\`: appends a diagnostic log line.

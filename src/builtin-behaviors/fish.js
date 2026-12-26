@@ -201,9 +201,14 @@ async function resolveFishingSpot(api, explicitPos, searchRadius, stayInPlace) {
       }
     }
     waterCandidates.sort((a, b) => {
-      const sa = Math.hypot(a.x + 0.5 - selfPos.x, a.z + 0.5 - selfPos.z) + Math.abs(a.y - selfPos.y) * 0.35;
-      const sb = Math.hypot(b.x + 0.5 - selfPos.x, b.z + 0.5 - selfPos.z) + Math.abs(b.y - selfPos.y) * 0.35;
-      return sa - sb;
+      const score = (w) => {
+        const h = Math.hypot(w.x + 0.5 - selfPos.x, w.z + 0.5 - selfPos.z);
+        const drop = Math.max(0, selfPos.y - w.y);
+        const idealH = drop >= 2 ? 4.5 : 3.4;
+        const nearBankPenalty = drop >= 2 && h < 2.4 ? 3.5 : 0;
+        return Math.abs(h - idealH) * 0.9 + Math.abs(w.y - selfPos.y) * 0.35 + nearBankPenalty;
+      };
+      return score(a) - score(b);
     });
   }
   if (waterCandidates.length === 0) {
@@ -322,7 +327,7 @@ export async function run(api, params) {
       }
     }
 
-    const remainingMs = Math.max(4_000, Math.min(55_000, deadline - Date.now()));
+    const remainingMs = Math.max(4_000, Math.min(45_000, deadline - Date.now()));
     castsAttempted += 1;
     const castRes = await api.actions.castFishing({
       position: waterPos,

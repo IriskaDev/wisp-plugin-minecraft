@@ -4669,8 +4669,8 @@ await test('4. build_temp_shelter.js L1/L2/L3(山壁洞与平地3x3带门火把�
 // =========================================================================
 await test('5. 叙事中文化无泄漏、35 内置脚本契约全过、PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与 15 工具基线', async () => {
   assert.equal(BUILTIN_MODE_NAMES.length, 0);
-  assert.equal(BUILTIN_TASK_NAMES.length, 35);
-  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 35);
+  assert.equal(BUILTIN_TASK_NAMES.length, 37);
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 37);
   assert.equal(MC_TOOL_NAMES.length, 15);
   assert.ok(MC_TOOL_NAMES.includes('mc_set_idle'));
   assert.ok(MC_TOOL_NAMES.includes('mc_tactic'));
@@ -4693,7 +4693,7 @@ await test('5. 叙事中文化无泄漏、35 内置脚本契约全过、Playbook
 
   const runner5 = new WorkerScriptRunner();
   const loaded = loadBuiltinBehaviors();
-  assert.equal(loaded.length, 35);
+  assert.equal(loaded.length, 37);
   for (const entry of loaded) {
     const vRes = await runner5.validateScript(entry.code, 1000);
     assert.equal(vRes.ok, true, `${entry.name} 运行时静态校验通过: ${JSON.stringify(vRes)}`);

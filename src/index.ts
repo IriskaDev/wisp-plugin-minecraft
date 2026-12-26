@@ -211,6 +211,9 @@ export {
   McConnection,
   MineflayerSession,
   installScaffoldingPhysicsPatch,
+  installSlotComponentProtocolPatch,
+  installWindowInventorySafetyPatch,
+  patchProtocolSlotComponentsForVersion,
   makeMineflayerFactory,
   resolveMineflayerVersion,
   classifyMcEntity,
@@ -303,7 +306,10 @@ export {
 export { type MacroTopographySnapshot } from './perception/macro-topography.js';
 
 export {
+  ANVIL_BLOCKS,
+  isAnvilBlockName,
   isFurnaceSafeToReclaimSnapshot,
+  useAnvil,
   type FurnaceReclaimSafetyResult,
 } from './primitives/container.js';
 
@@ -334,6 +340,7 @@ export {
   interactEntity,
   isSignBlockName,
   readEntityTameSitState,
+  readItemCustomName,
   updateSignBlock,
   useItemOnBlock,
 } from './primitives/interaction.js';

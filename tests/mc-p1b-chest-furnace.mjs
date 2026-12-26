@@ -76,6 +76,7 @@ const {
 const {
   useChestContainer,
   useFurnace,
+  useAnvil,
   inspectChest,
   depositToChest,
   withdrawFromChest,
@@ -86,6 +87,11 @@ const {
   isSafeFurnaceFuelName,
   pickBestSafeFuel,
 } = await importDist('primitives/container.js');
+const {
+  hasItemCustomName,
+  readItemCustomName,
+  interactEntity,
+} = await importDist('primitives/interaction.js');
 const { McConnection } = await importDist('connection/bot-session.js');
 const { McNarrativeTracker } = await importDist('perception/narrative.js');
 const { McReflexChannels } = await importDist('reflex/channels.js');
@@ -177,6 +183,7 @@ function makeSim1211ContainerWorld(options = {}) {
   };
   bot.health = 20;
   bot.food = 20;
+  bot.experience = options.experience ? { ...options.experience } : { level: 5, points: 55, progress: 0 };
   bot.time = { timeOfDay: 6000, day: 1 };
   bot.isRaining = false;
   bot.thunderState = 0;
@@ -331,42 +338,77 @@ function makeSim1211ContainerWorld(options = {}) {
     serverBagSlots[45] = makeItem(options.offhandSlot.name, options.offhandSlot.count, 45);
   }
 
+  const toNotchWithComponents = (item) => {
+    const notch = Item.toNotch(item);
+    if (!item || !notch || notch.present !== true) return notch;
+    const comps = Array.isArray(notch.components) ? [...notch.components] : [];
+    const seen = new Set(comps.map((c) => c?.type));
+    if (item.componentMap && typeof item.componentMap.entries === 'function') {
+      for (const [k, v] of item.componentMap.entries()) {
+        if (!v || seen.has(k)) continue;
+        if (k === 'custom_name') {
+          const text = typeof v.data === 'string' ? v.data : (v.data?.value ?? null);
+          if (typeof text === 'string' && text !== '') {
+            comps.push({ type: 'custom_name', data: { type: 'string', value: text } });
+            seen.add(k);
+          }
+        } else if (k === 'damage' && typeof v.data === 'number') {
+          comps.push({ type: 'damage', data: v.data });
+          seen.add(k);
+        }
+      }
+    }
+    if (comps.length !== (notch.components?.length ?? 0)) {
+      return {
+        ...notch,
+        addedComponentCount: comps.length,
+        components: comps,
+      };
+    }
+    return notch;
+  };
+
   const sendBagSync = () => {
-    const bagItems = serverBagSlots.slice(0, 46).map((it) => Item.toNotch(it));
+    const bagItems = serverBagSlots.slice(0, 46).map((it) => toNotchWithComponents(it));
     client.emit('window_items', {
       windowId: 0,
       stateId: 1,
       items: bagItems,
-      carriedItem: Item.toNotch(serverCursor),
+      carriedItem: toNotchWithComponents(serverCursor),
     });
   };
 
   const buildWindowNotchItems = (srvWin) => {
     const arr = [];
     for (let i = 0; i < srvWin.slotCount; i += 1) {
-      arr.push(Item.toNotch(srvWin.containerSlots[i] ?? null));
+      arr.push(toNotchWithComponents(srvWin.containerSlots[i] ?? null));
     }
     for (let j = 9; j <= 44; j += 1) {
-      arr.push(Item.toNotch(serverBagSlots[j] ?? null));
+      arr.push(toNotchWithComponents(serverBagSlots[j] ?? null));
     }
     return arr;
   };
 
-  const syncBagSlotFromWindow = (srvWin, winSlot, item) => {
+  const syncBagSlotFromWindow = (srvWin, winSlot, item, preserveComponents = false) => {
     if (winSlot >= srvWin.slotCount && winSlot < srvWin.slotCount + 36) {
       const invSlot = 9 + (winSlot - srvWin.slotCount);
-      serverBagSlots[invSlot] = item ? makeItem(item.name, item.count, invSlot) : null;
+      if (preserveComponents && item) {
+        item.slot = invSlot;
+        serverBagSlots[invSlot] = item;
+      } else {
+        serverBagSlots[invSlot] = item ? makeItem(item.name, item.count, invSlot) : null;
+      }
     }
   };
 
-  const applyServerSlotPut = (srvWin, packet) => {
+  const applyServerSlotPut = (srvWin, packet, preserveComponents = false) => {
     for (const ch of packet.changedSlots ?? []) {
       const loc = ch.location;
       const item = Item.fromNotch(ch.item);
       if (loc >= 0 && loc < srvWin.slotCount) {
         srvWin.containerSlots[loc] = item;
       } else {
-        syncBagSlotFromWindow(srvWin, loc, item);
+        syncBagSlotFromWindow(srvWin, loc, item, preserveComponents);
       }
       client.emit('set_slot', {
         windowId: srvWin.id,
@@ -376,6 +418,34 @@ function makeSim1211ContainerWorld(options = {}) {
       });
     }
     serverCursor = Item.fromNotch(packet.cursorItem);
+  };
+
+  const recomputeAnvil = (srvWin) => {
+    const slot0 = srvWin.containerSlots[0] ?? null;
+    const slot1 = srvWin.containerSlots[1] ?? null;
+    const name = typeof srvWin.anvilName === 'string' ? srvWin.anvilName : '';
+    let outItem = null;
+    let xpCost = 0;
+    let usedMats = 0;
+    if (slot0) {
+      try {
+        const res = Item.anvil(slot0, slot1, bot.game?.gameMode === 'creative', name || undefined);
+        if (res && res.item && (res.xpCost > 0 || bot.game?.gameMode === 'creative')) {
+          outItem = res.item;
+          xpCost = res.xpCost ?? 0;
+          usedMats = res.usedMats ?? 0;
+        }
+      } catch {
+        outItem = null;
+        xpCost = 0;
+        usedMats = 0;
+      }
+    }
+    srvWin.containerSlots[2] = outItem;
+    srvWin.anvilXpCost = xpCost;
+    srvWin.anvilUsedMats = usedMats;
+    client.emit('craft_progress_bar', { windowId: srvWin.id, property: 0, value: xpCost });
+    client.emit('set_slot', { windowId: srvWin.id, stateId: 1, slot: 2, item: toNotchWithComponents(outItem) });
   };
 
   client.write = (packetName, packet) => {
@@ -401,8 +471,10 @@ function makeSim1211ContainerWorld(options = {}) {
         bname === 'hopper' ||
         bname === 'dispenser' ||
         bname === 'dropper';
+      const isAnvilLike = bname === 'anvil' || bname === 'chipped_anvil' || bname === 'damaged_anvil';
       if (
         isChestLike ||
+        isAnvilLike ||
         bname === 'furnace' ||
         bname === 'blast_furnace' ||
         bname === 'smoker' ||
@@ -413,21 +485,26 @@ function makeSim1211ContainerWorld(options = {}) {
         const inventoryType =
           bname === 'crafting_table'
             ? 'minecraft:crafting'
-            : bname === 'furnace' || bname === 'blast_furnace' || bname === 'smoker'
-              ? `minecraft:${bname}`
-              : bname === 'hopper'
-                ? 'minecraft:hopper'
-                : bname === 'dispenser' || bname === 'dropper'
-                  ? 'minecraft:generic_3x3'
-                  : bname === 'shulker_box' || bname.endsWith('_shulker_box')
-                    ? 'minecraft:shulker_box'
-                    : 'minecraft:generic_9x3';
+            : isAnvilLike
+              ? 'minecraft:anvil'
+              : bname === 'furnace' || bname === 'blast_furnace' || bname === 'smoker'
+                ? `minecraft:${bname}`
+                : bname === 'hopper'
+                  ? 'minecraft:hopper'
+                  : bname === 'dispenser' || bname === 'dropper'
+                    ? 'minecraft:generic_3x3'
+                    : bname === 'shulker_box' || bname.endsWith('_shulker_box')
+                      ? 'minecraft:shulker_box'
+                      : 'minecraft:generic_9x3';
         let containerSlots;
         let slotCount;
         let furnaceRef = null;
         if (bname === 'crafting_table') {
           slotCount = 10;
           containerSlots = new Array(10).fill(null);
+        } else if (isAnvilLike) {
+          slotCount = 3;
+          containerSlots = new Array(3).fill(null);
         } else if (bname === 'furnace' || bname === 'blast_furnace' || bname === 'smoker') {
           slotCount = 3;
           if (!furnaceStates.has(key)) initFurnace(key);
@@ -477,6 +554,14 @@ function makeSim1211ContainerWorld(options = {}) {
       return;
     }
 
+    if (packetName === 'name_item') {
+      if (activeServerWin && activeServerWin.type === 'minecraft:anvil') {
+        activeServerWin.anvilName = typeof packet.name === 'string' ? packet.name : '';
+        recomputeAnvil(activeServerWin);
+      }
+      return;
+    }
+
     if (packetName === 'close_window') {
       if (currentOpenCount > 0) currentOpenCount -= 1;
       closeEvents.push({ windowId: packet.windowId });
@@ -501,7 +586,7 @@ function makeSim1211ContainerWorld(options = {}) {
               windowId: snap.id,
               stateId: 1,
               items: buildWindowNotchItems(snap),
-              carriedItem: Item.toNotch(serverCursor),
+              carriedItem: toNotchWithComponents(serverCursor),
             });
           }, 10);
         }
@@ -570,6 +655,31 @@ function makeSim1211ContainerWorld(options = {}) {
       if (!srvWin) return;
 
       const handleClick = () => {
+        if (srvWin.type === 'minecraft:anvil') {
+          applyServerSlotPut(srvWin, packet, true);
+          if (packet.slot === 2) {
+            srvWin.containerSlots[0] = null;
+            if (srvWin.anvilUsedMats > 0 && srvWin.containerSlots[1]) {
+              const rem = srvWin.containerSlots[1].count - srvWin.anvilUsedMats;
+              srvWin.containerSlots[1] = rem > 0 ? makeItem(srvWin.containerSlots[1].name, rem) : null;
+            } else if (srvWin.containerSlots[1]) {
+              srvWin.containerSlots[1] = null;
+            }
+            const cost = srvWin.anvilXpCost ?? 0;
+            if (bot.game?.gameMode !== 'creative' && bot.experience) {
+              bot.experience.level = Math.max(0, (bot.experience.level ?? 0) - cost);
+            }
+            srvWin.containerSlots[2] = null;
+            srvWin.anvilXpCost = 0;
+            srvWin.anvilUsedMats = 0;
+            client.emit('set_slot', { windowId: srvWin.id, stateId: 1, slot: 0, item: Item.toNotch(null) });
+            client.emit('set_slot', { windowId: srvWin.id, stateId: 1, slot: 1, item: Item.toNotch(srvWin.containerSlots[1]) });
+            client.emit('set_slot', { windowId: srvWin.id, stateId: 1, slot: 2, item: Item.toNotch(null) });
+          } else if (packet.slot === 0 || packet.slot === 1) {
+            recomputeAnvil(srvWin);
+          }
+          return;
+        }
         if (srvWin.blockName === 'crafting_table') {
           applyServerSlotPut(srvWin, packet);
           const planksInGrid = [1, 2, 3].filter((g) => srvWin.containerSlots[g]?.name?.endsWith('_planks')).length;
@@ -3678,6 +3788,560 @@ export async function run(api) {
           .filter((l) => String(l.summary ?? '').includes('取出成品'));
         assert.equal(takeLogs.length, 1, `应仅在烤齐后一次取出成品，实际: ${JSON.stringify(takeLogs.map((x) => x.summary))}`);
         assert.ok(String(takeLogs[0].summary).includes('×2'), takeLogs[0].summary);
+      } finally {
+        await rt.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- (l) partialRooms, multi-trip organize, double-chest sign dedupe, consolidation & smart store/fetch routing ----
+  await test('(l) 箱子 partialRooms、organize 多趟归仓/双箱去重/满格合堆/并空箱/未覆盖类归集与智能存取引流', async () => {
+    // 1. container.ts inspectChest 暴露 partialRooms
+    {
+      const sim = makeSim1211ContainerWorld({
+        serverDelayMs: 5,
+        chestSlots: {
+          '2,64,0': [
+            { name: 'cobblestone', count: 30 },
+            { name: 'egg', count: 6 },
+            { name: 'dirt', count: 64 },
+            ...new Array(24).fill(null),
+          ],
+        },
+      });
+      const adapted = adaptMineflayerBot(sim.bot);
+      const { ctx } = makeAliveCtx(5000);
+      const insRes = await inspectChest(adapted)({ position: { x: 2, y: 64, z: 0 } }, ctx);
+      assert.equal(insRes.outcome, 'success', JSON.stringify(insRes));
+      assert.equal(insRes.output.partialRooms?.cobblestone, 34, `cobblestone 30/64 应剩余 34，实际 ${JSON.stringify(insRes.output.partialRooms)}`);
+      assert.equal(insRes.output.partialRooms?.egg, 10, `egg 6/16 应剩余 10，实际 ${JSON.stringify(insRes.output.partialRooms)}`);
+      assert.equal(insRes.output.partialRooms?.dirt, undefined, '满组 64/64 dirt 不应出现在 partialRooms');
+    }
+
+    const builtins = loadBuiltinBehaviors();
+    const chestCode = builtins.find((b) => b.name === 'store_or_fetch_chest').code;
+    const runner = new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 });
+
+    const makeMockChestApi = ({
+      positions,
+      contents,
+      metaByPos,
+      signs = new Map(),
+      bag = { readable: true, emptySlots: 2, items: [], partialSlotRooms: {} },
+      ledgerContainers = [],
+      fullOnDeposit = new Set(),
+      onAction = null,
+    }) => {
+      const kOf = (p) => `${p.x},${p.y},${p.z}`;
+      const makeSnapshot = (k) => {
+        const m = contents.get(k) || new Map();
+        const meta = metaByPos.get(k) || { slotsTotal: 27, containerType: 'chest' };
+        const items = [...m.entries()].map(([itemName, count]) => ({ itemName, count }));
+        const partialRooms = {};
+        if (meta.partialRoomsOverride) {
+          Object.assign(partialRooms, meta.partialRoomsOverride);
+        } else {
+          for (const [n, c] of m.entries()) {
+            const ss = n.endsWith('_pickaxe') || n.endsWith('_sword') ? 1 : 64;
+            if (ss > 1 && c % ss !== 0) partialRooms[n] = ss - (c % ss);
+          }
+        }
+        const emptySlots =
+          typeof meta.emptySlotsOverride === 'number'
+            ? meta.emptySlotsOverride
+            : Math.max(0, meta.slotsTotal - items.length);
+        return { containerType: meta.containerType, slotsTotal: meta.slotsTotal, emptySlots, partialRooms, items };
+      };
+      return {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+          inventory: async () => bag,
+          worldLedger: async ({ action }) =>
+            action === 'list_containers' ? { ok: true, containers: ledgerContainers } : { ok: true },
+          findUtilityBlock: async ({ excludePositions = [] }) => {
+            const ex = new Set(excludePositions.map(kOf));
+            for (const p of positions) {
+              if (!ex.has(kOf(p))) return { found: true, position: p };
+            }
+            return { found: false };
+          },
+          inspectBlock: async ({ position }) => {
+            const txt = signs.get(kOf(position));
+            return txt ? { name: 'oak_wall_sign', signText: txt } : { name: 'air' };
+          },
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          noteProgress: async () => ({ ok: true }),
+          useChest: async (a) => {
+            const k = kOf(a.position);
+            onAction?.(a, k);
+            const meta = metaByPos.get(k) || { slotsTotal: 27, containerType: 'chest' };
+            const backingKey = meta.backingKey ?? k;
+            const m = contents.get(backingKey) || new Map();
+            if (a.action === 'inspect') {
+              return { ok: true, outcome: 'success', ...makeSnapshot(backingKey) };
+            }
+            if (a.action === 'withdraw') {
+              const transferred = [];
+              let totalCount = 0;
+              for (const spec of a.items || []) {
+                const avail = m.get(spec.itemName) || 0;
+                const moved = Math.min(avail, spec.count || avail);
+                if (moved > 0) {
+                  if (avail - moved <= 0) m.delete(spec.itemName);
+                  else m.set(spec.itemName, avail - moved);
+                  totalCount += moved;
+                  transferred.push({ itemName: spec.itemName, requested: spec.count || avail, moved, partial: moved < (spec.count || avail) });
+                } else {
+                  transferred.push({ itemName: spec.itemName, requested: spec.count || 0, moved: 0, partial: false, reason: 'item_not_in_chest' });
+                }
+              }
+              return { ok: totalCount > 0, outcome: totalCount > 0 ? 'success' : 'failure', totalCount, transferred, ...makeSnapshot(backingKey) };
+            }
+            if (a.action === 'deposit') {
+              if (fullOnDeposit.has(k)) {
+                return {
+                  ok: false,
+                  outcome: 'failure',
+                  reason: 'container_full',
+                  transferred: (a.items || []).map((s) => ({ itemName: s.itemName, requested: s.count || 0, moved: 0, partial: false, reason: 'container_full' })),
+                  ...makeSnapshot(backingKey),
+                };
+              }
+              const transferred = [];
+              let totalCount = 0;
+              for (const spec of a.items || []) {
+                const want = spec.count || 0;
+                let moved = want;
+                const bMeta = metaByPos.get(backingKey) || { slotsTotal: 27, containerType: 'chest' };
+                if (typeof bMeta.emptySlotsOverride === 'number' && bMeta.emptySlotsOverride === 0) {
+                  const room = bMeta.partialRoomsOverride?.[spec.itemName] ?? 0;
+                  moved = Math.min(want, room);
+                  if (bMeta.partialRoomsOverride && moved > 0) {
+                    bMeta.partialRoomsOverride[spec.itemName] = Math.max(0, room - moved);
+                  }
+                }
+                if (moved > 0) {
+                  m.set(spec.itemName, (m.get(spec.itemName) || 0) + moved);
+                  totalCount += moved;
+                  transferred.push({
+                    itemName: spec.itemName,
+                    requested: want,
+                    moved,
+                    partial: moved < want,
+                    ...(moved < want ? { reason: 'container_full' } : {}),
+                  });
+                } else {
+                  transferred.push({ itemName: spec.itemName, requested: want, moved: 0, partial: false, reason: 'container_full' });
+                }
+              }
+              return {
+                ok: totalCount > 0,
+                outcome: totalCount > 0 ? 'success' : 'failure',
+                ...(totalCount === 0 ? { reason: 'container_full' } : {}),
+                totalCount,
+                transferred,
+                ...makeSnapshot(backingKey),
+              };
+            }
+            if (a.action === 'sort') {
+              return { ok: true, outcome: 'success', stacksMerged: 0, swapsPerformed: 0, ...makeSnapshot(backingKey) };
+            }
+            return { ok: false, outcome: 'failure', reason: 'unknown' };
+          },
+        },
+      };
+    };
+
+    // 2. organize 多趟搬运 (>4 种) + 4 个双箱 (8 原格 > 旧上限 6) + 第二半告示牌 + 保护随身不可堆叠工具
+    {
+      const positions = [
+        { x: 1, y: 64, z: 0 }, { x: 2, y: 64, z: 0 }, // 双箱1: wood
+        { x: 4, y: 64, z: 0 }, { x: 5, y: 64, z: 0 }, // 双箱2: stone (告示牌挂在第二半 x=5)
+        { x: 7, y: 64, z: 0 }, { x: 8, y: 64, z: 0 }, // 双箱3: ores
+        { x: 10, y: 64, z: 0 }, { x: 11, y: 64, z: 0 }, // 双箱4: food
+      ];
+      const woodData = new Map([
+        ['oak_planks', 20],
+        ['cobblestone', 10],
+        ['stone_bricks', 12],
+        ['andesite', 8],
+        ['diorite', 6],
+        ['granite', 4],
+        ['iron_ingot', 9],
+        ['cooked_beef', 7],
+        ['iron_pickaxe', 1], // 与随身同名不可堆叠工具，必须跳过避免误存自己的工具
+      ]);
+      const contents = new Map([
+        ['1,64,0', woodData],
+        ['4,64,0', new Map([['stone', 10]])],
+        ['7,64,0', new Map([['coal', 12]])],
+        ['10,64,0', new Map([['bread', 10]])],
+      ]);
+      const metaByPos = new Map([
+        ['1,64,0', { backingKey: '1,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['2,64,0', { backingKey: '1,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['4,64,0', { backingKey: '4,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['5,64,0', { backingKey: '4,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['7,64,0', { backingKey: '7,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['8,64,0', { backingKey: '7,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['10,64,0', { backingKey: '10,64,0', slotsTotal: 54, containerType: 'chest' }],
+        ['11,64,0', { backingKey: '10,64,0', slotsTotal: 54, containerType: 'chest' }],
+      ]);
+      const signs = new Map([
+        ['1,65,0', '木料箱'],
+        ['5,65,0', '石材箱'], // 故意挂在第二半
+        ['7,65,0', '矿石箱'],
+        ['10,65,0', '食物箱'],
+      ]);
+      const orgRes = await runner.start(
+        chestCode,
+        { mode: 'organize', searchRadius: 16 },
+        makeMockChestApi({
+          positions,
+          contents,
+          metaByPos,
+          signs,
+          bag: {
+            readable: true,
+            emptySlots: 2,
+            items: [{ name: 'iron_pickaxe', count: 1 }, { name: 'diamond_sword', count: 1 }],
+            partialSlotRooms: {},
+          },
+        }),
+        { timeoutMs: 8000 },
+      ).done;
+      assert.equal(orgRes.output?.ok, true, JSON.stringify(orgRes));
+      assert.equal(orgRes.output?.chestsOrganized, 4, '4 个双箱（8 原格）去重后应全部覆盖');
+      assert.ok((orgRes.output?.tripsPerformed ?? 0) >= 3, `2 空背包格搬运 5 种石材应执行多趟，实际 trips=${orgRes.output?.tripsPerformed}`);
+      assert.equal(contents.get('1,64,0').has('cobblestone'), false);
+      assert.equal(contents.get('1,64,0').has('granite'), false, '第 5 种石材也应多趟搬完');
+      assert.equal(contents.get('4,64,0').get('granite'), 4);
+      assert.equal(contents.get('7,64,0').get('iron_ingot'), 9);
+      assert.equal(contents.get('10,64,0').get('cooked_beef'), 7, '第 4 个双箱（食物箱）应正常收到熟牛肉');
+      assert.equal(contents.get('1,64,0').get('iron_pickaxe'), 1, '与随身同名的不可堆叠工具必须跳过以免误存自己的工具');
+    }
+
+    // 3A. 目标箱 emptySlots === 0 但有 partialRooms 时，跨箱合堆
+    {
+      const positions = [{ x: 1, y: 64, z: 0 }, { x: 3, y: 64, z: 0 }];
+      const contents = new Map([
+        ['1,64,0', new Map([['oak_log', 10], ['cobblestone', 16]])],
+        ['3,64,0', new Map([['cobblestone', 40]])],
+      ]);
+      const metaByPos = new Map([
+        ['1,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['3,64,0', { slotsTotal: 27, containerType: 'chest', emptySlotsOverride: 0, partialRoomsOverride: { cobblestone: 24 } }],
+      ]);
+      const signs = new Map([['1,65,0', '木料箱'], ['3,65,0', '石材箱']]);
+      const resA = await runner.start(
+        chestCode,
+        { mode: 'organize', searchRadius: 12 },
+        makeMockChestApi({ positions, contents, metaByPos, signs }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(resA.output?.ok, true, JSON.stringify(resA));
+      assert.equal(contents.get('1,64,0').has('cobblestone'), false, '源箱圆石应并入满格目标箱的未满堆');
+      assert.equal(contents.get('3,64,0').get('cobblestone'), 56);
+    }
+
+    // 3B. 3 个无告示牌箱子：冗余石材箱被搬空 (emptiedChests >= 1)
+    {
+      const positions = [{ x: 1, y: 64, z: 0 }, { x: 3, y: 64, z: 0 }, { x: 5, y: 64, z: 0 }];
+      const contents = new Map([
+        ['1,64,0', new Map([['cobblestone', 30]])],
+        ['3,64,0', new Map([['cobblestone', 12]])],
+        ['5,64,0', new Map([['oak_log', 20]])],
+      ]);
+      const metaByPos = new Map([
+        ['1,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['3,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['5,64,0', { slotsTotal: 27, containerType: 'chest' }],
+      ]);
+      const resB = await runner.start(
+        chestCode,
+        { mode: 'organize', searchRadius: 12 },
+        makeMockChestApi({ positions, contents, metaByPos }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(resB.output?.ok, true, JSON.stringify(resB));
+      assert.equal(resB.output?.emptiedChests, 1, '冗余圆石箱应被搬空');
+      assert.equal(contents.get('3,64,0').size, 0);
+      assert.equal(contents.get('1,64,0').get('cobblestone'), 42);
+    }
+
+    // 3C. 2 个有告示牌箱子（木/石），双方都含未覆盖类别 iron_ingot -> 集中归集到同一箱
+    {
+      const positions = [{ x: 1, y: 64, z: 0 }, { x: 3, y: 64, z: 0 }];
+      const contents = new Map([
+        ['1,64,0', new Map([['oak_log', 10], ['iron_ingot', 12]])],
+        ['3,64,0', new Map([['cobblestone', 10], ['iron_ingot', 4]])],
+      ]);
+      const metaByPos = new Map([
+        ['1,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['3,64,0', { slotsTotal: 27, containerType: 'chest' }],
+      ]);
+      const signs = new Map([['1,65,0', '木料箱'], ['3,65,0', '石材箱']]);
+      const resC = await runner.start(
+        chestCode,
+        { mode: 'organize', searchRadius: 12 },
+        makeMockChestApi({ positions, contents, metaByPos, signs }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(resC.output?.ok, true, JSON.stringify(resC));
+      assert.equal(contents.get('1,64,0').get('iron_ingot'), 16, '未覆盖类别应集中到持有最多的一箱');
+      assert.equal(contents.get('3,64,0').has('iron_ingot'), false);
+    }
+
+    // 4. 智能未指定坐标 store：分流到同类/告示牌箱 + 满箱溢出回退
+    {
+      const woodPos = { x: 4, y: 64, z: 0 };
+      const stonePos = { x: 6, y: 64, z: 0 };
+      const emptyPos = { x: 2, y: 64, z: 0 }; // 最近但空箱
+      const contents = new Map([
+        ['2,64,0', new Map()],
+        ['4,64,0', new Map([['oak_log', 10]])],
+        ['6,64,0', new Map([['cobblestone', 10]])],
+      ]);
+      const metaByPos = new Map([
+        ['2,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['4,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['6,64,0', { slotsTotal: 27, containerType: 'chest' }],
+      ]);
+      const ledgerContainers = [
+        { pos: woodPos, containerType: 'chest', items: [{ itemName: 'oak_log', count: 10 }], stale: false },
+        { pos: stonePos, containerType: 'chest', items: [{ itemName: 'cobblestone', count: 10 }], stale: false },
+      ];
+      const storeRes = await runner.start(
+        chestCode,
+        {
+          mode: 'store',
+          items: [
+            { itemName: 'oak_log', count: 8 },
+            { itemName: 'cobblestone', count: 10 },
+          ],
+        },
+        makeMockChestApi({ positions: [emptyPos, woodPos, stonePos], contents, metaByPos, ledgerContainers }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(storeRes.output?.ok, true, JSON.stringify(storeRes));
+      assert.equal(contents.get('4,64,0').get('oak_log'), 18, 'oak_log 应智能存入已有同类箱而非最近空箱');
+      assert.equal(contents.get('6,64,0').get('cobblestone'), 20, 'cobblestone 应智能存入已有同类箱');
+      assert.equal(contents.get('2,64,0').size, 0, '最近的空箱不应被塞入同类物');
+
+      // 满箱回退：木料箱满时自动溢出到附近空箱
+      const overflowRes = await runner.start(
+        chestCode,
+        { mode: 'store', itemName: 'oak_log', count: 5 },
+        makeMockChestApi({
+          positions: [emptyPos, woodPos, stonePos],
+          contents,
+          metaByPos,
+          ledgerContainers,
+          fullOnDeposit: new Set(['4,64,0']),
+        }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(overflowRes.output?.ok, true, JSON.stringify(overflowRes));
+      assert.equal(contents.get('2,64,0').get('oak_log'), 5, '匹配箱满时应自动回退存入其他可用箱');
+    }
+
+    // 5. 智能未指定坐标 fetch：优先打开 worldLedger 中记录含有目标物的箱子
+    {
+      const emptyPos = { x: 2, y: 64, z: 0 };
+      const gemPos = { x: 8, y: 64, z: 0 };
+      const contents = new Map([
+        ['2,64,0', new Map()],
+        ['8,64,0', new Map([['diamond', 3]])],
+      ]);
+      const metaByPos = new Map([
+        ['2,64,0', { slotsTotal: 27, containerType: 'chest' }],
+        ['8,64,0', { slotsTotal: 27, containerType: 'chest' }],
+      ]);
+      const ledgerContainers = [
+        { pos: gemPos, containerType: 'chest', items: [{ itemName: 'diamond', count: 3 }], stale: false },
+      ];
+      const openedKeys = [];
+      const fetchRes = await runner.start(
+        chestCode,
+        { mode: 'fetch', itemName: 'diamond', count: 2 },
+        makeMockChestApi({
+          positions: [emptyPos, gemPos],
+          contents,
+          metaByPos,
+          ledgerContainers,
+          onAction: (a, k) => { if (a.action === 'withdraw') openedKeys.push(k); },
+        }),
+        { timeoutMs: 5000 },
+      ).done;
+      assert.equal(fetchRes.output?.ok, true, JSON.stringify(fetchRes));
+      assert.equal(fetchRes.output?.totalCount, 2);
+      assert.deepEqual(openedKeys, ['8,64,0'], '未指定坐标 fetch 应直奔 worldLedger 记录的目标箱，不先翻空箱');
+    }
+  });
+
+  // ---- (m) MC 1.21.1 useAnvil + use_anvil + interactEntity 优先已刻字命名牌 + mc_inventory customNames/xpLevel + drop_to_player 中文 ----
+  await test('(m) 铁砧刻字/修理、优先使用已刻字命名牌、mc_inventory 暴露 customNames/xpLevel 与 drop_to_player 中文解析', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mc-p1b-anvil-'));
+    try {
+      const catEntity = {
+        id: 77,
+        name: 'cat',
+        type: 'animal',
+        position: new Vec3(1.5, 64, 0),
+        metadata: [],
+      };
+      const sim = makeSim1211ContainerWorld({
+        serverDelayMs: 5,
+        experience: { level: 5, points: 55, progress: 0 },
+        setupBlocks(putBlock) {
+          putBlock(0, 64, 2, 'anvil');
+        },
+        entities: { 77: catEntity },
+        initialBag: [
+          { name: 'name_tag', count: 3 },
+          { name: 'iron_pickaxe', count: 1 },
+          { name: 'iron_ingot', count: 4 },
+        ],
+      });
+      // Give the iron_pickaxe some damage
+      const pickInBag = sim.bot.inventory.items().find((it) => it.name === 'iron_pickaxe');
+      if (pickInBag) {
+        pickInBag.durabilityUsed = 120;
+      }
+      // Track player for drop_to_player test
+      sim.bot.entities[88] = {
+        id: 88,
+        name: 'player',
+        username: 'IriskaDev',
+        type: 'player',
+        position: new Vec3(1, 64, 0),
+        yaw: 0,
+        pitch: 0,
+      };
+      sim.bot.players.IriskaDev = { username: 'IriskaDev', gamemode: 0, entity: sim.bot.entities[88] };
+
+      const activatedEntities = [];
+      sim.bot.activateEntity = async (ent) => {
+        activatedEntities.push({ id: ent.id, held: sim.bot.heldItem ? { name: sim.bot.heldItem.name, customName: readItemCustomName(sim.bot.heldItem) } : null });
+      };
+      sim.bot.toss = async (itemType, _meta, count) => {
+        const it = sim.bot.inventory.items().find((x) => x.type === itemType);
+        if (it) {
+          const dropN = Math.min(it.count, count ?? it.count);
+          if (it.count - dropN <= 0) sim.bot.inventory.updateSlot(it.slot, null);
+          else sim.bot.inventory.updateSlot(it.slot, makeItem(it.name, it.count - dropN, it.slot));
+        }
+      };
+
+      const scriptRunner = new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 });
+      const scriptStore = new BehaviorScriptStore({
+        dataDir: tmpDir,
+        builtins: loadBuiltinBehaviors(),
+        validator: scriptRunner,
+        apiReference: BEHAVIOR_API_REFERENCE,
+      });
+      const rt = new CharacterRuntime({
+        entityId: 'ent_p1b_anvil',
+        username: 'Jiminai',
+        connection: await makeConnectedRuntimeConn(sim.bot),
+        haltBarrier: new PerEntityHaltBarrier('ent_p1b_anvil'),
+        reflexChannels: new McReflexChannels(),
+        narrative: new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } }),
+        scriptRunner,
+        scriptStore,
+        defaultViewDistance: 24,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 12_000,
+        defaultMode: null,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 250,
+        now: () => Date.now(),
+      });
+
+      const runBehavior = async (name, params, timeoutMs = 8000) => {
+        const startRes = await rt.runBehavior(name, params);
+        assert.equal(startRes.ok, true, JSON.stringify(startRes));
+        await waitFor(
+          () =>
+            rt.getStatus().activeBehavior === null &&
+            rt.getStatus().recentOutcomes.some((o) => o.runId === startRes.runId),
+          timeoutMs,
+          15,
+        );
+        return rt.getStatus().recentOutcomes.find((o) => o.runId === startRes.runId).output;
+      };
+
+      try {
+        // 1. use_anvil 自动寻附近铁砧 + 只拆 1 张命名牌改名为「紫苏」
+        const renameOut = await runBehavior('use_anvil', {
+          mode: 'rename',
+          itemName: '命名牌',
+          newName: '紫苏',
+        });
+        assert.equal(renameOut.ok, true, `rename 应成功: ${JSON.stringify(renameOut)}`);
+        assert.equal(renameOut.customName, '紫苏');
+        assert.equal(renameOut.xpCost, 1);
+        assert.equal(sim.bot.experience.level, 4);
+        assert.ok(sim.rawWirePackets.some((p) => p.packetName === 'name_item' && p.packet.name === '紫苏'));
+
+        const tagsAfter = sim.bot.inventory.items().filter((it) => it.name === 'name_tag');
+        const namedTags = tagsAfter.filter((it) => hasItemCustomName(it));
+        const blankTags = tagsAfter.filter((it) => !hasItemCustomName(it));
+        assert.equal(namedTags.length, 1, `应只有 1 张命名牌被改名: ${JSON.stringify(tagsAfter.map((x) => ({ c: x.count, n: readItemCustomName(x) })))}`);
+        assert.equal(readItemCustomName(namedTags[0]), '紫苏');
+        assert.equal(blankTags.reduce((a, b) => a + b.count, 0), 2, '其余 2 张命名牌应保持空白');
+
+        // 2. mc_inventory 暴露 xpLevel 与 customNames
+        const invRes = await rt.handleInventoryTool({ itemFilter: '命名牌', includeLedger: false });
+        assert.equal(invRes.ok, true);
+        assert.equal(invRes.xpLevel, 4);
+        assert.ok(invRes.items.some((it) => it.name === 'name_tag' && Array.isArray(it.customNames) && it.customNames.includes('紫苏')), JSON.stringify(invRes.items));
+
+        // 3. interactEntity 应优先挑选已刻字的命名牌「紫苏」，而非空白命名牌
+        const adapted = adaptMineflayerBot(sim.bot);
+        const { ctx } = makeAliveCtx(5000);
+        const ieRes = await interactEntity(adapted)({ handle: '77', itemName: 'name_tag' }, ctx);
+        assert.equal(ieRes.outcome, 'success', `interactEntity 应优先选用已刻字命名牌: ${JSON.stringify(ieRes)}`);
+        assert.equal(activatedEntities.at(-1)?.held?.name, 'name_tag');
+        assert.equal(activatedEntities.at(-1)?.held?.customName, '紫苏');
+
+        // 4. 经验不足 (level=0) 安全拒绝并归还物品不吞牌
+        sim.bot.experience.level = 0;
+        const lowXpRes = await useAnvil(adapted)({ position: { x: 0, y: 64, z: 2 }, mode: 'rename', itemName: 'name_tag', newName: '团子' }, ctx);
+        assert.equal(lowXpRes.outcome, 'failure');
+        assert.equal(lowXpRes.reason, 'insufficient_xp', JSON.stringify(lowXpRes));
+        assert.equal(lowXpRes.output?.requiredLevel, 1);
+        assert.equal(lowXpRes.output?.currentLevel, 0);
+        const tagsAfterFail = sim.bot.inventory.items().filter((it) => it.name === 'name_tag');
+        assert.equal(tagsAfterFail.reduce((a, b) => a + b.count, 0), 3, '经验不足失败时必须安全归还全部命名牌');
+
+        // 5. use_anvil combine 修理+顺带改名铁镐
+        sim.bot.experience.level = 5;
+        const combineOut = await runBehavior('use_anvil', {
+          mode: 'combine',
+          itemName: 'iron_pickaxe',
+          secondItem: 'iron_ingot',
+          newName: '猫猫镐',
+        });
+        assert.equal(combineOut.ok, true, `combine 应成功: ${JSON.stringify(combineOut)}`);
+        assert.equal(combineOut.resultItem, 'iron_pickaxe');
+        assert.equal(combineOut.customName, '猫猫镐');
+        const repairedPick = sim.bot.inventory.items().find((it) => it.name === 'iron_pickaxe');
+        assert.ok(repairedPick && readItemCustomName(repairedPick) === '猫猫镐');
+
+        // 6. drop_to_player 支持中文物品名「命名牌」
+        const dropOut = await runBehavior('drop_to_player', {
+          itemName: '命名牌',
+          count: 1,
+          targetName: 'IriskaDev',
+        });
+        assert.equal(dropOut.ok, true, `drop_to_player 中文「命名牌」应成功解析递出: ${JSON.stringify(dropOut)}`);
+        assert.equal(dropOut.itemName, 'name_tag');
       } finally {
         await rt.dispose();
       }

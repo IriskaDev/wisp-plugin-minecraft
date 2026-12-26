@@ -42,6 +42,7 @@ import { McNarrativeTracker } from '../dist/perception/narrative.js';
 import { McReflexChannels } from '../dist/reflex/channels.js';
 import {
   adoptLiveWorldIntoBlueprint,
+  buildBlueprintSupersedingIndex,
   resolveEffectiveAcceptGroup,
 } from '../dist/runtime/blueprint-store.js';
 import { renderBlueprintQuadPreview } from '../dist/runtime/blueprint-preview-renderer.js';
@@ -4520,6 +4521,401 @@ await test('30. 蓝图修补与显式坐标拆改允许手长内隔方块挖掘�
   });
   assert.equal(wildDig.ok, true);
   assert.equal(digArgs[0]?.allowOccluded, undefined, '野外按方块名找矿不得带 allowOccluded');
+});
+
+await test('31. 蓝图自动叠层接管（newer-wins）、跨蓝图拆除硬锁、竣工 terrain_clear 退役与拱桥 foundation 支撑豁免', async () => {
+  // 31a. Newer-wins voxel superseding + partial genuine damage + demolished fallback + adopt_live safety
+  const makeWorld = (entries = []) => {
+    const map = new Map();
+    for (let x = -4; x <= 10; x++) {
+      for (let z = -6; z <= 6; z++) {
+        map.set(`${x},68,${z}`, makeBlock('grass_block', x, 68, z));
+        for (let y = 69; y <= 78; y++) {
+          map.set(`${x},${y},${z}`, makeBlock('air', x, y, z));
+        }
+      }
+    }
+    for (const [x, y, z, name] of entries) {
+      map.set(`${x},${y},${z}`, makeBlock(name, x, y, z));
+    }
+    return map;
+  };
+
+  const oldBase = {
+    id: 'old_house',
+    worldKey: 'w-layer',
+    label: '一层老主屋',
+    pattern: 'architect',
+    origin: { x: 1, y: 69, z: 1 },
+    bounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 2, y: 71, z: 2 } },
+    blocks: [
+      { x: 0, y: 69, z: 0, role: 'wall', itemName: 'oak_planks' },
+      { x: 1, y: 69, z: 0, role: 'wall', itemName: 'oak_planks' },
+      { x: 2, y: 69, z: 0, role: 'wall', itemName: 'oak_planks' },
+      { x: 0, y: 70, z: 0, role: 'wall', itemName: 'oak_planks' },
+      { x: 1, y: 70, z: 0, role: 'wall', itemName: 'oak_planks' },
+      { x: 2, y: 70, z: 0, role: 'wall', itemName: 'oak_planks' },
+      // 老屋顶 y=71
+      { x: 0, y: 71, z: 0, role: 'roof', itemName: 'oak_stairs' },
+      { x: 1, y: 71, z: 0, role: 'roof', itemName: 'oak_stairs' },
+      { x: 2, y: 71, z: 0, role: 'roof', itemName: 'oak_stairs' },
+    ],
+    reservedAir: [
+      { x: 1, y: 70, z: 1, reason: 'interior' },
+    ],
+    status: 'completed',
+    everCompleted: true,
+    createdAt: '2026-12-13T06:00:00.000Z',
+    // 故意把旧图的 updatedAt 设成比新图更晚，确保绝不误用 updatedAt 排序！
+    updatedAt: '2026-12-25T09:00:00.000Z',
+  };
+
+  const newSecondFloor = {
+    id: 'new_second_floor',
+    worldKey: 'w-layer',
+    label: '二层加建',
+    pattern: 'architect',
+    origin: { x: 1, y: 71, z: 0 },
+    bounds: { min: { x: 0, y: 71, z: 0 }, max: { x: 2, y: 73, z: 1 } },
+    blocks: [
+      { x: 0, y: 71, z: 0, role: 'floor', itemName: 'birch_planks' },
+      { x: 1, y: 71, z: 0, role: 'floor', itemName: 'birch_planks' },
+    ],
+    reservedAir: [
+      // 二层室内保留净空覆盖老屋顶 (2,71,0)
+      { x: 2, y: 71, z: 0, reason: 'interior' },
+    ],
+    status: 'completed',
+    everCompleted: true,
+    createdAt: '2026-12-19T06:00:00.000Z',
+    updatedAt: '2026-12-19T06:00:00.000Z',
+  };
+
+  const newKitchen = {
+    id: 'new_kitchen',
+    worldKey: 'w-layer',
+    label: '北侧厨房',
+    pattern: 'architect',
+    origin: { x: 1, y: 69, z: -1 },
+    bounds: { min: { x: 0, y: 69, z: -2 }, max: { x: 2, y: 71, z: 0 } },
+    blocks: [
+      { x: 1, y: 69, z: -1, role: 'floor', itemName: 'cobblestone' },
+    ],
+    reservedAir: [
+      // 厨房连通门洞 terrain_clear 切开老北墙 (1,69,0) & (1,70,0)
+      { x: 1, y: 69, z: 0, reason: 'terrain_clear' },
+      { x: 1, y: 70, z: 0, reason: 'terrain_clear' },
+    ],
+    status: 'completed',
+    everCompleted: true,
+    createdAt: '2026-12-14T06:00:00.000Z',
+    updatedAt: '2026-12-14T06:00:00.000Z',
+  };
+
+  const layerWorld = makeWorld([
+    [0, 69, 0, 'oak_planks'],
+    [2, 69, 0, 'oak_planks'],
+    [0, 70, 0, 'oak_planks'],
+    [2, 70, 0, 'oak_planks'],
+    // (1,69,0) 和 (1,70,0) 是厨房打通的门洞（空气）
+    // (0,71,0), (1,71,0) 已换成二层白桦地板，(2,71,0) 是二层保留净空（空气）
+    [0, 71, 0, 'birch_planks'],
+    [1, 71, 0, 'birch_planks'],
+    [1, 69, -1, 'cobblestone'],
+  ]);
+
+  const supIdx = buildBlueprintSupersedingIndex(oldBase, [oldBase, newSecondFloor, newKitchen]);
+  assert.deepEqual(supIdx.supersededByIds, ['new_kitchen', 'new_second_floor']);
+  assert.equal(supIdx.supersededBlockOwners.get('0,71,0'), 'new_second_floor');
+  assert.equal(supIdx.supersededBlockOwners.get('1,69,0'), 'new_kitchen');
+
+  const oldRep = verifyBlueprintIntegrity(makeTerrainBot(layerWorld), oldBase, undefined, undefined, {
+    worldBlueprints: [oldBase, newSecondFloor, newKitchen],
+  });
+  assert.equal(oldRep.summary.state, 'intact', `oldBase 应被新图接管后完好: ${JSON.stringify(oldRep.summary)}`);
+  assert.equal(oldRep.recommendedStatus, 'completed');
+  assert.equal(oldRep.wrongBlocks.length, 0);
+  assert.equal(oldRep.blockedAir.length, 0);
+  assert.equal(oldRep.missing.length, 0);
+  assert.equal(oldRep.supersededCount, 5);
+  assert.deepEqual(oldRep.supersededByIds, ['new_kitchen', 'new_second_floor']);
+
+  // adopt_live 对 oldBase 不得吸收已被新图接管的二层方块
+  const adoptedOld = adoptLiveWorldIntoBlueprint(makeTerrainBot(layerWorld), oldBase, {
+    worldBlueprints: [oldBase, newSecondFloor, newKitchen],
+  });
+  assert.equal(adoptedOld.ok, true);
+  assert.equal(adoptedOld.adoptedReplaced, 0, 'adopt_live 不得把新蓝图方块吸收进旧蓝图');
+
+  // 敲掉 1 块未被接管的一层墙 (0,69,0)：仍能精准报 damaged，且不碰二层接管格
+  layerWorld.set('0,69,0', makeBlock('air', 0, 69, 0));
+  const oldDmg = verifyBlueprintIntegrity(makeTerrainBot(layerWorld), oldBase, undefined, undefined, {
+    worldBlueprints: [oldBase, newSecondFloor, newKitchen],
+  });
+  assert.equal(oldDmg.summary.state, 'damaged');
+  assert.equal(oldDmg.missing.length, 1);
+  assert.equal(oldDmg.missing[0].x, 0);
+  assert.equal(oldDmg.missing[0].y, 69);
+  assert.equal(oldDmg.missing[0].z, 0);
+  assert.equal(oldDmg.supersededCount, 5);
+
+  // 新图被标记 demolished 后，所有权回退给旧图
+  const demolishedSecond = { ...newSecondFloor, status: 'demolished' };
+  const revertedRep = verifyBlueprintIntegrity(makeTerrainBot(layerWorld), oldBase, undefined, undefined, {
+    worldBlueprints: [oldBase, demolishedSecond, newKitchen],
+  });
+  assert.ok(revertedRep.wrongBlocks.some((w) => w.x === 0 && w.y === 71 && w.z === 0), '新图 demolished 后旧图应重新检测冲突格');
+
+  // 31b. 跨蓝图拆除硬锁（真实 CharacterRuntime worker actions.dig + build_blueprint.js 协作）
+  const lockDir = await mkdtemp(join(tmpdir(), 'wisp-mc31-lock-'));
+  try {
+    const lockStore = new BlueprintStore({ dataDir: lockDir, sharedByWorld: true });
+    const lockRunner = new WorkerScriptRunner({ maxBytes: 65536 });
+    const probeCode = `
+      export const meta = { name: 'probe_bp_dig', description: 'test dig bridge', params: {} };
+      export async function run(api, params) {
+        return await api.actions.dig({
+          position: params.position,
+          blueprintId: params.blueprintId,
+          allowOccluded: true,
+        });
+      }
+    `;
+    const lockScriptStore = new BehaviorScriptStore({
+      dataDir: lockDir,
+      validator: lockRunner,
+      builtins: [{ name: 'probe_bp_dig', description: 'test', code: probeCode, meta: { name: 'probe_bp_dig', description: 'test', params: {} } }],
+    });
+    const lockWorld = makeWorld([
+      [0, 69, 0, 'oak_planks'],
+      [2, 69, 0, 'oak_planks'],
+      [0, 70, 0, 'oak_planks'],
+      [2, 70, 0, 'oak_planks'],
+      [0, 71, 0, 'birch_planks'],
+      [1, 71, 0, 'birch_planks'],
+      [1, 69, -1, 'cobblestone'],
+    ]);
+    let digCalled = 0;
+    const lockBot = new EventEmitter();
+    Object.assign(lockBot, {
+      username: 'LockBot',
+      version: '1.21.4',
+      entity: {
+        id: 1,
+        position: { x: 1.5, y: 69, z: 1.5 },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: 0,
+        pitch: 0,
+        onGround: true,
+        isInWater: false,
+      },
+      physics: { gravity: 0.08 },
+      entities: {},
+      players: {},
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld', gameMode: 'survival' },
+      time: { timeOfDay: 2000 },
+      inventory: { items: () => [] },
+      heldItem: null,
+      blockAt: (p) => lockWorld.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null,
+      lookAt: async () => {},
+      dig: async (blk) => {
+        digCalled += 1;
+        lockWorld.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, makeBlock('air', blk.position.x, blk.position.y, blk.position.z));
+      },
+      waitForTicks: async () => {},
+      stopDigging: () => {},
+      setControlState: () => {},
+      clearControlStates: () => {},
+      quit: () => {},
+      end: () => {},
+    });
+    const lockConn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'LockBot', offlineMode: true, viewDistance: 32 },
+      async () => lockBot,
+    );
+    await lockConn.connect();
+    const lockObs = [];
+    const lockRt = new CharacterRuntime({
+      entityId: 'ent-lock-31',
+      username: 'LockBot',
+      host: '127.0.0.1',
+      port: 25565,
+      connection: lockConn,
+      haltBarrier: new PerEntityHaltBarrier('ent-lock-31'),
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: lockRunner,
+      scriptStore: lockScriptStore,
+      blueprintStore: lockStore,
+      onObservation: (o) => lockObs.push(o),
+      defaultViewDistance: 32,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 5000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 0,
+      now: () => Date.now(),
+    });
+    const waitForIdle = async () => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (lockRt.state === 'idle' && lockObs.some((o) => o.meta?.behaviorName === 'probe_bp_dig')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+    try {
+      const wk = lockRt.currentWorldKey();
+      const oldWithWk = { ...oldBase, worldKey: wk };
+      const newWithWk = { ...newSecondFloor, worldKey: wk };
+      await lockStore.save('ent-lock-31', oldWithWk);
+      await lockStore.save('ent-lock-31', newWithWk);
+      await lockRt.refreshSharedBlueprints(wk);
+
+      await lockRt.runBehavior('probe_bp_dig', { position: { x: 0, y: 71, z: 0 }, blueprintId: 'old_house' });
+      await waitForIdle();
+      assert.equal(digCalled, 0, '旧蓝图清障不得调用真实挖掘破坏新蓝图完好块');
+      assert.equal(lockWorld.get('0,71,0')?.name, 'birch_planks');
+      const blockedObs = lockObs.at(-1);
+      assert.equal(blockedObs?.meta?.runStatus, 'failed', `应拒绝拆除: ${JSON.stringify(blockedObs)}`);
+      assert.ok(
+        String(blockedObs?.content || '').includes('二层加建') &&
+          String(blockedObs?.content || '').includes('默认禁止按旧蓝图'),
+        `应返回跨蓝图硬锁提示: ${JSON.stringify(blockedObs)}`,
+      );
+
+      // 反过来：新蓝图清理旧图块（老屋顶 oak_stairs）允许放行
+      lockObs.length = 0;
+      lockWorld.set('2,71,0', { ...makeBlock('oak_stairs', 2, 71, 0), diggable: true });
+      await lockRt.runBehavior('probe_bp_dig', { position: { x: 2, y: 71, z: 0 }, blueprintId: 'new_second_floor' });
+      await waitForIdle();
+      assert.equal(digCalled, 1, `新蓝图清理旧屋顶格应放行: ${JSON.stringify(lockObs.at(-1))}`);
+      assert.equal(lockWorld.get('2,71,0')?.name, 'air');
+    } finally {
+      await lockRt.dispose();
+      await lockConn.disconnect().catch(() => {});
+      await lockRunner.close?.().catch?.(() => {});
+    }
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  // build_blueprint.js 传 blueprintId 且遇到 protected_by_other_blueprint 不触发提前中止
+  const digCalls31 = [];
+  const bpApi31 = {
+    aborted: false,
+    sense: {
+      vitals: async () => ({ position: { x: 1.5, y: 69, z: 1.5 } }),
+      inventory: async () => ({ readable: true, items: [] }),
+      blueprintStore: async () => ({
+        ok: true,
+        blueprint: oldBase,
+        report: {
+          summary: { state: 'damaged', intactCount: 4, checkedBlocks: 9, totalBlocks: 9, missingCount: 0, missingAirCount: 0, wrongCount: 1, blockedAirCount: 7, unloadedBlocks: 0 },
+          missing: [],
+          missingSupport: [],
+          wrongBlocks: [],
+          blockedAir: [
+            ...[1, 2, 3, 4, 5, 6, 7].map((i) => ({ x: 0, y: 71, z: 0, reason: 'interior', actual: 'birch_planks', clearable: true })),
+            { x: 1, y: 70, z: 1, reason: 'interior', actual: 'dirt', clearable: true },
+          ],
+          requiredMaterials: {},
+          materialShortfall: {},
+        },
+      }),
+    },
+    actions: {
+      moveNear: async () => ({ ok: true, outcome: 'success' }),
+      place: async () => ({ ok: true, outcome: 'success' }),
+      dig: async (args) => {
+        digCalls31.push(args);
+        if (args.position.x === 0 && args.position.y === 71) {
+          return { ok: false, outcome: 'failure', reason: 'protected_by_other_blueprint', detail: 'protected' };
+        }
+        return { ok: true, outcome: 'success' };
+      },
+      manageBlueprint: async () => ({ ok: true }),
+    },
+  };
+  await runBuildBlueprintBehavior(bpApi31, { id: 'old_house', maxPasses: 1 });
+  assert.ok(digCalls31.length >= 2, '应至少执行两次 dig 清障调用');
+  assert.equal(digCalls31.every((c) => c.blueprintId === 'old_house'), true, 'build_blueprint 清障 dig 必须透传 blueprintId');
+  assert.equal(digCalls31.some((c) => c.position.x === 1 && c.position.y === 70), true, '连续遇到受保护格不应误中止后续可清理格');
+
+  // 31c. 竣工后 terrain_clear 退役；未竣工施工期仍检查实心/旧火把并跳过自然草丛
+  const clearWorld = makeWorld([
+    [0, 69, 0, 'oak_planks'],
+    [1, 69, 0, 'chest'],
+    [2, 69, 0, 'torch'],
+    [3, 69, 0, 'short_grass'],
+  ]);
+  const completedClearBp = {
+    id: 'done_clear_bp',
+    worldKey: 'w-clear',
+    label: '已竣工清坡测试',
+    pattern: 'architect',
+    origin: { x: 0, y: 69, z: 0 },
+    bounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 3, y: 69, z: 0 } },
+    blocks: [{ x: 0, y: 69, z: 0, role: 'wall', itemName: 'oak_planks' }],
+    reservedAir: [
+      { x: 1, y: 69, z: 0, reason: 'terrain_clear' },
+      { x: 2, y: 69, z: 0, reason: 'terrain_clear' },
+      { x: 3, y: 69, z: 0, reason: 'terrain_clear' },
+    ],
+    status: 'completed',
+    everCompleted: true,
+    createdAt: '2026-12-13T06:00:00.000Z',
+    updatedAt: '2026-12-13T06:00:00.000Z',
+  };
+  const doneClearRep = verifyBlueprintIntegrity(makeTerrainBot(clearWorld), completedClearBp);
+  assert.equal(doneClearRep.blockedAir.length, 0, '已竣工蓝图的 terrain_clear 不应再误报 blockedAir');
+  assert.equal(doneClearRep.summary.state, 'intact');
+
+  const buildingClearBp = { ...completedClearBp, id: 'wip_clear_bp', status: 'in_progress', everCompleted: false };
+  const wipClearRep = verifyBlueprintIntegrity(makeTerrainBot(clearWorld), buildingClearBp);
+  assert.equal(wipClearRep.blockedAir.some((a) => a.x === 2 && a.y === 69 && a.z === 0), true, '未竣工时 terrain_clear 仍需检出旧火把');
+  assert.equal(wipClearRep.blockedAir.some((a) => a.x === 3 && a.y === 69 && a.z === 0), false, '未竣工时 terrain_clear 跳过自然草丛');
+
+  // 31d. 跨河拱桥 foundation 桥拱水平连通桥墩时免报 missingSupport，桥墩根部挖空仍报错
+  const archWorld = new Map();
+  for (let x = -2; x <= 6; x++) {
+    for (let z = -2; z <= 2; z++) {
+      archWorld.set(`${x},59,${z}`, makeBlock('stone', x, 59, z));
+      for (let y = 60; y <= 63; y++) archWorld.set(`${x},${y},${z}`, makeBlock('water', x, y, z, { boundingBox: 'empty', metadata: 0 }));
+      for (let y = 64; y <= 68; y++) archWorld.set(`${x},${y},${z}`, makeBlock('air', x, y, z));
+    }
+  }
+  const archBlocks = [
+    // 左右桥墩（扎根 y=60 河床）
+    ...[60, 61, 62, 63, 64].map((y) => ({ x: 0, y, z: 0, role: 'foundation', itemName: 'stone_bricks' })),
+    ...[60, 61, 62, 63, 64].map((y) => ({ x: 4, y, z: 0, role: 'foundation', itemName: 'stone_bricks' })),
+    // 跨河桥拱（标记为 foundation，水平连通两端桥墩）
+    ...[1, 2, 3].map((x) => ({ x, y: 64, z: 0, role: 'foundation', itemName: 'stone_bricks' })),
+  ];
+  for (const b of archBlocks) archWorld.set(`${b.x},${b.y},${b.z}`, makeBlock(b.itemName, b.x, b.y, b.z));
+  const archSpec = {
+    id: 'arch_bridge_31',
+    worldKey: 'w-arch',
+    label: '拱桥支撑测试',
+    pattern: 'architect',
+    origin: { x: 2, y: 64, z: 0 },
+    bounds: { min: { x: 0, y: 60, z: 0 }, max: { x: 4, y: 64, z: 0 } },
+    blocks: archBlocks,
+    reservedAir: [],
+    status: 'completed',
+    everCompleted: true,
+    createdAt: '2026-12-15T06:00:00.000Z',
+    updatedAt: '2026-12-15T06:00:00.000Z',
+  };
+  const archOk = verifyBlueprintIntegrity(makeTerrainBot(archWorld), archSpec);
+  assert.equal(archOk.missingSupport.length, 0, `连通桥墩的 foundation 桥拱不应误报 missingSupport: ${JSON.stringify(archOk.missingSupport)}`);
+  assert.equal(archOk.summary.state, 'intact');
+
+  // 挖空左桥墩底部河床 (0,59,0) 仍须报警
+  archWorld.set('0,59,0', makeBlock('water', 0, 59, 0, { boundingBox: 'empty', metadata: 0 }));
+  const archBroken = verifyBlueprintIntegrity(makeTerrainBot(archWorld), archSpec);
+  assert.equal(archBroken.missingSupport.some((m) => m.x === 0 && m.y === 59 && m.z === 0), true, '桥墩脚下挖空仍须报 missingSupport');
 });
 
 console.log(`\n[MC33 blueprint-architect] 总结: ${passed}/${passed + failed} 通过`);

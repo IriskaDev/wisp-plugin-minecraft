@@ -536,7 +536,9 @@ integrity: report.summary,
           : {}),
       } : {}),
       ...summarizeReportCounts(report, true),
-      passes: 0, integrity: report.summary, ...(report.enclosure ? { enclosure: report.enclosure } : {}), ...(Array.isArray(report.materialSubstitutions) && report.materialSubstitutions.length > 0 ? { materialSubstitutions: report.materialSubstitutions } : {}),
+      passes: 0, integrity: report.summary,
+      ...((report.supersededCount ?? 0) > 0 ? { supersededCount: report.supersededCount, ...(Array.isArray(report.supersededByIds) ? { supersededByIds: report.supersededByIds } : {}) } : {}),
+      ...(report.enclosure ? { enclosure: report.enclosure } : {}), ...(Array.isArray(report.materialSubstitutions) && report.materialSubstitutions.length > 0 ? { materialSubstitutions: report.materialSubstitutions } : {}),
     };
   }
   if (!allowPartial && Object.keys(report.materialShortfall || {}).length > 0) {
@@ -1063,13 +1065,13 @@ integrity: report.summary,
         if (ct.isOrient) orientationRepairTried.add(cKey);
         continue;
       }
-      let dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true });
+      let dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true, blueprintId: id });
       if (api.aborted) break;
       if (!isOk(dr) && (dr?.reason === 'footing_protected' || dr?.reason === 'footing_support')) {
         cur = await stepOffBlock(ct, cur, true);
         if (api.aborted) break;
         if (cur && eyeDist(cur, ct) <= hardReachMax) {
-          dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true });
+          dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true, blueprintId: id });
           if (api.aborted) break;
         }
       }
@@ -1077,7 +1079,7 @@ integrity: report.summary,
         cur = await ensureHighReach(ct, cur, cKey, true, presentSet, bpMap);
         if (api.aborted) break;
         if (cur && eyeDist(cur, ct) <= hardReachMax && !api.aborted) {
-          dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true });
+          dr = await api.actions.dig({ position: { x: ct.x, y: ct.y, z: ct.z }, autoEquipTool: true, blueprintId: id });
           if (api.aborted) break;
         }
       }
@@ -1086,6 +1088,9 @@ integrity: report.summary,
         if (ct.isOrient) orientationRepairTried.add(cKey);
         clearedCount += 1; localCleared += 1;
         await tickProgress();
+      } else if (dr?.reason === 'protected_by_other_blueprint') {
+        setFail('protected_by_other_blueprint', dr?.detail);
+        if (failedDetails.length < 12) failedDetails.push({ x: ct.x, y: ct.y, z: ct.z, reason: 'protected_by_other_blueprint', phase: 'clear' });
       } else {
         consecutiveClearFailures += 1;
         if (scaffoldExhausted) setFail('no_scaffold_blocks');

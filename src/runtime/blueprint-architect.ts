@@ -8,10 +8,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import {
   defineTool,
+  type AcpTaskTool,
+  type AcpToolImageAttachment,
   type Json,
   type JsonSchema,
   type LoopSpec,
   type StepPreLlmState,
+  type ToolDefinition,
 } from '@wisp/plugin-api';
 import type { BlockPos, McBotLike } from '../primitives/world.js';
 import { toVec3 } from '../primitives/world.js';
@@ -48,6 +51,15 @@ import {
   type BlueprintTerrainSnapshot,
 } from './blueprint-terrain.js';
 import { normalizeMcBlockName } from './supervisor.js';
+
+export const MC_BLUEPRINT_ARCHITECT_GUIDELINES = [
+  '[Minecraft 蓝图规划设计准则（非模板 · 参数化出图 · 3D 视觉自审 · 留档可修）]',
+  '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `protected_player_blocks`（静态玩家建筑/箱炉床）。**玩家本人（活体实体）站在选址或蓝图空地/室内绝不是冲突，严禁因此偏移锚点或另找地方建房**；施工时若玩家恰好踩在某个待放方块格上，系统会自动跳过那一格继续建完其余部分。',
+  '- **MC 立体建筑构造语法（决定房子好不好看的 5 条铁律）**：\n  1) **立体纵深（告别纸片方盒子）**：四角（及长墙中段）用原木柱 `*_log`（`axis: "y"`）做外框，优先让墙体与柱框有清晰框架层次或门口带 1–2 格小门廊雨棚；屋檐四边外挑 1 格并在山墙挑檐下配倒扣装饰楼梯（`half: "top"`），让建筑轮廓立刻有立体感。\n  2) **真斜坡屋顶数学铁律**：Minecraft 楼梯 `facing` 指向**高背/上坡方向**——西坡必须 `facing: "east"`，东坡必须 `facing: "west"`，北坡必须 `facing: "south"`，南坡必须 `facing: "north"`！从外挑 1 格的檐口楼梯起，**每向屋脊内收 1 格必须同步抬高 1 格（`y + 1`）**，严禁在同一层并排铺两列楼梯（搓衣板）、严禁留 2 格宽平顶平台、严禁用实心木板层层堆成方块蛋糕！顶部屋脊用半砖 `*_slab`（`half: "bottom"`）或脊梁压顶，山墙两端内侧用木板填满完整三角形不漏风。\n  3) **克制三色板与干净立面**：一套建筑最多选 3 种主色调——底座深石（圆石/石砖 1 圈勒脚）+ 墙面浅色单一主木（如白桦/橡木板）+ 屋顶深色对比木楼梯（如云杉/深色橡木，或清晰明暗对比）；**窗洞直接开在木板墙上，可在窗下加倒扣半砖窗台或活板门百叶装饰，严禁在木板墙的窗洞周围乱糊一圈突兀圆石**；红砖仅成组用于修长烟囱或规整门柱。\n  4) **扩建顺接与无污染翻修**：加建厨房/储藏翼时，必须继承主屋三色板并做成低一层的顺接偏坡顶或 L 型十字坡顶，绝不在主屋旁边硬扣一个违和的方盒子；进入 `scope=renovate` 时放手重做整套外墙与屋顶美学，同时务必遍历保留 `input.preserveBlocks` 里的核心家具和主人改动格。\n  5) **严禁缺省 itemName 与显式属性**：每个方块必须显式写明 `itemName`（系统不再静默回退 `oak_planks`）与 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），原木立柱标 `axis: "y"`，门/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（功能块正面朝向室内通道）。**床（`*_bed`）朝向铁律**：Minecraft 中床的坐标是**床尾（`part=foot`）**，`facing` 指向**床头/枕头方向**（`head = pos + dir(facing)`）！床放房间中央时朝向自由不受限；**靠墙摆床时**必须把床坐标放在离墙 1 格的床尾位，并让 `facing` **指向墙体**（例如靠东墙 `x=867` 时床放 `x=865, facing="east"`，枕头自然落在 `x=866` 紧贴东墙、床尾朝向室内），避免把床尾贴在整面墙上而让枕头悬空朝向屋子中间。',
+  `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；建筑规模不设硬上限，按实际需求与材料余量自由规划（从小木屋到大型宫殿均可）。`,
+  '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示；耕地正上方留空勿盖方格。',
+  '- **建筑师虚拟创造沙盘工作室（7 工具协同工作流，告别盲算！）**：\n  1) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  2) **对称与柱脚用 `input.kit` 直接算，不再人脑数格**：脚本内自带 `input.kit.mirrorX(blocks, cx)` / `mirrorZ(blocks, cz)`（自动镜像并翻转 `facing`）、`input.kit.columnToGround(x, yTop, z, item)`（桥墩/柱脚自动顺地形插到河床实土）、`input.kit.fillBox(...)` 与 `input.kit.diffAgainstExisting(blocks)`（改建自动生成待拆 `terrain_clear`）。\n  3) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；你还可以随时调 `mc_blueprint_camera(view="six_views"|"top"|"north"|"south"|"east"|"west"|"iso_*"|"free", includeTerrain, showDiff)` 多角度审图，并配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀掉屋顶或剖开外墙透视检查室内家具/楼梯布局，看完一键 `clear` 零损耗还原。\n  4) **确定性计算体检 + 局部微调**：设计对称建筑或跨河/改建结构时，务必调用 `mc_blueprint_analyze` 脚本化核对 `symmetry`（坐标/材质/朝向是否 100% 对称）、`terrain_fit`（柱脚是否落地、门窗是否被土埋、净空是否足够）与 `live_diff`（改建是否残留未清旧块）；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改再重拍，真正达到精装作品水准后再调 `mc_blueprint_commit` 留档。',
+].join('\n');
 
 export const MC_BLUEPRINT_LOOP_KIND = 'mc-blueprint';
 export const MC_BLUEPRINT_SECTION_NAME = 'mc-blueprint-architect-system';
@@ -146,6 +158,10 @@ export interface McBlueprintArchitectHost {
   notifyBlueprintDesignFinished(entityId: string, result: BlueprintDesignResult): void;
   /** 可选读取插件配置的蓝图思考强度（缺省兼容 `'max'`；`'inherit'` 表示跟随伙伴主设置）。 */
   getBlueprintReasoningEffort?(): 'inherit' | 'none' | 'low' | 'medium' | 'high' | 'max';
+  /** 可选读取外部 ACP 代理配置 ID（留空或未配置表示使用伙伴自身 API）。 */
+  getBlueprintAcpProfile?(): string;
+  /** 可选读取外部 ACP 失败时是否自动回退内置循环（缺省 `true`）。 */
+  getBlueprintAcpFallbackToBuiltin?(): boolean;
   /** 可选读取共享 RGB-D WebGL2 视觉服务（复用同一套 MC 原版模型/贴图渲染器）。 */
   getVisionService?(): MinecraftVisionService | null;
 }
@@ -1390,6 +1406,7 @@ export function registerMcBlueprintArchitect(
       const report = verifyBlueprintIntegrity(rtCtx.bot, val.spec, rtCtx.inventoryCounts, undefined, {
         isSelfPlaced: rtCtx.isSelfPlaced,
         ...(rtCtx.isPlayerTouched ? { isPlayerTouched: rtCtx.isPlayerTouched } : {}),
+        worldBlueprints: rtCtx.ownBlueprints,
       });
       const draftWarnings = [...val.warnings];
       if (report.summary.state !== 'unloaded' && report.missingSupport.length > 0) {
@@ -1901,6 +1918,7 @@ export function registerMcBlueprintArchitect(
         ? verifyBlueprintIntegrity(rtCtx.bot, saved.spec, rtCtx.inventoryCounts, undefined, {
             isSelfPlaced: rtCtx.isSelfPlaced,
             ...(rtCtx.isPlayerTouched ? { isPlayerTouched: rtCtx.isPlayerTouched } : {}),
+            worldBlueprints: rtCtx.ownBlueprints,
           })
         : null;
       const reqMats =
@@ -1987,17 +2005,64 @@ export function registerMcBlueprintArchitect(
         name: MC_BLUEPRINT_SECTION_NAME,
         order: 62,
         loops: [MC_BLUEPRINT_LOOP_KIND],
-        text: [
-          '[Minecraft 蓝图规划设计准则（非模板 · 参数化出图 · 3D 视觉自审 · 留档可修）]',
-          '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `protected_player_blocks`（静态玩家建筑/箱炉床）。**玩家本人（活体实体）站在选址或蓝图空地/室内绝不是冲突，严禁因此偏移锚点或另找地方建房**；施工时若玩家恰好踩在某个待放方块格上，系统会自动跳过那一格继续建完其余部分。',
-          '- **MC 立体建筑构造语法（决定房子好不好看的 5 条铁律）**：\n  1) **立体纵深（告别纸片方盒子）**：四角（及长墙中段）用原木柱 `*_log`（`axis: "y"`）做外框，优先让墙体与柱框有清晰框架层次或门口带 1–2 格小门廊雨棚；屋檐四边外挑 1 格并在山墙挑檐下配倒扣装饰楼梯（`half: "top"`），让建筑轮廓立刻有立体感。\n  2) **真斜坡屋顶数学铁律**：Minecraft 楼梯 `facing` 指向**高背/上坡方向**——西坡必须 `facing: "east"`，东坡必须 `facing: "west"`，北坡必须 `facing: "south"`，南坡必须 `facing: "north"`！从外挑 1 格的檐口楼梯起，**每向屋脊内收 1 格必须同步抬高 1 格（`y + 1`）**，严禁在同一层并排铺两列楼梯（搓衣板）、严禁留 2 格宽平顶平台、严禁用实心木板层层堆成方块蛋糕！顶部屋脊用半砖 `*_slab`（`half: "bottom"`）或脊梁压顶，山墙两端内侧用木板填满完整三角形不漏风。\n  3) **克制三色板与干净立面**：一套建筑最多选 3 种主色调——底座深石（圆石/石砖 1 圈勒脚）+ 墙面浅色单一主木（如白桦/橡木板）+ 屋顶深色对比木楼梯（如云杉/深色橡木，或清晰明暗对比）；**窗洞直接开在木板墙上，可在窗下加倒扣半砖窗台或活板门百叶装饰，严禁在木板墙的窗洞周围乱糊一圈突兀圆石**；红砖仅成组用于修长烟囱或规整门柱。\n  4) **扩建顺接与无污染翻修**：加建厨房/储藏翼时，必须继承主屋三色板并做成低一层的顺接偏坡顶或 L 型十字坡顶，绝不在主屋旁边硬扣一个违和的方盒子；进入 `scope=renovate` 时放手重做整套外墙与屋顶美学，同时务必遍历保留 `input.preserveBlocks` 里的核心家具和主人改动格。\n  5) **严禁缺省 itemName 与显式属性**：每个方块必须显式写明 `itemName`（系统不再静默回退 `oak_planks`）与 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），原木立柱标 `axis: "y"`，门/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（功能块正面朝向室内通道）。**床（`*_bed`）朝向铁律**：Minecraft 中床的坐标是**床尾（`part=foot`）**，`facing` 指向**床头/枕头方向**（`head = pos + dir(facing)`）！床放房间中央时朝向自由不受限；**靠墙摆床时**必须把床坐标放在离墙 1 格的床尾位，并让 `facing` **指向墙体**（例如靠东墙 `x=867` 时床放 `x=865, facing="east"`，枕头自然落在 `x=866` 紧贴东墙、床尾朝向室内），避免把床尾贴在整面墙上而让枕头悬空朝向屋子中间。',
-          `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；建筑规模不设硬上限，按实际需求与材料余量自由规划（从小木屋到大型宫殿均可）。`,
-          '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示；耕地正上方留空勿盖方格。',
-          '- **建筑师虚拟创造沙盘工作室（7 工具协同工作流，告别盲算！）**：\n  1) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  2) **对称与柱脚用 `input.kit` 直接算，不再人脑数格**：脚本内自带 `input.kit.mirrorX(blocks, cx)` / `mirrorZ(blocks, cz)`（自动镜像并翻转 `facing`）、`input.kit.columnToGround(x, yTop, z, item)`（桥墩/柱脚自动顺地形插到河床实土）、`input.kit.fillBox(...)` 与 `input.kit.diffAgainstExisting(blocks)`（改建自动生成待拆 `terrain_clear`）。\n  3) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；你还可以随时调 `mc_blueprint_camera(view="six_views"|"top"|"north"|"south"|"east"|"west"|"iso_*"|"free", includeTerrain, showDiff)` 多角度审图，并配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀掉屋顶或剖开外墙透视检查室内家具/楼梯布局，看完一键 `clear` 零损耗还原。\n  4) **确定性计算体检 + 局部微调**：设计对称建筑或跨河/改建结构时，务必调用 `mc_blueprint_analyze` 脚本化核对 `symmetry`（坐标/材质/朝向是否 100% 对称）、`terrain_fit`（柱脚是否落地、门窗是否被土埋、净空是否足够）与 `live_diff`（改建是否残留未清旧块）；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改再重拍，真正达到精装作品水准后再调 `mc_blueprint_commit` 留档。',
-        ].join('\n'),
+        text: MC_BLUEPRINT_ARCHITECT_GUIDELINES,
       }),
     );
   }
+
+  const allStudioTools: readonly ToolDefinition<any, Json>[] = [
+    probeTerrainTool,
+    draftBlueprintTool,
+    patchBlueprintTool,
+    cameraBlueprintTool,
+    sliceBlueprintTool,
+    analyzeBlueprintTool,
+    commitBlueprintTool,
+  ];
+
+  const createSessionAcpTools = (session: ActiveDesignSession): AcpTaskTool[] =>
+    allStudioTools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.parameters,
+      async execute(args: Record<string, Json>, signal: AbortSignal) {
+        const collectedImages: AcpToolImageAttachment[] = [];
+        const syntheticExec = {
+          entityId: session.request.entityId,
+          loopKind: MC_BLUEPRINT_LOOP_KIND,
+          signal,
+          trigger: {
+            meta: {
+              kind: MC_BLUEPRINT_LOOP_KIND,
+              blueprintId: session.request.id,
+              blueprintSessionId: session.sessionId,
+              mode: session.request.mode,
+            },
+          },
+          attachImages(
+            imgs: readonly {
+              readonly type: 'image';
+              readonly mimeType: string;
+              readonly base64: string;
+              readonly altText?: string;
+            }[],
+          ) {
+            for (const img of imgs) {
+              collectedImages.push({
+                mimeType: img.mimeType,
+                base64: img.base64,
+                ...(img.altText !== undefined ? { altText: img.altText } : {}),
+              });
+            }
+          },
+        };
+        const content = await tool.execute(args as any, syntheticExec as any);
+        return {
+          content,
+          ...(collectedImages.length > 0 ? { images: collectedImages } : {}),
+        };
+      },
+    }));
 
   if (typeof (ctx.entities as { onAttach?: unknown } | undefined)?.onAttach === 'function') {
     const offAttach = ctx.entities.onAttach((scope) => {
@@ -2119,6 +2184,65 @@ export function registerMcBlueprintArchitect(
     const task = (async () => {
       try {
         const promptContent = buildArchitectTaskPrompt(req, initialTerrain, sandbox);
+
+        // 若插件已配置外部 CLI / ACP 代理（例如 AGY），优先外包给 ACP；
+        // 未配置时完全保持既有伙伴自身 API 循环。
+        const acpProfileId = host.getBlueprintAcpProfile?.()?.trim() ?? '';
+        const fallbackToBuiltin = host.getBlueprintAcpFallbackToBuiltin?.() !== false;
+        if (acpProfileId !== '') {
+          const acpService = ctx.acp;
+          if (acpService && acpService.isProfileReady(acpProfileId)) {
+            session.phase = 'drafting';
+            session.lastActivityAtMs = Date.now();
+            const acpRes = await acpService.runTask({
+              profileId: acpProfileId,
+              prompt: promptContent,
+              systemPromptAppend: MC_BLUEPRINT_ARCHITECT_GUIDELINES,
+              mcpServerName: 'wisp_mc_blueprint',
+              tools: createSessionAcpTools(session),
+              signal: session.abortController.signal,
+              onProgress: () => {
+                session.lastActivityAtMs = Date.now();
+              },
+            });
+            if (isCancelledOrStopping()) return;
+            if (session.committedResult !== null) {
+              host.notifyBlueprintDesignFinished(entityId, session.committedResult);
+              return;
+            }
+            const failDetail =
+              session.lastDraftErrors.length > 0
+                ? session.lastDraftErrors.join('；')
+                : (acpRes.errorMessage ?? acpRes.errorCode ?? '外部 ACP 代理未能在任务内调用 mc_blueprint_commit 提交合法蓝图');
+            if (!fallbackToBuiltin) {
+              host.notifyBlueprintDesignFinished(entityId, {
+                ok: false,
+                mode: req.mode,
+                id: req.id,
+                reason: 'acp_design_failed',
+                detail: failDetail,
+              });
+              return;
+            }
+            process.stderr.write(
+              `[mc-blueprint] 外部 ACP(${acpProfileId}) 未完成提交，自动回退伙伴自身 API：${failDetail}\n`,
+            );
+          } else if (!fallbackToBuiltin) {
+            host.notifyBlueprintDesignFinished(entityId, {
+              ok: false,
+              mode: req.mode,
+              id: req.id,
+              reason: 'acp_profile_unavailable',
+              detail: `外部 ACP 代理 "${acpProfileId}" 未启用或不可用`,
+            });
+            return;
+          } else {
+            process.stderr.write(
+              `[mc-blueprint] 外部 ACP(${acpProfileId}) 当前未就绪，自动回退伙伴自身 API\n`,
+            );
+          }
+        }
+
         let outcome: Awaited<ReturnType<typeof scope.loops.runOnce>> | null = null;
         for (;;) {
           if (isCancelledOrStopping() || !ctx.kernel.gate.running) return;

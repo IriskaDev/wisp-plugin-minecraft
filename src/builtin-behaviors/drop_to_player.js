@@ -39,8 +39,33 @@ export const meta = {
   },
 };
 
+const CN_ITEM_ALIASES = {
+  命名牌: 'name_tag',
+  铁锭: 'iron_ingot',
+  煤炭: 'coal',
+  木炭: 'charcoal',
+  圆石: 'cobblestone',
+  钻石: 'diamond',
+  面包: 'bread',
+  火把: 'torch',
+  骨头: 'bone',
+  拴绳: 'lead',
+  金锭: 'gold_ingot',
+  绿宝石: 'emerald',
+  生鳕鱼: 'cod',
+  熟鳕鱼: 'cooked_cod',
+  生鲑鱼: 'salmon',
+  熟鲑鱼: 'cooked_salmon',
+  原木: 'oak_log',
+};
+
 function normalizeItemName(raw) {
-  const s = String(raw ?? '').trim().toLowerCase();
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (Object.prototype.hasOwnProperty.call(CN_ITEM_ALIASES, trimmed)) {
+    return CN_ITEM_ALIASES[trimmed];
+  }
+  const s = trimmed.toLowerCase();
   return s.startsWith('minecraft:') ? s.slice('minecraft:'.length) : s;
 }
 
@@ -164,7 +189,8 @@ export async function run(api, params) {
   const reachDistance = clamp(Number(params?.reachDistance ?? 2.5), 1.5, 4);
   const allowOpenDoors = params?.allowOpenDoors !== false;
 
-  if (typeof api.sense.inventory === 'function') {
+  const hasNonAscii = /[^\x00-\x7f]/.test(itemName);
+  if (!hasNonAscii && typeof api.sense.inventory === 'function') {
     const inv = await api.sense.inventory();
     if (inv && inv.readable === true && Array.isArray(inv.items)) {
       let available = 0;

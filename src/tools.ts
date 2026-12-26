@@ -2137,13 +2137,31 @@ export function registerMcEntityTools(
     }
   }
 
+  if (typeof scope.ctx.tools.restrict === 'function') {
+    disposers.push(
+      scope.ctx.tools.restrict((tool, restrictCtx) => {
+        if (!tool.name.startsWith('mc_')) return true;
+        if (restrictCtx.trigger?.meta?.['channel'] === 'group') {
+          return false;
+        }
+        return true;
+      }),
+    );
+  }
+
   disposers.push(
     scope.ctx.prompts.context({
       name: MC_WORLD_VIEW_CONTEXT_NAME,
       order: 50,
       loops: ['main'],
       stepRefresh: 'turn-start-only',
-      render: async () => {
+      render: async (_scope, trigger) => {
+        if (
+          trigger?.meta?.['channel'] === 'group' ||
+          trigger?.meta?.['inWorldSession'] === false
+        ) {
+          return null;
+        }
         const view = await runtime.renderWorldView();
         if (view === null) return null;
         return `${view}\n- 发言渠道提醒：在游戏内回应玩家或主动发言请调用 mc_say；切勿依赖普通输出文本。`;

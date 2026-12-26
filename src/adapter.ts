@@ -43,6 +43,7 @@ import {
 import { YsmCatalogCache } from './appearance/ysm-catalog.js';
 import {
   McConnection,
+  installSlotComponentProtocolPatch,
   makeMineflayerFactory,
   validateMcConfig,
   type BotFactory,
@@ -193,6 +194,7 @@ function createDefaultMineflayerFactory(
   let cachedFactory: BotFactory | null = null;
   return async (cfg) => {
     if (cachedFactory === null) {
+      installSlotComponentProtocolPatch();
       const mf = createRequire(import.meta.url)('mineflayer') as {
         createBot: (opts: Record<string, unknown>) => unknown;
       };
@@ -769,6 +771,16 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
   /** 读取插件配置中的蓝图设计思考强度（供建筑设计后台循环透明消费）。 */
   getBlueprintReasoningEffort() {
     return this.#config.blueprintReasoningEffort;
+  }
+
+  /** 读取可选的外部 ACP 建筑设计师配置 ID（留空表示默认使用伙伴自身 API）。 */
+  getBlueprintAcpProfile(): string {
+    return this.#config.blueprintAcpProfile;
+  }
+
+  /** 读取外部 ACP 失败时是否自动回退到伙伴自身 API 的开关。 */
+  getBlueprintAcpFallbackToBuiltin(): boolean {
+    return this.#config.blueprintAcpFallbackToBuiltin;
   }
 
   /** 读取共享 RGB-D WebGL2 视觉引擎（供建筑师虚拟创造沙盘渲染真贴图多视角与剖面图）。 */

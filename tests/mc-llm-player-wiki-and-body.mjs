@@ -30,6 +30,7 @@ const {
   BUILTIN_TASK_NAMES,
   MC_PLAYBOOK_PROVIDER,
   createMcPlaybookProvider,
+  registerMcEntityTools,
   loadBuiltinBehaviors,
   CharacterRuntime,
   McSupervisor,
@@ -1331,6 +1332,60 @@ try {
 
     await rt.dispose();
     await conn.disconnect();
+  });
+
+  await test('7. 桌面群聊回合隐藏 mc_* 工具且 mc-world-view 返回 null（在游戏回合保持正常）', async () => {
+    const tools = [];
+    const restricts = [];
+    const contexts = [];
+    const fakeScope = {
+      entityId: 'ent-grp-iso',
+      ctx: {
+        tools: {
+          register: (t) => {
+            tools.push(t);
+            return () => {};
+          },
+          restrict: (fn) => {
+            restricts.push(fn);
+            return () => {};
+          },
+        },
+        prompts: {
+          context: (p) => {
+            contexts.push(p);
+            return () => {};
+          },
+        },
+      },
+    };
+    const fakeRuntime = {
+      hasSelectableAppearanceModels: () => false,
+      hasEmoteCatalogConfigured: () => false,
+      setEmoteToolMounted: () => {},
+      hasVisionEnabled: () => false,
+      renderWorldView: async () => '[MC 实景]\n位置 (0, 64, 0)',
+    };
+    const dispose = registerMcEntityTools(fakeScope, fakeRuntime);
+    try {
+      const worldView = contexts.find((c) => c.name === 'mc-world-view');
+      assert.ok(worldView !== undefined);
+      const groupTrigger = { meta: { channel: 'group', groupId: 'r1', inWorldSession: false } };
+      const worldTrigger = { meta: { inWorldSession: true } };
+
+      assert.equal(await worldView.render(fakeScope, groupTrigger), null);
+      const worldText = await worldView.render(fakeScope, worldTrigger);
+      assert.ok(typeof worldText === 'string' && worldText.includes('mc_say'));
+
+      assert.ok(restricts.length > 0);
+      const fn = restricts[0];
+      assert.equal(fn({ name: 'mc_say' }, { trigger: groupTrigger }), false);
+      assert.equal(fn({ name: 'mc_run_behavior' }, { trigger: groupTrigger }), false);
+      assert.equal(fn({ name: 'group_say' }, { trigger: groupTrigger }), true);
+      assert.equal(fn({ name: 'mc_say' }, { trigger: worldTrigger }), true);
+    } finally {
+      dispose();
+    }
   });
 } finally {
   rmSync(tempDir, { recursive: true, force: true });

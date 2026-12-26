@@ -4,12 +4,12 @@
 
 export const meta = {
   name: 'ride_vehicle',
-  description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾，以及安全下船。',
+  description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾、主驾位划船前进/跟随目标以及安全下船。',
   params: {
     mode: {
       type: 'string',
       default: 'auto',
-      description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ dismount（下船/下马）',
+      description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ row（划船前往坐标、朝方向行驶或跟随玩家）/ dismount（下船/下马）',
     },
     itemName: {
       type: 'string',
@@ -21,9 +21,34 @@ export const meta = {
       default: '',
       description: '可选：优先乘坐该玩家所在双人船的空位（如主人玩家名）；留空时也会自动优先就近同乘有空位的双人船',
     },
+    targetName: {
+      type: 'string',
+      default: '',
+      description: '可选：划船模式（row）下要追随的玩家或实体名',
+    },
+    direction: {
+      type: 'string',
+      default: '',
+      description: '可选：划船模式（row）下的航行方向（north/south/east/west/northeast/northwest/southeast/southwest 或 北/南/东/西/东北/东南/西北/西南）',
+    },
     position: {
       type: 'object',
-      description: '可选：指定放船水面坐标或目标载具附近坐标 { x, y, z }',
+      description: '可选：指定放船水面坐标、目标载具附近坐标或划船目的地坐标 { x, y, z }',
+    },
+    distance: {
+      type: 'number',
+      default: 3,
+      description: '划船模式（row）的到达判定距离（格，1–12，默认 3）',
+    },
+    durationMs: {
+      type: 'number',
+      default: 12000,
+      description: '划船模式（row）的最长持续时间（毫秒，500–30000，默认 12000）',
+    },
+    autoDismountAtShore: {
+      type: 'boolean',
+      default: false,
+      description: '划船模式（row）靠岸或遇陆地阻挡时是否自动下船（默认 false）',
     },
     maxDistance: {
       type: 'number',
@@ -32,6 +57,40 @@ export const meta = {
     },
   },
 };
+
+const ROW_DIRECTIONS = {
+  north: { dx: 0, dz: -1 },
+  n: { dx: 0, dz: -1 },
+  北: { dx: 0, dz: -1 },
+  south: { dx: 0, dz: 1 },
+  s: { dx: 0, dz: 1 },
+  南: { dx: 0, dz: 1 },
+  east: { dx: 1, dz: 0 },
+  e: { dx: 1, dz: 0 },
+  东: { dx: 1, dz: 0 },
+  west: { dx: -1, dz: 0 },
+  w: { dx: -1, dz: 0 },
+  西: { dx: -1, dz: 0 },
+  northeast: { dx: Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  ne: { dx: Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  东北: { dx: Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  southeast: { dx: Math.SQRT1_2, dz: Math.SQRT1_2 },
+  se: { dx: Math.SQRT1_2, dz: Math.SQRT1_2 },
+  东南: { dx: Math.SQRT1_2, dz: Math.SQRT1_2 },
+  northwest: { dx: -Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  nw: { dx: -Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  西北: { dx: -Math.SQRT1_2, dz: -Math.SQRT1_2 },
+  southwest: { dx: -Math.SQRT1_2, dz: Math.SQRT1_2 },
+  sw: { dx: -Math.SQRT1_2, dz: Math.SQRT1_2 },
+  西南: { dx: -Math.SQRT1_2, dz: Math.SQRT1_2 },
+};
+
+function parseRowDirection(raw) {
+  if (typeof raw !== 'string') return null;
+  const k = raw.trim().toLowerCase();
+  if (!k) return null;
+  return ROW_DIRECTIONS[k] ?? null;
+}
 
 const isOk = (r) => Boolean(r) && r.ok !== false && (!r.outcome || r.outcome === 'success');
 const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/^minecraft:/, '');
@@ -135,22 +194,24 @@ export async function run(api, params) {
   const mode =
     rawMode === 'dismount' || rawMode === 'leave' || rawMode === 'exit' || rawMode === '下船' || rawMode === '下来'
       ? 'dismount'
-      : rawMode === 'place' || rawMode === '放船'
-        ? 'place'
-        : rawMode === 'place_and_board' || rawMode === 'launch' || rawMode === '放船并上船'
-          ? 'place_and_board'
-          : rawMode === 'board' || rawMode === 'mount' || rawMode === 'ride' || rawMode === '上船' || rawMode === '坐船'
-            ? 'board'
-            : rawMode === 'auto' || rawMode === ''
-              ? 'auto'
-              : null;
+      : rawMode === 'row' || rawMode === 'sail' || rawMode === 'steer' || rawMode === 'drive' || rawMode === '划船' || rawMode === '开船'
+        ? 'row'
+        : rawMode === 'place' || rawMode === '放船'
+          ? 'place'
+          : rawMode === 'place_and_board' || rawMode === 'launch' || rawMode === '放船并上船'
+            ? 'place_and_board'
+            : rawMode === 'board' || rawMode === 'mount' || rawMode === 'ride' || rawMode === '上船' || rawMode === '坐船'
+              ? 'board'
+              : rawMode === 'auto' || rawMode === ''
+                ? 'auto'
+                : null;
 
   if (mode === null) {
     return {
       ok: false,
       outcome: 'failure',
       reason: 'invalid_mode',
-      detail: `ride_vehicle 不支持 mode="${rawMode}"，请使用 auto / board / place_and_board / place / dismount`,
+      detail: `ride_vehicle 不支持 mode="${rawMode}"，请使用 auto / board / place_and_board / place / row / dismount`,
     };
   }
 
@@ -161,6 +222,11 @@ export async function run(api, params) {
     : typeof p.targetName === 'string'
       ? p.targetName.trim()
       : '';
+  const targetName = typeof p.targetName === 'string' ? p.targetName.trim() : '';
+  const rowDir = parseRowDirection(p.direction);
+  const rowDistance = Math.max(1, Math.min(12, Number(p.distance ?? 3) || 3));
+  const rowDurationMs = Math.max(500, Math.min(30000, Math.floor(Number(p.durationMs ?? p.timeoutMs ?? 12000) || 12000)));
+  const autoDismountAtShore = p.autoDismountAtShore === true;
   const pinnedPos = parsePos(p.position ?? (Number.isFinite(Number(p.x)) ? p : null));
 
   if (mode === 'dismount') {
@@ -176,6 +242,94 @@ export async function run(api, params) {
 
   const vitals0 = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
   if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+
+  if (mode === 'row') {
+    if (typeof api.actions.steerBoat !== 'function') {
+      return { ok: false, outcome: 'failure', reason: 'steer_boat_unavailable' };
+    }
+    let curVitals = vitals0;
+    if (curVitals?.inVehicle !== true) {
+      let boarded = false;
+      if (typeof api.actions.mountVehicle === 'function') {
+        const cand = await findNearestVehicleCandidate(api, maxDistance, preferPlayerName);
+        if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+        if (cand !== null) {
+          if (cand.dist > 3.5) {
+            await moveCloseToPos(api, {
+              x: Math.floor(cand.entity.position.x),
+              y: Math.floor(cand.entity.position.y),
+              z: Math.floor(cand.entity.position.z),
+            }, 2.5, 10000);
+            if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+          }
+          const mRes = await api.actions.mountVehicle({ maxDistance: 5.5 });
+          if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+          if (isOk(mRes)) boarded = true;
+        }
+      }
+      if (!boarded && typeof api.actions.placeBoat === 'function' && (await hasBoatInBag(api, itemName))) {
+        const placeRes = await api.actions.placeBoat({
+          ...(itemName ? { itemName } : {}),
+        });
+        if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+        if (isOk(placeRes) && typeof api.actions.mountVehicle === 'function') {
+          const mRes2 = await api.actions.mountVehicle({
+            ...(typeof placeRes.entityId === 'number' ? { entityId: placeRes.entityId } : {}),
+            maxDistance: 5.5,
+          });
+          if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+          if (isOk(mRes2)) boarded = true;
+        }
+      }
+      if (!boarded) {
+        return {
+          ok: false,
+          outcome: 'failure',
+          reason: 'not_in_boat',
+          detail: '当前不在小船上，附近也没有现成小船或背包小船可下水',
+        };
+      }
+      curVitals = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+      if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+    }
+    if (curVitals?.inVehicle === true && curVitals?.isVehicleDriver === false) {
+      const driverName = curVitals.vehicleDriverName || '同伴';
+      return {
+        ok: false,
+        outcome: 'failure',
+        reason: 'not_vehicle_driver',
+        detail: `当前坐在副驾位，由 ${driverName} 掌舵；若要自己划船请先下船另坐一艘`,
+      };
+    }
+    const steerArgs = {
+      ...(pinnedPos ? { position: pinnedPos } : {}),
+      ...(targetName ? { targetName } : {}),
+      ...(rowDir ? { direction: rowDir } : {}),
+      distance: rowDistance,
+      timeoutMs: rowDurationMs,
+      autoDismountAtShore,
+    };
+    const steerRes = await api.actions.steerBoat(steerArgs);
+    if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+    return isOk(steerRes)
+      ? {
+          ok: true,
+          outcome: 'success',
+          status: steerRes.status ?? 'steered_boat',
+          ...(steerRes.position ? { position: steerRes.position } : {}),
+          ...(typeof steerRes.moved === 'number' ? { moved: steerRes.moved } : {}),
+          ...(typeof steerRes.distance === 'number' ? { distance: steerRes.distance } : {}),
+          ...(typeof steerRes.remainingDistance === 'number' ? { remainingDistance: steerRes.remainingDistance } : {}),
+        }
+      : {
+          ok: false,
+          outcome: 'failure',
+          reason: steerRes?.reason || 'steer_boat_failed',
+          ...(steerRes?.detail ? { detail: steerRes.detail } : {}),
+          ...(steerRes?.position ? { position: steerRes.position } : {}),
+          ...(typeof steerRes?.moved === 'number' ? { moved: steerRes.moved } : {}),
+        };
+  }
 
   if (mode === 'board' || mode === 'auto') {
     if (vitals0?.inVehicle === true) {
@@ -214,6 +368,8 @@ export async function run(api, params) {
             vehicleName: mRes.vehicleName ?? cand.entity.name ?? 'boat',
             ...(mRes.position ? { position: mRes.position } : {}),
             ...(Array.isArray(mRes.ridingWith) ? { ridingWith: mRes.ridingWith } : {}),
+            ...(typeof mRes.isDriver === 'boolean' ? { isDriver: mRes.isDriver } : {}),
+            ...(mRes.driverName ? { driverName: mRes.driverName } : {}),
           };
         }
         if (mode === 'board') {
@@ -238,6 +394,8 @@ export async function run(api, params) {
             vehicleName: mDirect.vehicleName ?? 'boat',
             ...(mDirect.position ? { position: mDirect.position } : {}),
             ...(Array.isArray(mDirect.ridingWith) ? { ridingWith: mDirect.ridingWith } : {}),
+            ...(typeof mDirect.isDriver === 'boolean' ? { isDriver: mDirect.isDriver } : {}),
+            ...(mDirect.driverName ? { driverName: mDirect.driverName } : {}),
           };
         }
         return {
@@ -331,6 +489,8 @@ export async function run(api, params) {
       vehicleName: mountRes.vehicleName ?? placeRes.vehicleName ?? 'boat',
       ...(mountRes.position ? { position: mountRes.position } : {}),
       ...(Array.isArray(mountRes.ridingWith) ? { ridingWith: mountRes.ridingWith } : {}),
+      ...(typeof mountRes.isDriver === 'boolean' ? { isDriver: mountRes.isDriver } : {}),
+      ...(mountRes.driverName ? { driverName: mountRes.driverName } : {}),
     };
   }
 

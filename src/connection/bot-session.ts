@@ -485,6 +485,47 @@ export function installVehiclePassengerSyncPatch(bot: unknown): void {
     return typeof id === 'number' && Number.isFinite(id) ? Math.trunc(id) : null;
   };
 
+  const syncBotPosToVehicle = (vehicle: unknown): void => {
+    if (vehicle === null || vehicle === undefined || typeof vehicle !== 'object') return;
+    const vehPos = Reflect.get(vehicle as object, 'position');
+    if (vehPos === null || vehPos === undefined || typeof vehPos !== 'object') return;
+    const vx = Reflect.get(vehPos as object, 'x');
+    const vy = Reflect.get(vehPos as object, 'y');
+    const vz = Reflect.get(vehPos as object, 'z');
+    if (
+      typeof vx !== 'number' || !Number.isFinite(vx) ||
+      typeof vy !== 'number' || !Number.isFinite(vy) ||
+      typeof vz !== 'number' || !Number.isFinite(vz)
+    ) {
+      return;
+    }
+    const selfEnt = botObj['entity'];
+    if (selfEnt === null || selfEnt === undefined || typeof selfEnt !== 'object') return;
+    const selfPos = Reflect.get(selfEnt as object, 'position');
+    const targetY = vy + 0.3;
+    try {
+      if (selfPos !== null && selfPos !== undefined && typeof selfPos === 'object') {
+        const setFn = Reflect.get(selfPos as object, 'set');
+        if (typeof setFn === 'function') {
+          (setFn as (x: number, y: number, z: number) => void).call(selfPos, vx, targetY, vz);
+          return;
+        }
+        (selfPos as Record<string, unknown>)['x'] = vx;
+        (selfPos as Record<string, unknown>)['y'] = targetY;
+        (selfPos as Record<string, unknown>)['z'] = vz;
+      } else {
+        (selfEnt as Record<string, unknown>)['position'] = { x: vx, y: targetY, z: vz };
+      }
+    } catch {
+      /* ignore readonly proxy */
+    }
+  };
+
+  const fromNotchianYawRad = (deg: number): number => {
+    const TWO_PI = Math.PI * 2;
+    return (((Math.PI - (deg * Math.PI) / 180) % TWO_PI) + TWO_PI) % TWO_PI;
+  };
+
   const detachBotVehicle = (expectedVehicleId?: number | null): void => {
     const curVeh = botObj['vehicle'];
     if (curVeh === null || curVeh === undefined || typeof curVeh !== 'object') return;
@@ -526,17 +567,16 @@ export function installVehiclePassengerSyncPatch(bot: unknown): void {
       const entities = botObj['entities'] as Record<string, unknown> | undefined;
       const vehicle = vehId !== -1 && entities ? entities[String(vehId)] : null;
 
-      // 清理已下船的旧乘客并去重，防止双人船被僵尸乘客占满座位
+      // 清理已下船的旧乘客、去重并严格按服务端 seat 顺序重建（passengers[0] 为主驾）
       if (vehicle !== null && vehicle !== undefined && typeof vehicle === 'object') {
         const curPax = Reflect.get(vehicle as object, 'passengers');
         if (Array.isArray(curPax)) {
-          const seen = new Set<number>();
-          for (let i = curPax.length - 1; i >= 0; i -= 1) {
-            const p = curPax[i];
+          const existingById = new Map<number, unknown>();
+          for (const p of curPax) {
             const pid = readEntityId(p);
-            if (pid === null || !passengerIdSet.has(pid) || seen.has(pid)) {
-              curPax.splice(i, 1);
-              if (p !== null && p !== undefined && typeof p === 'object' && pid !== null && !passengerIdSet.has(pid)) {
+            if (pid === null) continue;
+            if (!passengerIdSet.has(pid)) {
+              if (p !== null && p !== undefined && typeof p === 'object') {
                 const pVeh = Reflect.get(p as object, 'vehicle');
                 if (pVeh === vehicle || readEntityId(pVeh) === vehId) {
                   try {
@@ -546,10 +586,31 @@ export function installVehiclePassengerSyncPatch(bot: unknown): void {
                   }
                 }
               }
-            } else {
-              seen.add(pid);
+            } else if (!existingById.has(pid)) {
+              existingById.set(pid, p);
             }
           }
+          const ordered: unknown[] = [];
+          const added = new Set<number>();
+          for (const pid of passengerIds) {
+            if (added.has(pid)) continue;
+            added.add(pid);
+            const entObj =
+              (entities && Object.hasOwn(entities, String(pid)) ? entities[String(pid)] : undefined) ??
+              existingById.get(pid);
+            if (entObj !== undefined && entObj !== null && typeof entObj === 'object') {
+              try {
+                (entObj as Record<string, unknown>)['vehicle'] = vehicle;
+              } catch {
+                /* ignore */
+              }
+              ordered.push(entObj);
+            } else {
+              ordered.push({ id: pid, vehicle });
+            }
+          }
+          curPax.length = 0;
+          for (const item of ordered) curPax.push(item);
         }
       }
 
@@ -565,13 +626,63 @@ export function installVehiclePassengerSyncPatch(bot: unknown): void {
         !passengerIdSet.has(selfId)
       ) {
         detachBotVehicle(vehId);
+      } else if (selfId !== null && passengerIdSet.has(selfId) && vehicle !== null && vehicle !== undefined) {
+        syncBotPosToVehicle(vehicle);
       }
+    });
+
+    client.on('vehicle_move', (packet: unknown) => {
+      if (packet === null || packet === undefined || typeof packet !== 'object') return;
+      const curVeh = botObj['vehicle'];
+      if (curVeh === null || curVeh === undefined || typeof curVeh !== 'object') return;
+      const px = Reflect.get(packet as object, 'x');
+      const py = Reflect.get(packet as object, 'y');
+      const pz = Reflect.get(packet as object, 'z');
+      const pyaw = Reflect.get(packet as object, 'yaw');
+      if (
+        typeof px !== 'number' || !Number.isFinite(px) ||
+        typeof py !== 'number' || !Number.isFinite(py) ||
+        typeof pz !== 'number' || !Number.isFinite(pz)
+      ) {
+        return;
+      }
+      try {
+        const vehPos = Reflect.get(curVeh as object, 'position');
+        if (vehPos !== null && vehPos !== undefined && typeof vehPos === 'object') {
+          const setFn = Reflect.get(vehPos as object, 'set');
+          if (typeof setFn === 'function') {
+            (setFn as (x: number, y: number, z: number) => void).call(vehPos, px, py, pz);
+          } else {
+            (vehPos as Record<string, unknown>)['x'] = px;
+            (vehPos as Record<string, unknown>)['y'] = py;
+            (vehPos as Record<string, unknown>)['z'] = pz;
+          }
+        } else {
+          (curVeh as Record<string, unknown>)['position'] = { x: px, y: py, z: pz };
+        }
+        if (typeof pyaw === 'number' && Number.isFinite(pyaw)) {
+          (curVeh as Record<string, unknown>)['yaw'] = fromNotchianYawRad(pyaw);
+        }
+      } catch {
+        /* ignore readonly proxy */
+      }
+      syncBotPosToVehicle(curVeh);
     });
   }
 
   const onBot = botObj['on'];
   if (typeof onBot === 'function') {
     const register = onBot as (ev: string, fn: (...args: unknown[]) => void) => void;
+    register.call(botObj, 'entityMoved', (entity: unknown) => {
+      if (entity === null || entity === undefined || typeof entity !== 'object') return;
+      const curBotVeh = botObj['vehicle'];
+      if (curBotVeh === null || curBotVeh === undefined || typeof curBotVeh !== 'object') return;
+      const movedId = readEntityId(entity);
+      const curVehId = readEntityId(curBotVeh);
+      if (entity === curBotVeh || (movedId !== null && curVehId !== null && movedId === curVehId)) {
+        syncBotPosToVehicle(entity);
+      }
+    });
     register.call(botObj, 'entityGone', (entity: unknown) => {
       if (entity === null || entity === undefined || typeof entity !== 'object') return;
       const goneId = readEntityId(entity);
@@ -1043,6 +1154,360 @@ export function installScaffoldingPhysicsPatch(bot: unknown): void {
   }
 }
 
+const SLOT_COMPONENT_PROTOCOL_PATCHED = new Set<string>();
+
+/**
+ * 修补 `minecraft-data` 1.20.5–1.21.1 `SlotComponent` 线协议定义中的两处上游字段错误（纯函数，幂等）：
+ *   1. MC 1.20.5–1.21.1 的 `PotionContents.STREAM_CODEC` 仅有 `potionId` / `customColor` / `customEffects` 三字段，
+ *      上游误加了 1.21.2 才引入的 `customName`，导致钓到水瓶等药水时 `set_slot` / `window_items` 解析 `PartialReadError` 整包丢弃；
+ *   2. MC 1.21 / 1.21.1 的 `FoodProperties.DIRECT_STREAM_CODEC` 中 `usingConvertsTo` 为 `Optional<ItemStack>`（`['option', 'Slot']`）
+ *      且 `effects[].effect` 为完整 `MobEffectInstance`（`'ItemPotionEffect'`）而非单个 `'varint'`。
+ */
+export function patchProtocolSlotComponentsForVersion(
+  protocol: unknown,
+  version: string,
+): { readonly patchedPotionContents: boolean; readonly patchedFood: boolean } {
+  let patchedPotionContents = false;
+  let patchedFood = false;
+  if (protocol === null || protocol === undefined || typeof protocol !== 'object') {
+    return { patchedPotionContents, patchedFood };
+  }
+  const ver = version.trim();
+  const stripPotionCustomName =
+    ver === '1.20.5' || ver === '1.20.6' || ver === '1.21' || ver === '1.21.1';
+  const fixFood121 = ver === '1.21' || ver === '1.21.1';
+  if (!stripPotionCustomName && !fixFood121) {
+    return { patchedPotionContents, patchedFood };
+  }
+
+  const typesObj = Reflect.get(protocol as object, 'types');
+  if (typesObj === null || typesObj === undefined || typeof typesObj !== 'object') {
+    return { patchedPotionContents, patchedFood };
+  }
+  const slotComponent = Reflect.get(typesObj as object, 'SlotComponent');
+  if (!Array.isArray(slotComponent) || slotComponent[0] !== 'container' || !Array.isArray(slotComponent[1])) {
+    return { patchedPotionContents, patchedFood };
+  }
+  const dataEntry = (slotComponent[1] as unknown[]).find(
+    (entry) => entry !== null && typeof entry === 'object' && (entry as Record<string, unknown>)['name'] === 'data',
+  ) as Record<string, unknown> | undefined;
+  const dataType = dataEntry?.['type'];
+  if (!Array.isArray(dataType) || dataType[0] !== 'switch' || dataType[1] === null || typeof dataType[1] !== 'object') {
+    return { patchedPotionContents, patchedFood };
+  }
+  const fieldsObj = (dataType[1] as Record<string, unknown>)['fields'];
+  if (fieldsObj === null || fieldsObj === undefined || typeof fieldsObj !== 'object' || Array.isArray(fieldsObj)) {
+    return { patchedPotionContents, patchedFood };
+  }
+  const fields = fieldsObj as Record<string, unknown>;
+
+  if (stripPotionCustomName) {
+    const potionDef = fields['potion_contents'];
+    if (Array.isArray(potionDef) && potionDef[0] === 'container' && Array.isArray(potionDef[1])) {
+      const origList = potionDef[1] as unknown[];
+      const filtered = origList.filter(
+        (el) => !(el !== null && typeof el === 'object' && (el as Record<string, unknown>)['name'] === 'customName'),
+      );
+      if (filtered.length < origList.length) {
+        fields['potion_contents'] = ['container', filtered];
+        patchedPotionContents = true;
+      }
+    }
+  }
+
+  if (fixFood121) {
+    const foodDef = fields['food'];
+    if (Array.isArray(foodDef) && foodDef[0] === 'container' && Array.isArray(foodDef[1])) {
+      const origList = foodDef[1] as unknown[];
+      let changedFood = false;
+      const nextList = origList.map((rawEl) => {
+        if (rawEl === null || typeof rawEl !== 'object' || Array.isArray(rawEl)) return rawEl;
+        const entry = rawEl as Record<string, unknown>;
+        if (entry['name'] === 'usingConvertsTo' && entry['type'] === 'Slot') {
+          changedFood = true;
+          return { ...entry, type: ['option', 'Slot'] };
+        }
+        if (entry['name'] === 'effects' && Array.isArray(entry['type']) && entry['type'][0] === 'array') {
+          const arraySpec = entry['type'][1];
+          if (arraySpec !== null && typeof arraySpec === 'object' && !Array.isArray(arraySpec)) {
+            const arraySpecRec = arraySpec as Record<string, unknown>;
+            const innerType = arraySpecRec['type'];
+            if (Array.isArray(innerType) && innerType[0] === 'container' && Array.isArray(innerType[1])) {
+              let changedInner = false;
+              const nextInnerFields = (innerType[1] as unknown[]).map((rawInner) => {
+                if (rawInner === null || typeof rawInner !== 'object' || Array.isArray(rawInner)) return rawInner;
+                const inner = rawInner as Record<string, unknown>;
+                if (inner['name'] === 'effect' && inner['type'] === 'varint') {
+                  changedInner = true;
+                  return { ...inner, type: 'ItemPotionEffect' };
+                }
+                return rawInner;
+              });
+              if (changedInner) {
+                changedFood = true;
+                return {
+                  ...entry,
+                  type: ['array', { ...arraySpecRec, type: ['container', nextInnerFields] }],
+                };
+              }
+            }
+          }
+        }
+        return rawEl;
+      });
+      if (changedFood) {
+        fields['food'] = ['container', nextList];
+        patchedFood = true;
+      }
+    }
+  }
+
+  return { patchedPotionContents, patchedFood };
+}
+
+/**
+ * 在编译 `minecraft-protocol` 序列化/反序列化缓存前，幂等修补指定 MC 版本的 `SlotComponent` 线协议错误。
+ * 必须在首次 `createBot` / `createDeserializer` 之前调用。
+ */
+export function installSlotComponentProtocolPatch(
+  versions: readonly string[] = ['1.20.5', '1.20.6', '1.21', '1.21.1'],
+): readonly string[] {
+  let mcDataLoader: ((version: string) => unknown) | null = null;
+  try {
+    const loaded = createRequire(import.meta.url)('minecraft-data');
+    if (typeof loaded === 'function') {
+      mcDataLoader = loaded as (version: string) => unknown;
+    }
+  } catch {
+    return [];
+  }
+  if (mcDataLoader === null) return [];
+
+  const patchedVersions: string[] = [];
+  for (const rawVer of versions) {
+    const ver = rawVer.trim();
+    if (ver === '' || SLOT_COMPONENT_PROTOCOL_PATCHED.has(ver)) continue;
+    let data: unknown;
+    try {
+      data = mcDataLoader(ver);
+    } catch {
+      continue;
+    }
+    if (data !== null && typeof data === 'object') {
+      const protocol = Reflect.get(data as object, 'protocol');
+      if (protocol !== null && typeof protocol === 'object') {
+        const res = patchProtocolSlotComponentsForVersion(protocol, ver);
+        if (res.patchedPotionContents || res.patchedFood) {
+          patchedVersions.push(ver);
+        }
+      }
+    }
+    SLOT_COMPONENT_PROTOCOL_PATCHED.add(ver);
+  }
+  return patchedVersions;
+}
+
+const WINDOW_SAFETY_HOOKS_INSTALLED = new WeakSet<object>();
+const WINDOW_SAFETY_LISTENERS_ATTACHED = new WeakSet<object>();
+const WINDOW_CLOSE_WRAPPED = new WeakSet<object>();
+const WINDOW_SAFETY_STATE = new WeakMap<
+  object,
+  { readonly hydrated: WeakSet<object>; readonly unhydrated: WeakSet<object> }
+>();
+
+function getWindowSafetyState(botObj: object): {
+  readonly hydrated: WeakSet<object>;
+  readonly unhydrated: WeakSet<object>;
+} {
+  let state = WINDOW_SAFETY_STATE.get(botObj);
+  if (state === undefined) {
+    state = { hydrated: new WeakSet<object>(), unhydrated: new WeakSet<object>() };
+    WINDOW_SAFETY_STATE.set(botObj, state);
+  }
+  return state;
+}
+
+function isUninitializedEmptyWindowCopyRisk(
+  winObj: Record<string, unknown>,
+  invObj: Record<string, unknown> | null | undefined,
+): boolean {
+  const winSlots = winObj['slots'];
+  const invSlots = invObj?.['slots'];
+  if (!Array.isArray(winSlots) || !Array.isArray(invSlots)) return false;
+  const winStart =
+    typeof winObj['inventoryStart'] === 'number' && Number.isFinite(winObj['inventoryStart'])
+      ? winObj['inventoryStart']
+      : -1;
+  const winEnd =
+    typeof winObj['inventoryEnd'] === 'number' && Number.isFinite(winObj['inventoryEnd'])
+      ? winObj['inventoryEnd']
+      : -1;
+  if (winStart < 0 || winEnd <= winStart) return false;
+  const botStart =
+    typeof invObj?.['inventoryStart'] === 'number' && Number.isFinite(invObj['inventoryStart'])
+      ? invObj['inventoryStart']
+      : 9;
+  const slotOffset = winStart - botStart;
+  const upper = Math.min(winEnd, winSlots.length);
+  let hasAnyInvItem = false;
+  for (let i = winStart; i < upper; i += 1) {
+    if (winSlots[i] !== null && winSlots[i] !== undefined) {
+      return false;
+    }
+    const invSlot = i - slotOffset;
+    if (invSlot >= 0 && invSlot < invSlots.length && invSlots[invSlot] !== null && invSlots[invSlot] !== undefined) {
+      hasAnyInvItem = true;
+    }
+  }
+  return hasAnyInvItem;
+}
+
+function applyWindowInventorySafetyPatch(botObj: Record<string, unknown>): void {
+  if (typeof botObj['closeWindow'] !== 'function') return;
+  const state = getWindowSafetyState(botObj);
+
+  if (!WINDOW_SAFETY_LISTENERS_ATTACHED.has(botObj)) {
+    WINDOW_SAFETY_LISTENERS_ATTACHED.add(botObj);
+    const onBot = botObj['on'];
+    if (typeof onBot === 'function') {
+      (onBot as (ev: string, fn: (...args: unknown[]) => void) => void).call(
+        botObj,
+        'windowOpen',
+        (win: unknown) => {
+          if (win !== null && typeof win === 'object') {
+            state.hydrated.add(win as object);
+            state.unhydrated.delete(win as object);
+          }
+        },
+      );
+    }
+
+    const client = readClientFromBot(botObj as unknown as BotLike);
+    if (client !== null && typeof client.on === 'function') {
+      client.on('window_items', (packet: unknown) => {
+        if (packet === null || packet === undefined || typeof packet !== 'object') return;
+        const winId = Reflect.get(packet as object, 'windowId');
+        if (typeof winId !== 'number' || winId === 0) return;
+        const cur = botObj['currentWindow'];
+        if (cur !== null && cur !== undefined && typeof cur === 'object') {
+          if (Reflect.get(cur as object, 'id') === winId) {
+            state.hydrated.add(cur as object);
+            state.unhydrated.delete(cur as object);
+          }
+        }
+      });
+
+      const markUnhydrated = (): void => {
+        const cur = botObj['currentWindow'];
+        if (
+          cur !== null &&
+          cur !== undefined &&
+          typeof cur === 'object' &&
+          cur !== botObj['inventory'] &&
+          !state.hydrated.has(cur as object)
+        ) {
+          state.unhydrated.add(cur as object);
+        }
+      };
+      client.on('open_window', markUnhydrated);
+      client.on('open_horse_window', markUnhydrated);
+    }
+  }
+
+  if (!WINDOW_CLOSE_WRAPPED.has(botObj)) {
+    WINDOW_CLOSE_WRAPPED.add(botObj);
+    const origClose = botObj['closeWindow'] as (window: unknown) => unknown;
+    botObj['closeWindow'] = function patchedCloseWindow(this: unknown, window: unknown): unknown {
+      if (
+        window !== null &&
+        window !== undefined &&
+        typeof window === 'object' &&
+        window !== botObj['inventory'] &&
+        !state.hydrated.has(window as object)
+      ) {
+        const winRec = window as Record<string, unknown>;
+        const invObj =
+          botObj['inventory'] !== null && botObj['inventory'] !== undefined && typeof botObj['inventory'] === 'object'
+            ? (botObj['inventory'] as Record<string, unknown>)
+            : null;
+        const shouldShield =
+          state.unhydrated.has(window as object) || isUninitializedEmptyWindowCopyRisk(winRec, invObj);
+        if (shouldShield) {
+          const winSlots = winRec['slots'];
+          const invSlots = invObj?.['slots'];
+          const winStart =
+            typeof winRec['inventoryStart'] === 'number' && Number.isFinite(winRec['inventoryStart'])
+              ? winRec['inventoryStart']
+              : -1;
+          const winEnd =
+            typeof winRec['inventoryEnd'] === 'number' && Number.isFinite(winRec['inventoryEnd'])
+              ? winRec['inventoryEnd']
+              : -1;
+          if (Array.isArray(winSlots) && Array.isArray(invSlots) && winStart >= 0 && winEnd > winStart) {
+            const restores: Array<readonly [number, unknown]> = [];
+            const botStart =
+              typeof invObj?.['inventoryStart'] === 'number' && Number.isFinite(invObj['inventoryStart'])
+                ? invObj['inventoryStart']
+                : 9;
+            const slotOffset = winStart - botStart;
+            const upper = Math.min(winEnd, winSlots.length);
+            for (let i = winStart; i < upper; i += 1) {
+              if (winSlots[i] === null || winSlots[i] === undefined) {
+                const invSlot = i - slotOffset;
+                if (
+                  invSlot >= 0 &&
+                  invSlot < invSlots.length &&
+                  invSlots[invSlot] !== null &&
+                  invSlots[invSlot] !== undefined
+                ) {
+                  restores.push([i, winSlots[i]]);
+                  winSlots[i] = invSlots[invSlot];
+                }
+              }
+            }
+            try {
+              return origClose.call(this ?? botObj, window);
+            } finally {
+              for (const [idx, prev] of restores) {
+                winSlots[idx] = prev;
+              }
+              state.unhydrated.delete(window as object);
+            }
+          }
+        }
+      }
+      if (window !== null && typeof window === 'object') {
+        state.unhydrated.delete(window as object);
+      }
+      return origClose.call(this ?? botObj, window);
+    };
+  }
+}
+
+/**
+ * 修补 Mineflayer `closeWindow -> copyInventory` 在未收到 `window_items` 填充数据前关闭窗口时，
+ * 用全空槽位覆盖清空 `bot.inventory.slots[9..44]` 的上游缺陷。
+ */
+export function installWindowInventorySafetyPatch(bot: unknown): void {
+  if (bot === null || bot === undefined || typeof bot !== 'object') return;
+  const botObj = bot as Record<string, unknown>;
+  applyWindowInventorySafetyPatch(botObj);
+
+  if (!WINDOW_SAFETY_HOOKS_INSTALLED.has(botObj)) {
+    WINDOW_SAFETY_HOOKS_INSTALLED.add(botObj);
+    const onceFn = botObj['once'];
+    if (typeof onceFn === 'function') {
+      const registerOnce = onceFn as (ev: string, fn: (...args: unknown[]) => void) => void;
+      const apply = (): void => {
+        applyWindowInventorySafetyPatch(botObj);
+      };
+      registerOnce.call(botObj, 'inject_allowed', apply);
+      registerOnce.call(botObj, 'login', apply);
+      registerOnce.call(botObj, 'spawn', apply);
+    }
+  }
+}
+
 /**
  * 创建带版本自动协商、保守 `Movements` 注入与超时/异常自清理的 mineflayer 工厂。
  */
@@ -1056,6 +1521,7 @@ export function makeMineflayerFactory(
     new Promise((resolve, reject) => {
       let bot: BotLike;
       try {
+        installSlotComponentProtocolPatch();
         bot = createBot({
           host: cfg.host,
           port: cfg.port,
@@ -1079,6 +1545,8 @@ export function makeMineflayerFactory(
       installDigTimeMaterialPatch(bot);
       // 修补 Mineflayer / prismarine-physics 对竹脚手架的上下文碰撞与潜行下降物理缺陷
       installScaffoldingPhysicsPatch(bot);
+      // 修补 Mineflayer closeWindow -> copyInventory 在未收到 window_items 前关窗误清空背包的上游缺陷
+      installWindowInventorySafetyPatch(bot);
 
       // 注入 mineflayer-pathfinder 并在 inject_allowed 后配置保守 DoorAwareMovements 与门洞路径清理
       const loadable = bot as unknown as PathfinderBotLike & {
@@ -1211,6 +1679,7 @@ export function makeMineflayerFactory(
         settle();
         installDigTimeMaterialPatch(bot);
         installScaffoldingPhysicsPatch(bot);
+        installWindowInventorySafetyPatch(bot);
         installProtocolPacketCompat(bot, options.onIsolatedError);
         resolve(bot);
       };
