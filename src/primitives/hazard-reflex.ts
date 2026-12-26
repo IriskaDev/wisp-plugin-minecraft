@@ -1898,7 +1898,7 @@ export function fleeCreeper(bot: McBotLike, hooks: HazardReflexHooks = {}) {
       bot.setControlState?.('forward', true);
 
       while (Date.now() - started < budgetMs) {
-        await sleep(50);
+        await sleep(25);
         const still = ctx.checkAlive();
         if (!still.ok) {
           interruptedReason = still.reason ?? '急停';
@@ -1940,6 +1940,16 @@ export function fleeCreeper(bot: McBotLike, hooks: HazardReflexHooks = {}) {
           break;
         }
 
+        if (
+          hooks.checkWithinAutonomyRadius !== undefined &&
+          !hooks.checkWithinAutonomyRadius({
+            x: cur.x + choice.ux * 0.6,
+            y: cur.y,
+            z: cur.z + choice.uz * 0.6,
+          }).ok
+        ) {
+          break;
+        }
         if (isHazardOrDropAhead(bot, cur, choice.ux, choice.uz)) {
           break;
         }
@@ -1960,7 +1970,7 @@ export function fleeCreeper(bot: McBotLike, hooks: HazardReflexHooks = {}) {
           stalledSlices = 0;
         } else {
           stalledSlices += 1;
-          if (stalledSlices >= 5) break;
+          if (stalledSlices >= 10) break;
         }
       }
     } finally {

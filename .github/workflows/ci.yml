@@ -28,11 +28,11 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install and build wisp workspace API packages
+      - name: Install and build wisp sibling repository
         working-directory: wisp
         run: |
           npm ci
-          npm run build --workspaces --if-present
+          npm run build
 
       - name: Install dependencies
         working-directory: wisp-plugin-minecraft
