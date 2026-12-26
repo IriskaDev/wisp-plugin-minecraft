@@ -8945,6 +8945,10 @@ export class CharacterRuntime {
   /** 渲染 `mc-world-view` 动态提示词上下文文本。 */
   async renderWorldView(): Promise<string | null> {
     if (this.#disposed || this.#bodyLostReported || !this.isLive()) return null;
+    if (this.#selfPlacedHydratePromise !== null) {
+      await this.#selfPlacedHydratePromise.catch(() => {});
+      if (this.#disposed || this.#bodyLostReported || !this.isLive()) return null;
+    }
 
     const detailedRadius = this.#defaultViewDistance;
     const farHorizon = this.#computeFarViewHorizon(detailedRadius);
