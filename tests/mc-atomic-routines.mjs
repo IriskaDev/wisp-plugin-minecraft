@@ -11987,7 +11987,7 @@ await test('56. Playbook 与 mc-wiki 按服务端版本严格隔离，仅暴露�
     freePlay121.includes('试炼密室') &&
       freePlay121.includes('樱花') &&
       freePlay121.includes('繁茂洞穴') &&
-      freePlay121.includes('单株守田'),
+      freePlay121.includes('仅作灵感火花'),
   );
   const freePlaySearch121 = pb.search('ent_v', '无聊干什么');
   assert.ok(
@@ -12016,7 +12016,7 @@ await test('56. Playbook 与 mc-wiki 按服务端版本严格隔离，仅暴露�
   assert.equal(pb.search('ent_v', '锻造模板').entries.some((e) => e.id === 'wiki:smithing_templates_120'), false);
   const freePlay116 = pb.getSection('ent_v', 'free_play')?.content ?? '';
   assert.ok(
-    freePlay116.includes('单株守田') &&
+    freePlay116.includes('仅作灵感火花') &&
       !freePlay116.includes('试炼密室') &&
       !freePlay116.includes('樱花') &&
       !freePlay116.includes('繁茂洞穴'),

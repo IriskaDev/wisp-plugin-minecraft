@@ -230,6 +230,13 @@ const NON_HOSTILE_HURT_DEDUP_MS = 600;
 const SOURCELESS_OWNER_HURT_HOSTILE_RADIUS = 6.0;
 const SOURCELESS_OWNER_HURT_MAX_DY = 4.0;
 const OWNER_ASSIST_MAX_DISTANCE = 20;
+const OWNER_ASSIST_MAX_DY = 6;
+const OWNER_COMBAT_MILESTONE_COOLDOWN_MS = 45_000;
+const OWNER_SWING_HOSTILE_RADIUS = 4.5;
+const OWNER_SWING_MAX_DY = 2.5;
+const OWNER_CROWDING_MAX_DY = 4.0;
+const OWNER_LIGHT_HURT_HP_THRESHOLD = 14;
+const OWNER_RECENT_HIT_WINDOW_MS = 10_000;
 const EXTERNAL_INTERRUPT_REASONS: ReadonlySet<string> = new Set([
   'interrupted',
   'player_stop_combat',
@@ -311,6 +318,7 @@ export class CombatCoordinator {
   } | null = null;
   #activeLoopPromise: Promise<SandboxJson> | null = null;
   readonly #recentOwnerNonHostileDamageAt = new Map<string, number>();
+  readonly #ownerRecentHostileHitTimes: number[] = [];
 
   constructor(deps: CombatCoordinatorDeps) {
     this.#deps = deps;
@@ -359,6 +367,7 @@ export class CombatCoordinator {
     this.#combatAssistStopRequested = true;
     this.#ownerCombatState = null;
     this.#recentHostileAttack = null;
+    this.#ownerRecentHostileHitTimes.length = 0;
     this.#coCombatBurstCount = 0;
     // 玩家叫停战斗只中止当前反击/协同，允许之前挂起的日常模式（如 forage）继续恢复
     this.#cancelPreemptSeq += 1;
@@ -395,6 +404,7 @@ export class CombatCoordinator {
     this.#ownerCombatState = null;
     this.#recentHostileAttack = null;
     this.#recentOwnerNonHostileDamageAt.clear();
+    this.#ownerRecentHostileHitTimes.length = 0;
     this.#coCombatBurstCount = 0;
     this.#coCombatBackoffUntilMs = Number.NEGATIVE_INFINITY;
     this.#abortActiveLoop('dimension_change');
@@ -429,6 +439,7 @@ export class CombatCoordinator {
     this.#ownerCombatState = null;
     this.#recentHostileAttack = null;
     this.#recentOwnerNonHostileDamageAt.clear();
+    this.#ownerRecentHostileHitTimes.length = 0;
     this.#coCombatBurstCount = 0;
     this.#coCombatBackoffUntilMs = Number.NEGATIVE_INFINITY;
     this.#suppressResumeAfterCancel = true;
@@ -614,11 +625,144 @@ export class CombatCoordinator {
     return false;
   }
 
+  #readEntityHealth(ent: unknown): number | null {
+    if (ent === null || ent === undefined || typeof ent !== 'object') return null;
+    const rec = ent as Record<string, unknown>;
+    if (typeof rec['health'] === 'number' && Number.isFinite(rec['health'])) {
+      return rec['health'];
+    }
+    const meta = rec['metadata'];
+    if (meta !== null && meta !== undefined && typeof meta === 'object') {
+      const raw = Array.isArray(meta) ? meta[9] : (meta as Record<string, unknown>)['9'];
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return raw;
+      }
+    }
+    return null;
+  }
+
+  #ownerRangeFromSelf(
+    ownerPos: BodyPosition | null,
+  ): { readonly dist: number; readonly dy: number } | null {
+    const selfPos = this.#deps.selfPosition();
+    const pos = ownerPos ?? this.#deps.locateOwnerPlayer()?.position ?? null;
+    if (
+      selfPos === null ||
+      pos === null ||
+      !Number.isFinite(selfPos.x) ||
+      !Number.isFinite(selfPos.y) ||
+      !Number.isFinite(selfPos.z) ||
+      !Number.isFinite(pos.x) ||
+      !Number.isFinite(pos.y) ||
+      !Number.isFinite(pos.z)
+    ) {
+      return null;
+    }
+    return {
+      dist: Math.hypot(pos.x - selfPos.x, pos.y - selfPos.y, pos.z - selfPos.z),
+      dy: Math.abs(pos.y - selfPos.y),
+    };
+  }
+
+  #isOwnerWithinAssistRange(ownerPos: BodyPosition | null): boolean {
+    const range = this.#ownerRangeFromSelf(ownerPos);
+    return (
+      range !== null &&
+      range.dist <= OWNER_ASSIST_MAX_DISTANCE &&
+      range.dy <= OWNER_ASSIST_MAX_DY
+    );
+  }
+
+  #hasClearLineBetween(posA: BodyPosition, posB: BodyPosition): boolean {
+    const bot = this.#deps.getBotRaw();
+    const blockAt =
+      bot !== null
+        ? (bot as { readonly blockAt?: (p: unknown) => { readonly name?: unknown; readonly boundingBox?: unknown } | null }).blockAt
+        : undefined;
+    if (bot === null || typeof blockAt !== 'function') {
+      return true;
+    }
+    const ax = posA.x;
+    const ay = posA.y + 1.4;
+    const az = posA.z;
+    const bx = posB.x;
+    const by = posB.y + 1.0;
+    const bz = posB.z;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(len) || len <= 1.0) {
+      return true;
+    }
+    const startCx = Math.floor(ax);
+    const startCy = Math.floor(ay);
+    const startCz = Math.floor(az);
+    const endCx = Math.floor(bx);
+    const endCy = Math.floor(by);
+    const endCz = Math.floor(bz);
+    const posCtor = bot.entity?.position?.constructor as
+      | (new (x: number, y: number, z: number) => unknown)
+      | undefined;
+    const visited = new Set<string>();
+    for (let t = 0.5; t < len - 0.5; t += 0.5) {
+      const ratio = t / len;
+      const cx = Math.floor(ax + dx * ratio);
+      const cy = Math.floor(ay + dy * ratio);
+      const cz = Math.floor(az + dz * ratio);
+      if (
+        (cx === startCx && cy === startCy && cz === startCz) ||
+        (cx === endCx && cy === endCy && cz === endCz)
+      ) {
+        continue;
+      }
+      const key = `${cx},${cy},${cz}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      let blk: { readonly name?: unknown; readonly boundingBox?: unknown } | null = null;
+      try {
+        const arg =
+          typeof posCtor === 'function' && posCtor !== Object
+            ? new posCtor(cx, cy, cz)
+            : { x: cx, y: cy, z: cz };
+        blk = blockAt.call(bot, arg);
+      } catch {
+        blk = null;
+      }
+      if (!blk || blk.boundingBox !== 'block') continue;
+      const name = normalizeMcBlockName(typeof blk.name === 'string' ? blk.name : '');
+      if (
+        name === '' ||
+        name === 'air' ||
+        name === 'cave_air' ||
+        name === 'void_air' ||
+        name === 'water' ||
+        name === 'flowing_water' ||
+        name === 'glass' ||
+        name === 'tinted_glass' ||
+        name.endsWith('_stained_glass') ||
+        name === 'glass_pane' ||
+        name.endsWith('_glass_pane') ||
+        name.endsWith('_fence') ||
+        name.endsWith('_fence_gate') ||
+        name.endsWith('_leaves') ||
+        name.endsWith('_door') ||
+        name.endsWith('_trapdoor') ||
+        name === 'iron_bars'
+      ) {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
   handleOwnerEntityHurt(hurtEntity: unknown, attackerEntity: unknown, nowMs: number): void {
     if (!this.#deps.isOperational()) return;
     const ownerInfo = this.resolveOwnerEntityInfo(hurtEntity);
     if (ownerInfo === null) return;
     if (this.isSuppressed(nowMs)) return;
+    if (!this.#isOwnerWithinAssistRange(ownerInfo.position)) return;
 
     let targetHandle: string | null = null;
     if (attackerEntity !== null && attackerEntity !== undefined) {
@@ -656,6 +800,25 @@ export class CombatCoordinator {
       targetHandle = nonCreeper?.handle ?? null;
     }
 
+    while (
+      this.#ownerRecentHostileHitTimes.length > 0 &&
+      nowMs - this.#ownerRecentHostileHitTimes[0]! > OWNER_RECENT_HIT_WINDOW_MS
+    ) {
+      this.#ownerRecentHostileHitTimes.shift();
+    }
+    this.#ownerRecentHostileHitTimes.push(nowMs);
+    const ownerHp = this.#readEntityHealth(hurtEntity);
+    const closeHostilesCount = this.#findHostilesNearPos(
+      ownerInfo.position,
+      SOURCELESS_OWNER_HURT_HOSTILE_RADIUS,
+      SOURCELESS_OWNER_HURT_MAX_DY,
+    ).length;
+    const isLightHealthyScratch =
+      ownerHp !== null &&
+      ownerHp > OWNER_LIGHT_HURT_HP_THRESHOLD &&
+      this.#ownerRecentHostileHitTimes.length <= 1 &&
+      closeHostilesCount < 2;
+
     this.#coCombatBurstCount = 0;
     this.#coCombatBackoffUntilMs = Number.NEGATIVE_INFINITY;
     this.markOwnerCombatState({
@@ -665,6 +828,8 @@ export class CombatCoordinator {
       reason: 'owner_hurt',
       targetHandle,
       nowMs,
+      ownerHp,
+      emitWakeMilestone: !isLightHealthyScratch,
     });
   }
 
@@ -673,8 +838,13 @@ export class CombatCoordinator {
     const ownerInfo = this.resolveOwnerEntityInfo(swingEntity);
     if (ownerInfo === null || ownerInfo.position === null) return;
     if (this.isSuppressed(nowMs)) return;
+    if (!this.#isOwnerWithinAssistRange(ownerInfo.position)) return;
 
-    const closeHostiles = this.#findHostilesNearPos(ownerInfo.position, 5.0);
+    const closeHostiles = this.#findHostilesNearPos(
+      ownerInfo.position,
+      OWNER_SWING_HOSTILE_RADIUS,
+      OWNER_SWING_MAX_DY,
+    ).filter((h) => this.#hasClearLineBetween(ownerInfo.position!, h.position));
     if (closeHostiles.length === 0) return;
     const nonCreeper = closeHostiles.find((h) => !h.isCreeper);
     this.markOwnerCombatState({
@@ -684,6 +854,7 @@ export class CombatCoordinator {
       reason: 'owner_swing',
       targetHandle: nonCreeper?.handle ?? null,
       nowMs,
+      emitWakeMilestone: false,
     });
   }
 
@@ -691,7 +862,13 @@ export class CombatCoordinator {
     pos: BodyPosition | null,
     maxDist: number,
     maxAbsDy?: number,
-  ): { readonly handle: string | null; readonly name: string; readonly isCreeper: boolean; readonly distance: number }[] {
+  ): {
+    readonly handle: string | null;
+    readonly name: string;
+    readonly isCreeper: boolean;
+    readonly distance: number;
+    readonly position: BodyPosition;
+  }[] {
     const bot = this.#deps.getBotRaw();
     if (pos === null || bot === null || !bot.entities) return [];
     const selfId = bot.entity?.id;
@@ -700,6 +877,7 @@ export class CombatCoordinator {
       readonly name: string;
       readonly isCreeper: boolean;
       readonly distance: number;
+      readonly position: BodyPosition;
     }[] = [];
     for (const key of Object.keys(bot.entities)) {
       const raw = bot.entities[key];
@@ -714,7 +892,13 @@ export class CombatCoordinator {
       if (d > maxDist) continue;
       const normName = normalizeMcBlockName(typeof e.name === 'string' ? e.name : '');
       const handle = e.id !== undefined && e.id !== null ? String(e.id) : key;
-      out.push({ handle, name: normName || 'hostile', isCreeper: normName === 'creeper', distance: d });
+      out.push({
+        handle,
+        name: normName || 'hostile',
+        isCreeper: normName === 'creeper',
+        distance: d,
+        position: { x: ep.x, y: ep.y, z: ep.z },
+      });
     }
     out.sort((a, b) => a.distance - b.distance);
     return out;
@@ -728,6 +912,8 @@ export class CombatCoordinator {
     readonly targetHandle: string | null;
     readonly nowMs: number;
     readonly triggerForagePreempt?: boolean;
+    readonly emitWakeMilestone?: boolean;
+    readonly ownerHp?: number | null;
   }): void {
     const { nowMs } = params;
     if (!this.#deps.isOperational() || this.isSuppressed(nowMs)) {
@@ -744,18 +930,34 @@ export class CombatCoordinator {
       expiresAtMs: nowMs + 10_000,
     };
 
-    if (nowMs - this.#lastOwnerCombatWakeAtMs >= 20_000) {
+    const ownerRange = this.#ownerRangeFromSelf(params.ownerPosition);
+    const ownerNearEnoughForWake =
+      ownerRange !== null &&
+      ownerRange.dist <= OWNER_ASSIST_MAX_DISTANCE &&
+      ownerRange.dy <= OWNER_ASSIST_MAX_DY;
+    if (
+      params.emitWakeMilestone !== false &&
+      params.reason !== 'owner_swing' &&
+      ownerNearEnoughForWake &&
+      nowMs - this.#lastOwnerCombatWakeAtMs >= OWNER_COMBAT_MILESTONE_COOLDOWN_MS
+    ) {
       this.#lastOwnerCombatWakeAtMs = nowMs;
       const safeOwner = clampMcCodepoints(sanitizeMcSingleLineText(params.ownerName), 24) || '玩家';
+      const distRounded = Math.max(1, Math.round(ownerRange.dist));
+      const hpNote =
+        params.ownerHp !== null && params.ownerHp !== undefined && Number.isFinite(params.ownerHp)
+          ? `（约 ${Math.max(1, Math.round(params.ownerHp / 2))} 颗心）`
+          : '';
       this.#deps.emitMilestone({
         category: 'player.in_combat',
         sourceActorId: params.ownerName,
-        content: `[Minecraft] 注意到「${safeOwner}」正在与附近敌怪交战，我先结合当前装备评估态势并协同掩护。`,
+        content: `[Minecraft] 注意到「${safeOwner}」在附近（约 ${distRounded} 格）与敌怪交战${hpNote}，可结合手头事务与自身状态决定是否搭把手。`,
         nowMs,
         eventKey: `narrative:${this.#deps.entityId}:player.in_combat:${nowMs}`,
         extraMeta: {
           player: params.ownerName,
           combatReason: params.reason,
+          distance: distRounded,
         },
       });
     }
@@ -796,6 +998,9 @@ export class CombatCoordinator {
       }
       return;
     }
+    if (!this.#isOwnerWithinAssistRange(ownerInfo.position)) {
+      return;
+    }
 
     const selfId = bot.entity?.id;
     const anchor = this.#deps.getAutonomyAnchor();
@@ -814,6 +1019,7 @@ export class CombatCoordinator {
       const pos = ent.position;
       if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) continue;
       if (!this.#deps.supervisor.checkWithinAutonomyRadius(pos, anchor).ok) continue;
+      if (Math.abs(pos.y - ownerInfo.position.y) > OWNER_CROWDING_MAX_DY) continue;
       const d = Math.hypot(
         pos.x - ownerInfo.position.x,
         pos.y - ownerInfo.position.y,
@@ -973,17 +1179,24 @@ export class CombatCoordinator {
     const ownerDistance =
       ownerInfo !== null ? Math.round(ownerInfo.distance * 100) / 100 : null;
     const ownerPosition = ownerInfo?.position ?? ownerCombat?.ownerPosition ?? null;
-    const ownerWithinRange = ownerDistance !== null && ownerDistance <= OWNER_ASSIST_MAX_DISTANCE;
+    const rawBot = this.#deps.getBotRaw();
+    const rawEntities = rawBot?.entities ?? bot?.entities;
+    const selfId = rawBot?.entity?.id;
+    const selfPos = bot?.entity?.position ?? rawBot?.entity?.position;
+    const ownerDy =
+      ownerPosition !== null && selfPos && Number.isFinite(selfPos.y)
+        ? Math.abs(ownerPosition.y - selfPos.y)
+        : null;
+    const ownerWithinRange =
+      ownerDistance !== null &&
+      ownerDistance <= OWNER_ASSIST_MAX_DISTANCE &&
+      (ownerDy === null || ownerDy <= OWNER_ASSIST_MAX_DY);
     const ownerInCombat =
       !suppressed &&
       (options?.ownerCombatOverride ?? (ownerCombat !== null && ownerWithinRange));
     const maxEvalCap = this.#maxCombatEvalDistance();
     const bossEvalCap = Math.min(16, maxEvalCap);
     const autonomyAnchor = this.#deps.getAutonomyAnchor();
-    const rawBot = this.#deps.getBotRaw();
-    const rawEntities = rawBot?.entities ?? bot?.entities;
-    const selfId = rawBot?.entity?.id;
-    const selfPos = bot?.entity?.position ?? rawBot?.entity?.position;
     const isTargetWithinRadius = (pos: BodyPosition, handle?: string): boolean => {
       const rawEnt =
         handle !== undefined && handle !== ''

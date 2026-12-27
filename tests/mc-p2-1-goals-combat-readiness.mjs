@@ -6132,6 +6132,154 @@ export async function run(api) {
       await conn.disconnect();
     }
   });
+
+  // ---- 8. 主人受击敏感度收紧：远距/跨层静默、挥臂需视线且不唤醒、健康轻伤去噪、非敌对轻蹭静默 ----
+  await test('8. 主人交战与受伤敏感度收紧：远距(>20m)/跨层(|dy|>6)全静默、挥臂隔墙不误报且不唤醒、轻伤去噪与冷却', async () => {
+    const steveEnt = {
+      id: 201,
+      name: 'player',
+      username: 'Steve',
+      displayName: 'Steve',
+      type: 'player',
+      position: { x: 67, y: 64, z: 0 },
+      health: 18,
+    };
+    const zombie = { id: 301, name: 'zombie', type: 'mob', position: { x: 69, y: 64, z: 0 } };
+    const zombie2 = { id: 302, name: 'zombie', type: 'mob', position: { x: 68.5, y: 64, z: 0.5 } };
+    let wallBlocked = false;
+    const bot = makeCombatMockBot({
+      withClient: true,
+      items: [{ name: 'stone_sword', count: 1 }],
+      players: { Steve: { username: 'Steve', entity: steveEnt } },
+      entities: { 201: steveEnt, 301: zombie, 302: zombie2 },
+    });
+    const origBlockAt = bot.blockAt.bind(bot);
+    bot.blockAt = (pos) => {
+      if (wallBlocked && Math.floor(pos.x) === 5 && Math.floor(pos.y) === 65 && Math.floor(pos.z) === 0) {
+        return { name: 'stone', boundingBox: 'block', position: { x: 5, y: 65, z: 0 } };
+      }
+      return origBlockAt(pos);
+    };
+
+    const milestones = [];
+    const obsEvents = [];
+    let nowMs = 50_000;
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'Arona', offlineMode: true },
+      async () => bot,
+    );
+    await conn.connect();
+    const rt = new CharacterRuntime({
+      entityId: 'ent_owner_sens',
+      username: 'Arona',
+      connection: conn,
+      haltBarrier: new PerEntityHaltBarrier('ent_owner_sens'),
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } }),
+      scriptRunner: new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 }),
+      scriptStore: new BehaviorScriptStore({
+        dataDir: join(tempRoot, 'owner-sens-scripts'),
+        builtins: loadBuiltinBehaviors(),
+        apiReference: 'test',
+      }),
+      defaultViewDistance: 24,
+      speechMinIntervalMs: 0,
+      defaultMode: null,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      onObservation: (ev) => {
+        obsEvents.push(ev);
+        if (ev.meta?.category === 'player.in_combat') milestones.push(ev);
+      },
+      now: () => nowMs,
+    });
+
+    try {
+      const cc = rt.combatCoordinator;
+
+      // 8a. 远距主人 (x=67, dist=66.5 > 20)：敌对受击、挥臂、双怪围攻均全静默且不进交战态
+      bot.emit('entityHurt', steveEnt, zombie);
+      bot.emit('entitySwingArm', steveEnt);
+      cc.refreshOwnerCrowding(nowMs, { triggerForagePreempt: false });
+      assert.equal(milestones.length, 0, '远距主人受击/挥臂/围攻不得发出 player.in_combat');
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, false);
+      assert.equal(cc.evaluateReadinessContext().shouldInterject, false);
+
+      // 8b. 远距非敌对摔落伤害不污染世界视野或发观察
+      bot._client.emit('damage_event', {
+        entityId: 201,
+        sourceTypeId: 5, // fall
+        sourceCauseId: 0,
+        sourceDirectId: 0,
+      });
+      assert.equal(obsEvents.some((e) => e.meta?.kind === 'player_hurt'), false);
+      assert.equal((await rt.renderWorldView()).includes('刚因'), false);
+
+      // 8c. 垂直跨层 (x=3, y=40, |dy|=24 > 6) 敌对受击亦全静默
+      steveEnt.position = { x: 3, y: 40, z: 0 };
+      zombie.position = { x: 4, y: 40, z: 0 };
+      bot.emit('entityHurt', steveEnt, zombie);
+      assert.equal(milestones.length, 0, '垂直跨层 |dy|>6 不得发出 player.in_combat');
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, false);
+
+      // 8d. 近距同层挥臂：隔墙不误报；不同层(|dy|>2.5)不误报；直视可见才进 ownerInCombat 但绝不发 player.in_combat 唤醒
+      steveEnt.position = { x: 4, y: 64, z: 0 };
+      zombie.position = { x: 6, y: 64, z: 0 };
+      delete bot._entities[302];
+      wallBlocked = true;
+      cc.handleOwnerSwingArm(steveEnt, nowMs);
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, false, '隔墙挥臂不得误报 ownerInCombat');
+      wallBlocked = false;
+      zombie.position = { x: 5, y: 60, z: 0 };
+      cc.handleOwnerSwingArm(steveEnt, nowMs);
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, false, '不同层(|dy|=4>2.5)挥臂不得误报 ownerInCombat');
+      zombie.position = { x: 6, y: 64, z: 0 };
+      cc.handleOwnerSwingArm(steveEnt, nowMs);
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, true, '近距直视同层挥臂应保留本地 ownerInCombat 态势');
+      assert.equal(milestones.length, 0, '纯挥臂绝不唤醒大脑发 player.in_combat');
+
+      // 8e. 近距健康主人单次挨打：本地态势就绪但不唤醒大脑；10s 内连挨第 2 下或低血(hp=10)才发 1 条且 45s 冷却生效
+      cc.reset(true);
+      steveEnt.health = 18;
+      nowMs += 2_000;
+      bot.emit('entityHurt', steveEnt, zombie);
+      assert.equal(cc.evaluateReadinessContext().ownerInCombat, true, '健康单次挨打仍保留近距态势');
+      assert.equal(milestones.length, 0, '健康主人单次挨打(1怪)不得唤醒大脑');
+
+      nowMs += 3_000;
+      bot.emit('entityHurt', steveEnt, zombie);
+      assert.equal(milestones.length, 1, '10s 内连挨第 2 下应发出 1 条 player.in_combat');
+      assert.ok(milestones[0].content.includes('约 9 颗心'), `应含中性心数说明: ${milestones[0].content}`);
+
+      nowMs += 20_000; // < 45s 冷却
+      steveEnt.health = 8;
+      bot.emit('entityHurt', steveEnt, zombie);
+      assert.equal(milestones.length, 1, '45s 冷却期内不得重复唤醒');
+
+      nowMs += 30_000; // > 45s 冷却
+      bot.emit('entityHurt', steveEnt, zombie);
+      assert.equal(milestones.length, 2, '冷却结束后低血受击应再次唤醒');
+
+      // 8f. 近距甜浆果丛轻蹭（健康血量）不进动态事件也不发观察
+      bot._client.emit('registry_data', {
+        id: 'minecraft:damage_type',
+        entries: [{ key: 'minecraft:sweet_berry_bush', value: null }],
+      });
+      steveEnt.health = 18;
+      bot._client.emit('damage_event', {
+        entityId: 201,
+        sourceTypeId: 0,
+        sourceCauseId: 0,
+        sourceDirectId: 0,
+      });
+      assert.equal((await rt.renderWorldView()).includes('刚因'), false, '健康轻蹭浆果丛不得刷动态事件');
+      assert.equal(obsEvents.some((e) => e.meta?.kind === 'player_hurt'), false);
+    } finally {
+      bot._disposeTimers();
+      await rt.dispose();
+      await conn.disconnect();
+    }
+  });
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
 }

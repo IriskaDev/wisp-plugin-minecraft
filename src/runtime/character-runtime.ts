@@ -11668,20 +11668,51 @@ export class CharacterRuntime {
           } else {
             this.#combat.recordOwnerNonHostileDamage(ownerInfo.name, nowMs);
             if (damageType !== null || directSourceName !== null) {
-              const causeCn = formatDamageCauseCn(damageType, null, directSourceName);
               const ownerEnt = ownEntityLookup(bot.entities, String(entityId));
+              const ownerPos = ownerEnt?.position;
+              const selfPos = bot.entity?.position;
+              if (
+                !ownerPos ||
+                !selfPos ||
+                !Number.isFinite(ownerPos.x) ||
+                !Number.isFinite(ownerPos.y) ||
+                !Number.isFinite(ownerPos.z) ||
+                !Number.isFinite(selfPos.x) ||
+                !Number.isFinite(selfPos.y) ||
+                !Number.isFinite(selfPos.z)
+              ) {
+                return;
+              }
+              const ownerDist = Math.hypot(
+                ownerPos.x - selfPos.x,
+                ownerPos.y - selfPos.y,
+                ownerPos.z - selfPos.z,
+              );
+              const ownerDy = Math.abs(ownerPos.y - selfPos.y);
+              if (ownerDist > 20 || ownerDy > 6) {
+                return;
+              }
+              const causeCn = formatDamageCauseCn(damageType, null, directSourceName);
               const ownerHp = readEntityHealthWithMetaFallback(ownerEnt);
-              const pushed = this.#recentDynamicEvents.push({
-                key: `owner_nonhostile_hurt:${ownerInfo.name.toLowerCase()}`,
-                category: 'player_hurt',
-                summary: `${ownerInfo.name} 刚因${causeCn}掉血`,
-                nowMs,
-                throttleMs: 12_000,
-              });
+              const isMinorEnvPoke = damageType === 'sweet_berry_bush' || damageType === 'cactus';
+              if (isMinorEnvPoke && (ownerHp === null || ownerHp > 12)) {
+                return;
+              }
+              const pushed =
+                ownerHp === null || ownerHp <= 14
+                  ? this.#recentDynamicEvents.push({
+                      key: `owner_nonhostile_hurt:${ownerInfo.name.toLowerCase()}`,
+                      category: 'player_hurt',
+                      summary: `${ownerInfo.name} 刚因${causeCn}掉血`,
+                      nowMs,
+                      throttleMs: 30_000,
+                    })
+                  : false;
               if (
                 pushed &&
-                (ownerHp !== null && ownerHp <= 8) &&
-                this.#recentDynamicEvents.tryThrottle(`obs:owner_nonhostile_hurt:${ownerInfo.name.toLowerCase()}`, 20_000, nowMs)
+                ownerHp !== null &&
+                ownerHp <= 8 &&
+                this.#recentDynamicEvents.tryThrottle(`obs:owner_nonhostile_hurt:${ownerInfo.name.toLowerCase()}`, 45_000, nowMs)
               ) {
                 this.#emitObservation({
                   kind: 'narrative',
