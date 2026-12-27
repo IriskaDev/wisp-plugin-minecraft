@@ -712,6 +712,8 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
   // 1. actions 并发上限 1
   let actionCalls = 0;
   let releaseAction;
+  let actionReleaseScheduled = false;
+  let actionReleaseTimer = null;
   const actionGate = new Promise((r) => {
     releaseAction = r;
   });
@@ -719,6 +721,10 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
     actions: {
       dig: async () => {
         actionCalls += 1;
+        if (!actionReleaseScheduled && actionCalls >= 1) {
+          actionReleaseScheduled = true;
+          actionReleaseTimer = setTimeout(() => releaseAction(), 60);
+        }
         await actionGate;
         return { ok: true };
       },
@@ -739,8 +745,10 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
     }
   `;
   const actionHandle = runner.start(actionConcCode, {}, actionBridge, { timeoutMs: 5000 });
-  setTimeout(() => releaseAction(), 60);
+  const actionFallbackTimer = setTimeout(() => releaseAction(), 4000);
   const actionRes = await actionHandle.done;
+  clearTimeout(actionFallbackTimer);
+  if (actionReleaseTimer) clearTimeout(actionReleaseTimer);
   assert.equal(actionRes.status, 'completed', actionRes.error ?? '');
   assert.equal(actionCalls, 1, '超出 actions 并发上限时不得调用第二次宿主桥');
   assert.equal(actionRes.output.r2.rejected, true);
@@ -749,6 +757,8 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
   // 2. sense 并发上限 4
   let senseCalls = 0;
   let releaseSense;
+  let senseReleaseScheduled = false;
+  let senseReleaseTimer = null;
   const senseGate = new Promise((r) => {
     releaseSense = r;
   });
@@ -756,6 +766,10 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
     sense: {
       vitals: async () => {
         senseCalls += 1;
+        if (!senseReleaseScheduled && senseCalls >= 4) {
+          senseReleaseScheduled = true;
+          senseReleaseTimer = setTimeout(() => releaseSense(), 60);
+        }
         await senseGate;
         return { health: 20 };
       },
@@ -778,8 +792,10 @@ await check('F18 Worker RPC 并发上限（actions<=1, sense<=4）立即拒载�
     }
   `;
   const senseHandle = runner.start(senseConcCode, {}, senseBridge, { timeoutMs: 5000 });
-  setTimeout(() => releaseSense(), 60);
+  const senseFallbackTimer = setTimeout(() => releaseSense(), 4000);
   const senseRes = await senseHandle.done;
+  clearTimeout(senseFallbackTimer);
+  if (senseReleaseTimer) clearTimeout(senseReleaseTimer);
   assert.equal(senseRes.status, 'completed', senseRes.error ?? '');
   assert.equal(senseCalls, 4, '超出 sense 并发上限 4 时不得调用宿主桥');
   const okCount = senseRes.output.filter((x) => x.ok).length;
