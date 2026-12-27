@@ -286,6 +286,7 @@ import {
   digBlock,
   eatFood,
   equipItem,
+  unequipItem,
   extractMisplacedPlacement,
   findSafeSpotAround,
   hasClearWalkSight,
@@ -1787,6 +1788,8 @@ const BUILTIN_PARAM_ALIAS_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>
   snuggle_player: new Set(['playerName', 'player', 'target', 'name', 'seconds', 'duration']),
   interact_entity: new Set(['target', 'targetName', 'name', 'entity', 'entityName', 'mob', 'animal', 'item', 'tool', 'food', 'times', 'maxAttempts', 'radius', 'range', 'emptyHand']),
   use_anvil: new Set(['action', 'item', 'leftItem', 'name', 'targetItem', 'customName', 'renameTo', 'text', 'material', 'rightItem', 'x', 'y', 'z', 'radius', 'renameAll']),
+  equip_item: new Set(['action', 'item', 'name', 'slot', 'hand', 'unequip', 'remove', 'takeOff', 'replaceElytra']),
+  drop_to_player: new Set(['item', 'name', 'player', 'playerName', 'target', 'amount']),
 };
 
 /**
@@ -9546,7 +9549,7 @@ export class CharacterRuntime {
           `- 可用实时能力（mc_run_behavior / mc_list_behaviors）：${taskNames.join('、')}（以此实时能力清单为准；若与旧记忆或 ability_limits 笔记冲突，以实时能力为准。英文代号仅限工具传参，禁止在聊天中说出）`,
         );
         lines.push(
-          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
+          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；equip_item({itemName?,destination?,mode?:"equip"|"unequip"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
         );
       }
       const activeCustom = availableBehaviors.filter((b) => b.source === 'custom');
@@ -14399,6 +14402,8 @@ export class CharacterRuntime {
               },
               heldItemName: null,
               offHandItemName: null,
+              offHandItem: null,
+              armor: [],
               recommendedToolUpgrade: null,
             });
           }
@@ -14429,6 +14434,8 @@ export class CharacterRuntime {
             keyMaterials: summary.keyMaterials,
             heldItemName: summary.heldItemName,
             offHandItemName: summary.offHandItemName,
+            offHandItem: summary.offHandItem ?? null,
+            armor: summary.armor ?? [],
             recommendedToolUpgrade,
           });
         },
@@ -16682,6 +16689,17 @@ export class CharacterRuntime {
             const bot = getBot();
             const a = asRecord(args);
             const res = await equipItem(bot)(toApiJson(a), makePrimCtx(3000, scopedSignal));
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+            }
+            return wrapResult(res);
+          }),
+
+        unequip: async (args, callSignal) =>
+          await this.#runSandboxHandAction('unequip', 3_500, callSignal, async (scopedSignal) => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const res = await unequipItem(bot)(toApiJson(a), makePrimCtx(3000, scopedSignal));
             if (res.outcome === 'success') {
               this.#supervisor.noteProgress(this.#selfPosition());
             }

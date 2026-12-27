@@ -266,6 +266,8 @@ export async function run(api, params) {
       count: Number(out.count) || count,
       ...(out.customName ? { customName: out.customName } : {}),
       ...(typeof out.xpCost === 'number' ? { xpCost: out.xpCost } : {}),
+      ...(out.autoUnequippedSlot ? { autoUnequippedSlot: out.autoUnequippedSlot } : {}),
+      ...(out.reEquippedSlot ? { reEquippedSlot: out.reEquippedSlot } : {}),
     };
   }
 

@@ -53,6 +53,7 @@ export const ACTION_METHODS = [
   'dig',
   'place',
   'equip',
+  'unequip',
   'stopMove',
   'stopMovement',
   'emote',
@@ -186,6 +187,7 @@ export interface SandboxActionsBridge {
   readonly dig?: SandboxBridgeMethod;
   readonly place?: SandboxBridgeMethod;
   readonly equip?: SandboxBridgeMethod;
+  readonly unequip?: SandboxBridgeMethod;
   readonly stopMove: SandboxBridgeMethod;
   readonly stopMovement?: SandboxBridgeMethod;
   readonly emote?: SandboxBridgeMethod;

@@ -1,7 +1,12 @@
 export const meta = {
   name: 'equip_item',
-  description: '装备背包中的指定物品到目标槽位，或自动穿戴背包内最高阶护甲。',
+  description: '装备背包中的指定物品到目标槽位、自动穿戴最高阶护甲，或通过 mode:"unequip" 将穿在身上的护甲/副手/手持物品安全脱回背包。',
   params: {
+    mode: {
+      type: 'string',
+      default: 'equip',
+      description: '操作模式：equip（装备/穿戴，默认）/ unequip（将穿在身上的护甲、副手或手持物品安全脱回背包，支持 destination:"all" 全脱护甲）',
+    },
     itemName: {
       type: 'string',
       default: '',
@@ -129,6 +134,32 @@ const EQUIP_CN_ALIASES = {
   '石锄': 'stone_hoe',
   '铁锄': 'iron_hoe',
   '钻石锄': 'diamond_hoe',
+  '铁头盔': 'iron_helmet',
+  '铁胸甲': 'iron_chestplate',
+  '铁护腿': 'iron_leggings',
+  '铁靴子': 'iron_boots',
+  '钻石头盔': 'diamond_helmet',
+  '钻石胸甲': 'diamond_chestplate',
+  '钻石护腿': 'diamond_leggings',
+  '钻石靴子': 'diamond_boots',
+  '下界合金头盔': 'netherite_helmet',
+  '下界合金胸甲': 'netherite_chestplate',
+  '下界合金护腿': 'netherite_leggings',
+  '下界合金靴子': 'netherite_boots',
+  '金头盔': 'golden_helmet',
+  '金胸甲': 'golden_chestplate',
+  '金护腿': 'golden_leggings',
+  '金靴子': 'golden_boots',
+  '皮革头盔': 'leather_helmet',
+  '皮革帽子': 'leather_helmet',
+  '皮革胸甲': 'leather_chestplate',
+  '皮革护腿': 'leather_leggings',
+  '皮革靴子': 'leather_boots',
+  '锁链头盔': 'chainmail_helmet',
+  '锁链胸甲': 'chainmail_chestplate',
+  '锁链护腿': 'chainmail_leggings',
+  '锁链靴子': 'chainmail_boots',
+  '海龟壳': 'turtle_helmet',
 };
 
 function normalizeEquipItemName(raw) {
@@ -156,6 +187,126 @@ function normalizeDestination(params) {
 }
 
 export async function run(api, params) {
+  const rawMode = String(params?.mode ?? params?.action ?? 'equip').trim().toLowerCase();
+  const isUnequipMode =
+    params?.unequip === true ||
+    params?.remove === true ||
+    params?.takeOff === true ||
+    rawMode === 'unequip' ||
+    rawMode === 'remove' ||
+    rawMode === 'take_off' ||
+    rawMode === 'takeoff' ||
+    rawMode === 'off' ||
+    rawMode === '脱' ||
+    rawMode === '脱下' ||
+    rawMode === '卸下';
+
+  if (isUnequipMode) {
+    if (typeof api.actions.unequip !== 'function') {
+      return {
+        ok: false,
+        outcome: 'failure',
+        reason: 'unequip_unavailable',
+        detail: '当前环境暂不支持安全卸下装备',
+      };
+    }
+    const rawDest =
+      typeof params?.destination === 'string' && params.destination.trim()
+        ? params.destination.trim()
+        : typeof params?.slot === 'string' && params.slot.trim()
+          ? params.slot.trim()
+          : typeof params?.hand === 'string' && params.hand.trim()
+            ? params.hand.trim()
+            : '';
+    const rawDestLower = rawDest.toLowerCase();
+    if (
+      rawDestLower === 'all' ||
+      rawDestLower === 'armor' ||
+      rawDestLower === 'all_armor' ||
+      rawDest === '全部' ||
+      rawDest === '护甲' ||
+      rawDest === '全身'
+    ) {
+      const armorSlots = ['head', 'torso', 'legs', 'feet'];
+      const unequipped = [];
+      const failed = [];
+      for (let i = 0; i < armorSlots.length; i += 1) {
+        if (api.aborted) {
+          return { ok: false, outcome: 'aborted', reason: 'aborted', unequipped, failed };
+        }
+        const slot = armorSlots[i];
+        const res = await api.actions.unequip({ destination: slot });
+        if (isActionOk(res)) {
+          if (res?.alreadyEmpty !== true) {
+            unequipped.push({ slot, itemName: res?.itemName ?? null });
+          }
+        } else {
+          failed.push({ slot, reason: res?.reason ?? 'unequip_failed' });
+          if (res?.reason === 'inventory_full') break;
+        }
+      }
+      return {
+        ok: failed.length === 0,
+        outcome: failed.length === 0 ? (unequipped.length > 0 ? 'success' : 'noop') : 'failure',
+        reason: failed.length > 0 ? failed[0].reason : null,
+        unequipped,
+        failed,
+      };
+    }
+
+    const validDestinations = ['hand', 'off-hand', 'head', 'torso', 'legs', 'feet'];
+    if (rawDest) {
+      const destination =
+        Object.hasOwn(DESTINATION_ALIASES, rawDest)
+          ? DESTINATION_ALIASES[rawDest]
+          : Object.hasOwn(DESTINATION_ALIASES, rawDestLower)
+            ? DESTINATION_ALIASES[rawDestLower]
+            : rawDest;
+      if (!validDestinations.includes(destination)) {
+        return {
+          ok: false,
+          outcome: 'failure',
+          reason: 'invalid_destination',
+          destination,
+          detail: `不支持的装备槽位：${destination}`,
+        };
+      }
+      const res = await api.actions.unequip({ destination });
+      const ok = isActionOk(res);
+      return {
+        ok,
+        outcome: res?.outcome ?? (ok ? 'success' : 'failure'),
+        reason: ok ? null : (res?.reason ?? 'unequip_failed'),
+        destination,
+        itemName: res?.itemName ?? null,
+        alreadyEmpty: res?.alreadyEmpty === true,
+        detail: res?.detail ?? null,
+      };
+    }
+
+    const itemName = normalizeEquipItemName(params?.itemName ?? params?.item ?? params?.name);
+    if (itemName) {
+      const res = await api.actions.unequip({ itemName });
+      const ok = isActionOk(res);
+      return {
+        ok,
+        outcome: res?.outcome ?? (ok ? 'success' : 'failure'),
+        reason: ok ? null : (res?.reason ?? 'unequip_failed'),
+        itemName: res?.itemName ?? itemName,
+        destination: res?.destination ?? null,
+        alreadyEmpty: res?.alreadyEmpty === true,
+        detail: res?.detail ?? null,
+      };
+    }
+
+    return {
+      ok: false,
+      outcome: 'failure',
+      reason: 'missing_destination_or_item',
+      detail: '脱下装备请指定 destination（head/torso/legs/feet/off-hand/hand/all）或 itemName',
+    };
+  }
+
   if (params?.autoArmor !== undefined && typeof params.autoArmor !== 'boolean') {
     return {
       ok: false,

@@ -367,8 +367,13 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   equip_item: {
     name: 'equip_item',
-    description: '装备背包中的指定物品到目标槽位，或自动穿戴背包内最高阶护甲。',
+    description: '装备背包中的指定物品到目标槽位、自动穿戴最高阶护甲，或通过 mode:"unequip" 将穿在身上的护甲/副手/手持物品安全脱回背包。',
     params: {
+      mode: {
+        type: 'string',
+        default: 'equip',
+        description: '操作模式：equip（装备/穿戴，默认）/ unequip（将穿在身上的护甲、副手或手持物品安全脱回背包，支持 destination:"all" 全脱护甲）',
+      },
       itemName: {
         type: 'string',
         default: '',
@@ -1510,6 +1515,7 @@ export async function run(api, params) {
 - \`api.actions.dig({ position, blockName?, autoEquipTool? })\`: digs block at position with automatic tool selection & tier gate (check \`outcome === 'outcomeUnknown'\` or \`reason === 'insufficient_tool_tier'\`).
 - \`api.actions.place({ position, itemName?, facing?, half?, axis?, face? })\`: places block at position with optional MC 1.21.1 orientation (\`north|south|east|west|up|down\`, \`top|bottom\`, \`x|y|z\`, \`floor|wall|ceiling\`); returns \`{ ok, outcome, handle?, placed?, position?, actualProperties? }\`.
 - \`api.actions.equip({ itemName, destination? })\`: equips item from inventory to \`hand | off-hand | head | torso | legs | feet\`.
+- \`api.actions.unequip({ destination?, itemName? })\`: safely removes worn armor (\`head | torso | legs | feet\`), off-hand (\`off-hand\`), or held (\`hand\`) gear back into main inventory (refuses with \`inventory_full\` when full so items are never silently dropped).
 - \`api.actions.craft({ itemName, count?, autoExpandBase?, tablePos? })\`: crafts item in inventory (2x2) or near crafting_table (3x3); returns \`{ ok, outcome, itemName, craftedCount, usedTable, reason?, needsTable?, missing? }\`.
 - \`api.actions.eat({ itemName? })\`: eats edible food from inventory (prefers cooked/safe foods; auto-falls back to raw meat/fish at \`food <= 6\` and emergency foods like \`rotten_flesh\` at \`food <= 2\`; explicit \`itemName\` accepts any edible food) and restores previously held tool; returns \`{ ok, outcome, itemName?, foodBefore?, foodAfter? }\`.
 - \`api.actions.drop({ itemName, count?, targetPosition? })\`: tosses \`count\` items from inventory toward optional \`targetPosition\`; returns \`{ ok, outcome, itemName, requestedCount, droppedCount, remainingCount, verifiedDelta }\`.

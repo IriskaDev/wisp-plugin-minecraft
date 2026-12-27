@@ -311,7 +311,7 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     content: [
       '1. 背包 2×2 免费二合一（无工作台/无铁砧）：任意两把同材质、同种类的无附魔受损工具（如两把快坏的铁镐）可直接合并为一把，耐久为两者剩余耐久之和再加最大耐久 5%，省出背包格且零额外消耗。调用 craft_item({ mode: "repair", itemName? }) 即可；严禁对附魔工具使用 2×2 合并（会洗掉全部附魔）。',
       '2. 砂轮 (grindstone)：2 木棍 + 1 石台阶 + 2 木板，可合并物品并洗去普通附魔返还经验。',
-      '3. 铁砧 (anvil)：3 块铁块 + 4 铁锭（共 31 铁锭），可修复带附魔工具/护甲、叠加附魔书或刻字改名；调用 use_anvil({ mode: "combine", itemName, secondItem, newName? }) 即可。无附魔普通工具不值得专门造铁砧修复。',
+      '3. 铁砧 (anvil)：3 块铁块 + 4 铁锭（共 31 铁锭），可修复带附魔工具/护甲、叠加附魔书或刻字改名；调用 use_anvil({ mode: "combine", itemName, secondItem, newName? }) 即可（穿在身上的护甲/副手会自动先脱进背包处理再穿回，需留出 1 个空位）。若只想脱下穿戴装备，可调 equip_item({ mode: "unequip", destination / itemName })；想把身上装备直接丢给同伴也可直接调 drop_to_player。无附魔普通工具不值得专门造铁砧修复。',
     ].join('\n'),
     aliases: ['修工具', '修理', '二合一', '合并', '残血镐', '铁砧', '砂轮', 'anvil', 'grindstone', 'repair'],
     relatedSections: ['survival_tools_and_crafting'],

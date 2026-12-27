@@ -20,8 +20,10 @@ import {
 } from './timeout-guard.js';
 import { waitAbortable, type Json, type PrimitiveContext, type PrimitiveResult } from './types.js';
 import {
+  countMainInventoryEmptySlots,
   distanceTo,
   equipItem,
+  findWornEquipmentSlot,
   isDoorBlockName,
   isFenceGateBlockName,
   isRedstoneOnlyDoorName,
@@ -30,6 +32,7 @@ import {
   readBlockOpenState,
   readBlockProperties,
   readDoorHalfState,
+  readEquipmentSlotItem,
   toVec3,
   type BlockPos,
   type McBlockView,
@@ -315,12 +318,120 @@ export function dropItem(
     }
 
     const before = readMatchingInventory(bot, rawName);
+    const targetPos = p['targetPosition'] !== undefined ? parseBlockPosOrFloat(p['targetPosition']) : null;
     if (before.totalCount <= 0 || before.items.length === 0) {
-      return failure('item_not_in_inventory', { itemName: rawName, available: 0 });
+      const worn = findWornEquipmentSlot(bot, rawName);
+      if (worn === null) {
+        return failure('item_not_in_inventory', { itemName: rawName, available: 0 });
+      }
+      if (targetPos !== null && typeof bot.lookAt === 'function') {
+        const stillPreLook = ctx.checkAlive();
+        if (!stillPreLook.ok) return interrupted(stillPreLook.reason);
+        const lookRes = await runWithTimeoutAndAbort(
+          () =>
+            bot.lookAt!(
+              toVec3(bot, { x: targetPos.x, y: targetPos.y + DROP_LOOK_HEIGHT, z: targetPos.z }),
+              false,
+            ),
+          Math.min(800, timeoutMs),
+          ctx,
+        );
+        if (!lookRes.ok && lookRes.kind === 'interrupted') {
+          return interrupted(lookRes.reason);
+        }
+        const stillPostLook = ctx.checkAlive();
+        if (!stillPostLook.ok) return interrupted(stillPostLook.reason);
+      }
+
+      const wornCount = Math.max(1, Math.floor(worn.item.count ?? 1));
+      const actualWornCount = Math.min(requestedCount, wornCount);
+      const readTotalWithSlot = (): number => {
+        const bagCnt = readMatchingInventory(bot, rawName).totalCount;
+        const slotNow = readEquipmentSlotItem(bot, worn.destination);
+        const slotCnt =
+          slotNow !== null && normalizeName(slotNow.item.name) === rawName
+            ? Math.max(0, Math.floor(slotNow.item.count ?? 0))
+            : 0;
+        return bagCnt + slotCnt;
+      };
+      const beforeWornTotal = readTotalWithSlot();
+
+      const itemTypeFromReg = bot.registry?.itemsByName?.[rawName]?.id;
+      const wornItemType =
+        typeof worn.item.type === 'number' && Number.isFinite(worn.item.type)
+          ? worn.item.type
+          : typeof itemTypeFromReg === 'number' && Number.isFinite(itemTypeFromReg)
+            ? itemTypeFromReg
+            : null;
+
+      let wornDropRun: TimeoutGuardResult<void>;
+      if (actualWornCount >= wornCount && typeof bot.tossStack === 'function') {
+        wornDropRun = await runWithTimeoutAndAbort(() => bot.tossStack!(worn.item), timeoutMs, ctx);
+      } else if (typeof bot.unequip === 'function' && typeof bot.toss === 'function' && wornItemType !== null) {
+        if (countMainInventoryEmptySlots(bot) <= 0) {
+          return failure('inventory_full', { itemName: rawName, equippedSlot: worn.destination });
+        }
+        if (bot.currentWindow !== null && bot.currentWindow !== undefined && typeof bot.closeWindow === 'function') {
+          try {
+            await Promise.resolve(bot.closeWindow(bot.currentWindow));
+          } catch {
+            /* ignore */
+          }
+        }
+        const unequipRun = await runWithTimeoutAndAbort(() => bot.unequip!(worn.destination), Math.min(3000, timeoutMs), ctx);
+        if (!unequipRun.ok) {
+          if (unequipRun.kind === 'interrupted') return interrupted(unequipRun.reason);
+          if (unequipRun.kind === 'timeout') return timedOut('drop_timeout');
+          return failure(`drop_failed:${unequipRun.reason}`, { itemName: rawName, equippedSlot: worn.destination });
+        }
+        wornDropRun = await runWithTimeoutAndAbort(
+          () => bot.toss!(wornItemType, null, actualWornCount),
+          timeoutMs,
+          ctx,
+        );
+      } else {
+        return failure('toss_primitive_unavailable');
+      }
+
+      if (!wornDropRun.ok) {
+        if (wornDropRun.kind === 'interrupted') return interrupted(wornDropRun.reason);
+        if (wornDropRun.kind === 'timeout') return timedOut('drop_timeout');
+        return failure(`drop_failed:${wornDropRun.reason}`);
+      }
+
+      let afterTotal = readTotalWithSlot();
+      if (afterTotal === beforeWornTotal && typeof bot.waitForTicks === 'function') {
+        const waitDeadline = Date.now() + 300;
+        for (let t = 0; t < 3 && afterTotal === beforeWornTotal && Date.now() < waitDeadline; t += 1) {
+          const w = await waitTicksGuarded(bot, 1, waitDeadline, ctx);
+          if (w.interruptedReason !== null) return interrupted(w.interruptedReason);
+          afterTotal = readTotalWithSlot();
+          if (w.timedOut) break;
+        }
+      }
+
+      const verifiedDelta = Math.max(0, beforeWornTotal - afterTotal);
+      if (verifiedDelta === 0) {
+        return outcomeUnknown('drop_unconfirmed', {
+          itemName: rawName,
+          requestedCount,
+          droppedCount: 0,
+          remainingCount: afterTotal,
+          verifiedDelta: 0,
+          droppedFromSlot: worn.destination,
+        });
+      }
+      return success({
+        itemName: rawName,
+        requestedCount,
+        droppedCount: verifiedDelta,
+        remainingCount: afterTotal,
+        verifiedDelta,
+        droppedFromSlot: worn.destination,
+      });
     }
 
     const actualCount = Math.min(requestedCount, before.totalCount);
-    const targetPos = p['targetPosition'] !== undefined ? parseBlockPosOrFloat(p['targetPosition']) : null;
 
     if (targetPos !== null && typeof bot.lookAt === 'function') {
       const stillPreLook = ctx.checkAlive();

@@ -29,7 +29,9 @@ import {
   success,
 } from './types.js';
 import {
+  countMainInventoryEmptySlots,
   faceBlock,
+  findWornEquipmentSlot,
   parseBlockPos,
   toVec3,
   type BlockPos,
@@ -39,6 +41,7 @@ import {
   type McFurnaceWindowLike,
   type McInventoryItemView,
   type McWindowLike,
+  type WornEquipmentDestination,
 } from './world.js';
 
 const MAX_CONTAINER_INTERACT_DISTANCE = 4.5;
@@ -3698,25 +3701,62 @@ export function useAnvil(
           };
         }
 
-        const win = await Promise.race([
-          trackUnderlying(openAnvilWindow(scopedBot, rawBlock)),
-          guards.abortPromise,
-        ]);
-        setObservedWindow(win);
+        // 若目标物品当前不在主背包但在护甲槽/副手穿戴中，先在持有窗口锁且未开铁砧前安全脱回背包，完工或失败后穿回原槽
+        let autoUnequippedSlot: WornEquipmentDestination | null = null;
+        let autoUnequippedName: string | null = null;
+        const bagItemsBefore = Array.isArray(hostBot.inventory?.items?.()) ? hostBot.inventory!.items() : [];
+        const existsInMainBag = bagItemsBefore.some(
+          (it) => normalizeMcBlockName(it.name ?? '') === itemName && itemSlotCount(it) > 0,
+        );
+        if (!existsInMainBag) {
+          const worn = findWornEquipmentSlot(hostBot, itemName);
+          if (worn !== null) {
+            if (countMainInventoryEmptySlots(hostBot) <= 0) {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'inventory_full_for_unequip',
+                partialOutput: { position: jsonPos(pos), containerType, itemName, equippedSlot: worn.destination },
+              };
+            }
+            if (typeof hostBot.unequip !== 'function') {
+              return {
+                ok: false,
+                outcome: 'failure',
+                reason: 'unequip_unavailable',
+                partialOutput: { position: jsonPos(pos), containerType, itemName, equippedSlot: worn.destination },
+              };
+            }
+            await Promise.race([
+              trackUnderlying(hostBot.unequip(worn.destination)),
+              guards.abortPromise,
+            ]);
+            autoUnequippedSlot = worn.destination;
+            autoUnequippedName = normalizeMcBlockName(worn.item.name ?? '') || itemName;
+          }
+        }
 
+        let win: McWindowLike | null = null;
+        let finalOutputItemName: string | null = null;
         let tookOutput = false;
         let serverXpCost: number | null = null;
         let onProgressBar: ((...args: unknown[]) => void) | null = null;
 
-        const ranges = readWindowSlotRanges(win);
-        const clickSlot = async (slotIdx: number, button: number, clickMode: number): Promise<void> => {
-          await Promise.race([
-            trackUnderlying(hostBot.clickWindow!(slotIdx, button, clickMode)),
+        try {
+          win = await Promise.race([
+            trackUnderlying(openAnvilWindow(scopedBot, rawBlock)),
             guards.abortPromise,
           ]);
-        };
+          setObservedWindow(win);
 
-        try {
+          const ranges = readWindowSlotRanges(win);
+          const clickSlot = async (slotIdx: number, button: number, clickMode: number): Promise<void> => {
+            await Promise.race([
+              trackUnderlying(hostBot.clickWindow!(slotIdx, button, clickMode)),
+              guards.abortPromise,
+            ]);
+          };
+
           const aliveAfterOpen = ctx.checkAlive();
           if (!aliveAfterOpen.ok) {
             return { ok: false, outcome: 'interrupted', reason: aliveAfterOpen.reason };
@@ -3777,12 +3817,13 @@ export function useAnvil(
           }
 
           const clientObj = hostBot._client;
+          const observedWinId = win.id;
           if (clientObj && typeof clientObj.on === 'function') {
             onProgressBar = (...args: unknown[]): void => {
               const pkt = args[0] as { windowId?: number; property?: number; value?: number } | null | undefined;
               if (!pkt || typeof pkt !== 'object') return;
               if (
-                pkt.windowId === win.id &&
+                pkt.windowId === observedWinId &&
                 pkt.property === 0 &&
                 typeof pkt.value === 'number' &&
                 Number.isFinite(pkt.value)
@@ -3922,6 +3963,7 @@ export function useAnvil(
             finalItem && normalizeMcBlockName(finalItem.name) !== ''
               ? normalizeMcBlockName(finalItem.name)
               : expectedName;
+          finalOutputItemName = finalItemName;
           const finalCount = finalItem ? Math.max(1, itemSlotCount(finalItem)) : Math.max(1, expectedCount);
           const finalCustomName = readItemCustomName(finalItem) ?? expectedCustomName ?? (newName !== '' ? newName : null);
 
@@ -3937,6 +3979,9 @@ export function useAnvil(
               count: finalCount,
               ...(finalCustomName !== null ? { customName: finalCustomName } : {}),
               ...(serverXpCost !== null ? { xpCost: serverXpCost } : {}),
+              ...(autoUnequippedSlot !== null
+                ? { autoUnequippedSlot, reEquippedSlot: autoUnequippedSlot }
+                : {}),
             },
           };
         } catch (err) {
@@ -3961,23 +4006,59 @@ export function useAnvil(
               hostBot._client.removeListener('craft_progress_bar', onProgressBar);
             }
           }
-          await recoverCursorInsideWindow(hostBot, win, ranges.bagStart, ranges.bagEnd, trackUnderlying, guards, ctx);
-          if (!tookOutput && !guards.isCancelled() && ctx.checkAlive().ok) {
-            for (const s of [0, 1]) {
-              const stuck = win.slots?.[s];
-              if (stuck === null || stuck === undefined || itemSlotCount(stuck) <= 0) continue;
-              const emptyBag = findFirstEmptySlotInRange(win, ranges.bagStart, ranges.bagEnd);
-              if (emptyBag < 0) break;
-              try {
-                await clickSlot(s, 0, 0);
-                await clickSlot(emptyBag, 0, 0);
-              } catch {
-                break;
+          if (win !== null) {
+            const winRanges = readWindowSlotRanges(win);
+            await recoverCursorInsideWindow(hostBot, win, winRanges.bagStart, winRanges.bagEnd, trackUnderlying, guards, ctx);
+            if (!tookOutput && !guards.isCancelled() && ctx.checkAlive().ok) {
+              for (const s of [0, 1]) {
+                const stuck = win.slots?.[s];
+                if (stuck === null || stuck === undefined || itemSlotCount(stuck) <= 0) continue;
+                const emptyBag = findFirstEmptySlotInRange(win, winRanges.bagStart, winRanges.bagEnd);
+                if (emptyBag < 0) break;
+                try {
+                  await Promise.race([
+                    trackUnderlying(hostBot.clickWindow!(s, 0, 0)),
+                    guards.abortPromise,
+                  ]);
+                  await Promise.race([
+                    trackUnderlying(hostBot.clickWindow!(emptyBag, 0, 0)),
+                    guards.abortPromise,
+                  ]);
+                } catch {
+                  break;
+                }
               }
             }
+            if (!guards.isCancelled()) {
+              await safeCloseWindowQuietly(hostBot, win);
+            }
           }
-          if (!guards.isCancelled()) {
-            await safeCloseWindowQuietly(hostBot, win);
+          if (
+            autoUnequippedSlot !== null &&
+            !guards.isCancelled() &&
+            ctx.checkAlive().ok &&
+            typeof hostBot.equip === 'function'
+          ) {
+            try {
+              const targetName = finalOutputItemName ?? autoUnequippedName ?? itemName;
+              const bagAfter = Array.isArray(hostBot.inventory?.items?.()) ? hostBot.inventory!.items() : [];
+              const candidates = bagAfter.filter(
+                (it) => normalizeMcBlockName(it.name ?? '') === targetName && itemSlotCount(it) > 0,
+              );
+              if (candidates.length > 0) {
+                const best = [...candidates].sort((a, b) => {
+                  const usedA = typeof a.durabilityUsed === 'number' && Number.isFinite(a.durabilityUsed) ? a.durabilityUsed : 0;
+                  const usedB = typeof b.durabilityUsed === 'number' && Number.isFinite(b.durabilityUsed) ? b.durabilityUsed : 0;
+                  return tookOutput ? usedA - usedB : usedB - usedA;
+                })[0]!;
+                await Promise.race([
+                  trackUnderlying(hostBot.equip(best, autoUnequippedSlot)),
+                  guards.abortPromise,
+                ]);
+              }
+            } catch {
+              /* 不掩盖原始铁砧结果 */
+            }
           }
         }
       },

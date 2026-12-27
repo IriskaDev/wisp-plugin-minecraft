@@ -26,6 +26,7 @@ import {
   isProtectedPlayerStructureName,
   normalizeMcBlockName,
 } from '../runtime/supervisor.js';
+import { resolveMcReadableItemId } from '../perception/narrative.js';
 import {
   lookAtWithTimeoutGuard,
   runWithTimeoutAndAbort,
@@ -3676,6 +3677,287 @@ const ALLOWED_EQUIP_DESTINATIONS = new Set([
   'legs',
   'feet',
 ]);
+
+export const EQUIPMENT_SLOT_INDICES = {
+  head: 5,
+  torso: 6,
+  legs: 7,
+  feet: 8,
+  'off-hand': 45,
+} as const;
+
+export type WornEquipmentDestination = keyof typeof EQUIPMENT_SLOT_INDICES;
+
+const WORN_EQUIPMENT_DESTINATIONS: readonly WornEquipmentDestination[] = [
+  'head',
+  'torso',
+  'legs',
+  'feet',
+  'off-hand',
+];
+
+const UNEQUIP_DESTINATION_ALIASES: Readonly<Record<string, string>> = {
+  hand: 'hand',
+  mainhand: 'hand',
+  'main-hand': 'hand',
+  main_hand: 'hand',
+  right: 'hand',
+  '主手': 'hand',
+  '右手': 'hand',
+  'off-hand': 'off-hand',
+  offhand: 'off-hand',
+  off_hand: 'off-hand',
+  left: 'off-hand',
+  '副手': 'off-hand',
+  '左手': 'off-hand',
+  head: 'head',
+  helmet: 'head',
+  '头': 'head',
+  '头部': 'head',
+  '头盔': 'head',
+  torso: 'torso',
+  chest: 'torso',
+  chestplate: 'torso',
+  body: 'torso',
+  '胸': 'torso',
+  '胸甲': 'torso',
+  '上身': 'torso',
+  legs: 'legs',
+  leggings: 'legs',
+  '腿': 'legs',
+  '护腿': 'legs',
+  feet: 'feet',
+  boots: 'feet',
+  '脚': 'feet',
+  '靴子': 'feet',
+};
+
+function normalizeEquipLookupName(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  const resolved = resolveMcReadableItemId(trimmed) ?? trimmed;
+  return normalizeMcBlockName(resolved);
+}
+
+/** 统计主背包（slots 9..44，含快捷栏）的空槽数；极简替身缺失字段时保守返回 0。 */
+export function countMainInventoryEmptySlots(bot: McBotLike): number {
+  const inv = bot.inventory;
+  if (inv === null || inv === undefined) return 0;
+  if (typeof inv.emptySlotCount === 'function') {
+    const raw = inv.emptySlotCount();
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.floor(raw));
+    }
+  }
+  if (Array.isArray(inv.slots) && inv.slots.length >= 45) {
+    let empty = 0;
+    for (let i = 9; i < 45; i += 1) {
+      const s = inv.slots[i];
+      if (s === null || s === undefined || (typeof s.count === 'number' && s.count <= 0)) {
+        empty += 1;
+      }
+    }
+    return empty;
+  }
+  if (typeof inv.items === 'function') {
+    const items = inv.items();
+    if (Array.isArray(items)) {
+      return Math.max(0, 36 - items.length);
+    }
+  }
+  return 0;
+}
+
+/** 读取指定装备槽位（`head` / `torso` / `legs` / `feet` / `off-hand` / `hand`）上的当前物品。 */
+export function readEquipmentSlotItem(
+  bot: McBotLike,
+  destination: string,
+): { readonly slotIndex: number; readonly item: McInventoryItemView } | null {
+  if (destination === 'hand') {
+    const held = bot.heldItem;
+    if (held !== null && held !== undefined && typeof held.name === 'string' && held.name !== '' && held.count > 0) {
+      const rawQuick = Reflect.get(bot as object, 'quickBarSlot');
+      const qb =
+        typeof rawQuick === 'number' && Number.isInteger(rawQuick) && rawQuick >= 0 && rawQuick < 9
+          ? rawQuick
+          : 0;
+      const slotIndex =
+        typeof held.slot === 'number' && Number.isInteger(held.slot) ? held.slot : 36 + qb;
+      return {
+        slotIndex,
+        item: {
+          name: held.name,
+          count: held.count,
+          slot: slotIndex,
+          ...(held.durabilityUsed !== undefined ? { durabilityUsed: held.durabilityUsed } : {}),
+          ...(held.maxDurability !== undefined ? { maxDurability: held.maxDurability } : {}),
+          ...(held.enchants !== undefined ? { enchants: held.enchants } : {}),
+          ...(held.nbt !== undefined ? { nbt: held.nbt } : {}),
+        },
+      };
+    }
+    const rawQuick = Reflect.get(bot as object, 'quickBarSlot');
+    const qb =
+      typeof rawQuick === 'number' && Number.isInteger(rawQuick) && rawQuick >= 0 && rawQuick < 9
+        ? rawQuick
+        : null;
+    if (qb !== null && Array.isArray(bot.inventory?.slots)) {
+      const idx = 36 + qb;
+      const slotItem = bot.inventory.slots[idx];
+      if (slotItem && typeof slotItem.name === 'string' && slotItem.name !== '' && (slotItem.count ?? 0) > 0) {
+        return { slotIndex: idx, item: slotItem };
+      }
+    }
+    return null;
+  }
+
+  if (!Object.hasOwn(EQUIPMENT_SLOT_INDICES, destination)) return null;
+  const idx = EQUIPMENT_SLOT_INDICES[destination as WornEquipmentDestination];
+  const slotItem = bot.inventory?.slots?.[idx];
+  if (!slotItem || typeof slotItem.name !== 'string' || slotItem.name === '' || (slotItem.count ?? 0) <= 0) {
+    return null;
+  }
+  return {
+    slotIndex: idx,
+    item: slotItem.slot !== undefined ? slotItem : { ...slotItem, slot: idx },
+  };
+}
+
+/** 在护甲槽（`head/torso/legs/feet`）与副手槽（`off-hand`）中查找匹配指定名称的穿戴物品。 */
+export function findWornEquipmentSlot(
+  bot: McBotLike,
+  itemName: string,
+): { readonly destination: WornEquipmentDestination; readonly slotIndex: number; readonly item: McInventoryItemView } | null {
+  const wanted = normalizeEquipLookupName(itemName);
+  if (wanted === '') return null;
+  for (const destination of WORN_EQUIPMENT_DESTINATIONS) {
+    const found = readEquipmentSlotItem(bot, destination);
+    if (found === null) continue;
+    const itemNorm = normalizeMcBlockName(found.item.name ?? '');
+    if (itemNorm === wanted) {
+      return { destination, slotIndex: found.slotIndex, item: found.item };
+    }
+  }
+  return null;
+}
+
+function hasEmptyHotbarSlot(bot: McBotLike): boolean {
+  const slots = bot.inventory?.slots;
+  if (!Array.isArray(slots) || slots.length < 45) return false;
+  for (let i = 36; i < 45; i += 1) {
+    const s = slots[i];
+    if (s === null || s === undefined || (typeof s.count === 'number' && s.count <= 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 安全脱下穿在护甲槽/副手或手持的装备回主背包（满包时严格拦截，防止 Mineflayer 静默 tossStack 丢弃装备）。
+ */
+export function unequipItem(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const rawDestInput =
+      typeof p['destination'] === 'string' && p['destination'].trim() !== ''
+        ? p['destination'].trim()
+        : typeof p['slot'] === 'string' && p['slot'].trim() !== ''
+          ? p['slot'].trim()
+          : '';
+    const rawItemInput =
+      typeof p['itemName'] === 'string' && p['itemName'].trim() !== ''
+        ? p['itemName'].trim()
+        : typeof p['item'] === 'string' && p['item'].trim() !== ''
+          ? p['item'].trim()
+          : '';
+
+    let destination: string | null = null;
+    if (rawDestInput !== '') {
+      const mapped =
+        UNEQUIP_DESTINATION_ALIASES[rawDestInput] ??
+        UNEQUIP_DESTINATION_ALIASES[rawDestInput.toLowerCase()] ??
+        rawDestInput;
+      if (!ALLOWED_EQUIP_DESTINATIONS.has(mapped)) {
+        return failure('invalid_destination', { destination: rawDestInput });
+      }
+      destination = mapped;
+    } else if (rawItemInput !== '') {
+      const normalizedItem = normalizeEquipLookupName(rawItemInput);
+      const worn = findWornEquipmentSlot(bot, normalizedItem);
+      if (worn !== null) {
+        destination = worn.destination;
+      } else {
+        const held = readEquipmentSlotItem(bot, 'hand');
+        if (held !== null && normalizeMcBlockName(held.item.name ?? '') === normalizedItem) {
+          destination = 'hand';
+        } else {
+          return failure('not_equipped', { itemName: normalizedItem });
+        }
+      }
+    } else {
+      return failure('missing_destination_or_item');
+    }
+
+    const current = readEquipmentSlotItem(bot, destination);
+    if (current === null) {
+      return success({ destination, alreadyEmpty: true, itemName: null });
+    }
+    const equippedName = normalizeMcBlockName(current.item.name ?? '') || null;
+
+    const hasSpace =
+      destination === 'hand'
+        ? hasEmptyHotbarSlot(bot) || countMainInventoryEmptySlots(bot) > 0
+        : countMainInventoryEmptySlots(bot) > 0;
+    if (!hasSpace) {
+      return failure('inventory_full', {
+        destination,
+        ...(equippedName !== null ? { itemName: equippedName } : {}),
+      });
+    }
+
+    if (typeof bot.unequip !== 'function') {
+      return failure('unequip_unavailable', { destination });
+    }
+
+    if (bot.currentWindow !== null && bot.currentWindow !== undefined && typeof bot.closeWindow === 'function') {
+      try {
+        await Promise.resolve(bot.closeWindow(bot.currentWindow));
+      } catch {
+        /* ignore close error before unequip */
+      }
+    }
+
+    const unequipFn = bot.unequip.bind(bot);
+    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 3_000) : 3_000;
+    const res = await runWithTimeoutAndAbort(
+      () => unequipFn(destination!),
+      budgetMs,
+      ctx,
+      undefined,
+      { skipInitialCheckAlive: true },
+    );
+    if (!res.ok) {
+      if (res.kind === 'interrupted') return interrupted(res.reason);
+      if (res.kind === 'timeout') return timedOut('卸下装备超时');
+      return failure(res.reason, { destination, ...(equippedName !== null ? { itemName: equippedName } : {}) });
+    }
+
+    return success({
+      destination,
+      alreadyEmpty: false,
+      itemName: equippedName,
+    });
+  };
+}
 
 /**
  * 装备背包物品。

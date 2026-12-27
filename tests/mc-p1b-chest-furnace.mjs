@@ -832,6 +832,7 @@ function makeSim1211ContainerWorld(options = {}) {
     furnaceStates,
     openEvents,
     closeEvents,
+    serverBagSlots,
     strayClicksAfterFlag,
     syncCalls,
     rawWirePackets,
@@ -4342,6 +4343,216 @@ export async function run(api) {
         });
         assert.equal(dropOut.ok, true, `drop_to_player 中文「命名牌」应成功解析递出: ${JSON.stringify(dropOut)}`);
         assert.equal(dropOut.itemName, 'name_tag');
+      } finally {
+        await rt.dispose();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- (o) unequip_item / equip_item(mode:"unequip")、use_anvil 自动脱修穿回、drop_to_player 直丢穿戴装备 ----
+  await test('(o) 穿戴护甲支持安全脱下(equip_item mode:unequip)、铁砧自动脱修穿回与满包直丢(drop_to_player)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'mc-p1b-unequip-'));
+    try {
+      const sim = makeSim1211ContainerWorld({
+        serverDelayMs: 5,
+        experience: { level: 10, points: 100, progress: 0 },
+        setupBlocks(putBlock) {
+          putBlock(0, 64, 2, 'anvil');
+        },
+        initialBag: [{ name: 'iron_ingot', count: 4 }],
+      });
+      const wornHelmet = Item.fromNotch({
+        present: true,
+        itemCount: 1,
+        itemId: mcData.itemsByName.iron_helmet.id,
+        addedComponentCount: 1,
+        removedComponentCount: 0,
+        components: [{ type: 'damage', data: 109 }],
+        removeComponents: [],
+      });
+      wornHelmet.slot = 5;
+      sim.serverBagSlots[5] = wornHelmet;
+      sim.bot.inventory.updateSlot(5, wornHelmet);
+      sim.bot.entities[89] = {
+        id: 89,
+        name: 'player',
+        username: 'Jiminai',
+        type: 'player',
+        position: new Vec3(1, 64, 0),
+        yaw: 0,
+        pitch: 0,
+      };
+      sim.bot.players.Jiminai = { username: 'Jiminai', gamemode: 0, entity: sim.bot.entities[89] };
+
+      const slotMap = { head: 5, torso: 6, legs: 7, feet: 8, 'off-hand': 45 };
+      const tossedItems = [];
+      let unequipCalls = 0;
+      const cloneSlotItem = (item, slot) => {
+        if (!item) return null;
+        const cloned = Item.fromNotch(Item.toNotch(item));
+        cloned.slot = slot;
+        return cloned;
+      };
+      sim.bot.unequip = async (dest) => {
+        unequipCalls += 1;
+        const idx = slotMap[dest];
+        assert.ok(idx !== undefined, `unexpected unequip dest: ${dest}`);
+        const cur = sim.bot.inventory.slots[idx];
+        if (!cur) return;
+        const emptyIdx = sim.bot.inventory.slots.findIndex((s, i) => i >= 9 && i < 45 && !s);
+        assert.ok(emptyIdx >= 9, 'mock unequip 要求背包有空槽');
+        const moved = cloneSlotItem(cur, emptyIdx);
+        sim.serverBagSlots[idx] = null;
+        sim.serverBagSlots[emptyIdx] = moved;
+        sim.bot.inventory.updateSlot(idx, null);
+        sim.bot.inventory.updateSlot(emptyIdx, moved);
+      };
+      sim.bot.equip = async (item, dest) => {
+        const idx = slotMap[dest];
+        if (idx === undefined) return;
+        const srcIdx = item.slot;
+        const prev = sim.bot.inventory.slots[idx];
+        const worn = cloneSlotItem(item, idx);
+        const returned = cloneSlotItem(prev, srcIdx);
+        sim.serverBagSlots[idx] = worn;
+        sim.serverBagSlots[srcIdx] = returned;
+        sim.bot.inventory.updateSlot(idx, worn);
+        sim.bot.inventory.updateSlot(srcIdx, returned);
+      };
+      sim.bot.tossStack = async (item) => {
+        tossedItems.push({ slot: item.slot, name: item.name });
+        sim.serverBagSlots[item.slot] = null;
+        sim.bot.inventory.updateSlot(item.slot, null);
+      };
+
+      const scriptRunner = new WorkerScriptRunner({ defaultCallTimeoutMs: 5000 });
+      const scriptStore = new BehaviorScriptStore({
+        dataDir: tmpDir,
+        builtins: loadBuiltinBehaviors(),
+        validator: scriptRunner,
+        apiReference: BEHAVIOR_API_REFERENCE,
+      });
+      const rt = new CharacterRuntime({
+        entityId: 'ent_p1b_unequip',
+        username: 'DeepSeekChan',
+        connection: await makeConnectedRuntimeConn(sim.bot),
+        haltBarrier: new PerEntityHaltBarrier('ent_p1b_unequip'),
+        reflexChannels: new McReflexChannels(),
+        narrative: new McNarrativeTracker({ cooldownsMs: { 'activity.outcome': 0 } }),
+        scriptRunner,
+        scriptStore,
+        defaultViewDistance: 24,
+        speechMinIntervalMs: 0,
+        behaviorTimeoutMs: 12_000,
+        defaultMode: null,
+        perceptionIntervalMs: 0,
+        reflexIntervalMs: 0,
+        damageCoalesceMs: 250,
+        now: () => Date.now(),
+      });
+
+      const runBehavior = async (name, params, timeoutMs = 8000) => {
+        const startRes = await rt.runBehavior(name, params);
+        assert.equal(startRes.ok, true, JSON.stringify(startRes));
+        await waitFor(
+          () =>
+            rt.getStatus().activeBehavior === null &&
+            rt.getStatus().recentOutcomes.some((o) => o.runId === startRes.runId),
+          timeoutMs,
+          15,
+        );
+        return rt.getStatus().recentOutcomes.find((o) => o.runId === startRes.runId).output;
+      };
+
+      try {
+        // 1. equip_item(mode:"unequip", destination:"head") 安全脱下头盔到背包
+        const u1 = await runBehavior('equip_item', { mode: 'unequip', destination: 'head' });
+        assert.equal(u1.ok, true, JSON.stringify(u1));
+        assert.equal(u1.itemName, 'iron_helmet');
+        assert.equal(sim.bot.inventory.slots[5], null, '头盔槽应已清空');
+        assert.ok(sim.bot.inventory.items().some((it) => it.name === 'iron_helmet'), '铁头盔应在背包中');
+
+        // 2. 穿回后再按中文物品名脱下
+        const reEq = await runBehavior('equip_item', { itemName: '铁头盔', destination: 'head' });
+        assert.equal(reEq.ok, true, JSON.stringify(reEq));
+        assert.equal(sim.bot.inventory.slots[5]?.name, 'iron_helmet');
+        const u2 = await runBehavior('equip_item', { mode: 'unequip', itemName: '铁头盔' });
+        assert.equal(u2.ok, true, JSON.stringify(u2));
+        assert.equal(sim.bot.inventory.slots[5], null);
+
+        // 3. 穿回后测 destination:"all" 全脱护甲
+        await runBehavior('equip_item', { itemName: 'iron_helmet', destination: 'head' });
+        const bootsItem = makeItem('iron_boots', 1, 8);
+        sim.serverBagSlots[8] = bootsItem;
+        sim.bot.inventory.updateSlot(8, bootsItem);
+        const uAll = await runBehavior('equip_item', { mode: 'unequip', destination: 'all' });
+        assert.equal(uAll.ok, true, JSON.stringify(uAll));
+        assert.equal(uAll.unequipped.length, 2, JSON.stringify(uAll));
+        assert.equal(sim.bot.inventory.slots[5], null);
+        assert.equal(sim.bot.inventory.slots[8], null);
+
+        // 4. 穿戴铁头盔直接上铁砧修理 -> 自动脱回背包 -> 修复 -> 自动穿回 head
+        await runBehavior('equip_item', { itemName: 'iron_helmet', destination: 'head' });
+        const anvilRes = await runBehavior('use_anvil', {
+          mode: 'combine',
+          itemName: 'iron_helmet',
+          secondItem: 'iron_ingot',
+        });
+        assert.equal(anvilRes.ok, true, `穿戴中铁头盔应自动脱修穿回: ${JSON.stringify(anvilRes)}`);
+        assert.equal(anvilRes.autoUnequippedSlot, 'head');
+        assert.equal(anvilRes.reEquippedSlot, 'head');
+        assert.equal(sim.bot.inventory.slots[5]?.name, 'iron_helmet', '修复后应自动穿回头部槽');
+
+        // 5. 缺右格材料导致铁砧失败时，也必须把自动脱下的头盔穿回 head
+        for (const it of sim.bot.inventory.items().filter((x) => x.name === 'iron_ingot')) {
+          sim.serverBagSlots[it.slot] = null;
+          sim.bot.inventory.updateSlot(it.slot, null);
+        }
+        const anvilFail = await runBehavior('use_anvil', {
+          mode: 'combine',
+          itemName: 'iron_helmet',
+          secondItem: 'iron_ingot',
+        });
+        assert.equal(anvilFail.ok, false);
+        assert.equal(anvilFail.reason, 'second_item_not_in_inventory', JSON.stringify(anvilFail));
+        assert.equal(sim.bot.inventory.slots[5]?.name, 'iron_helmet', '铁砧失败也必须自动把头盔穿回头部槽');
+
+        // 6. 满背包：unequip 严禁 tossStack；use_anvil 返回 inventory_full_for_unequip；drop_to_player 直丢穿戴头盔成功！
+        for (let s = 9; s < 45; s += 1) {
+          if (!sim.bot.inventory.slots[s]) {
+            const cobble = makeItem('cobblestone', 64, s);
+            sim.serverBagSlots[s] = cobble;
+            sim.bot.inventory.updateSlot(s, cobble);
+          }
+        }
+        const unequipBeforeFull = unequipCalls;
+        const uFull = await runBehavior('equip_item', { mode: 'unequip', destination: 'head' });
+        assert.equal(uFull.ok, false);
+        assert.equal(uFull.reason, 'inventory_full', JSON.stringify(uFull));
+        assert.equal(unequipCalls, unequipBeforeFull, '满包时不得调用 bot.unequip');
+        assert.equal(tossedItems.length, 0, '满包 unequip 不得误丢物品');
+
+        const anvilFull = await runBehavior('use_anvil', {
+          mode: 'combine',
+          itemName: 'iron_helmet',
+          secondItem: 'iron_ingot',
+        });
+        assert.equal(anvilFull.ok, false);
+        assert.equal(anvilFull.reason, 'inventory_full_for_unequip', JSON.stringify(anvilFull));
+
+        const dropWorn = await runBehavior('drop_to_player', {
+          itemName: '铁头盔',
+          count: 1,
+          targetName: 'Jiminai',
+        });
+        assert.equal(dropWorn.ok, true, `满包也应能直接丢出穿戴中的铁头盔: ${JSON.stringify(dropWorn)}`);
+        assert.equal(dropWorn.itemName, 'iron_helmet');
+        assert.equal(dropWorn.droppedCount, 1);
+        assert.equal(dropWorn.droppedFromSlot, 'head');
+        assert.equal(sim.bot.inventory.slots[5], null);
+        assert.deepEqual(tossedItems, [{ slot: 5, name: 'iron_helmet' }]);
       } finally {
         await rt.dispose();
       }

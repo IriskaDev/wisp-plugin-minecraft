@@ -57,6 +57,42 @@ const CN_ITEM_ALIASES = {
   生鲑鱼: 'salmon',
   熟鲑鱼: 'cooked_salmon',
   原木: 'oak_log',
+  铁头盔: 'iron_helmet',
+  铁胸甲: 'iron_chestplate',
+  铁护腿: 'iron_leggings',
+  铁靴子: 'iron_boots',
+  钻石头盔: 'diamond_helmet',
+  钻石胸甲: 'diamond_chestplate',
+  钻石护腿: 'diamond_leggings',
+  钻石靴子: 'diamond_boots',
+  下界合金头盔: 'netherite_helmet',
+  下界合金胸甲: 'netherite_chestplate',
+  下界合金护腿: 'netherite_leggings',
+  下界合金靴子: 'netherite_boots',
+  金头盔: 'golden_helmet',
+  金胸甲: 'golden_chestplate',
+  金护腿: 'golden_leggings',
+  金靴子: 'golden_boots',
+  皮革头盔: 'leather_helmet',
+  皮革帽子: 'leather_helmet',
+  皮革胸甲: 'leather_chestplate',
+  皮革护腿: 'leather_leggings',
+  皮革靴子: 'leather_boots',
+  锁链头盔: 'chainmail_helmet',
+  锁链胸甲: 'chainmail_chestplate',
+  锁链护腿: 'chainmail_leggings',
+  锁链靴子: 'chainmail_boots',
+  海龟壳: 'turtle_helmet',
+  鞘翅: 'elytra',
+  盾牌: 'shield',
+  铁镐: 'iron_pickaxe',
+  铁剑: 'iron_sword',
+  铁斧: 'iron_axe',
+  铁铲: 'iron_shovel',
+  钻石镐: 'diamond_pickaxe',
+  钻石剑: 'diamond_sword',
+  钓鱼竿: 'fishing_rod',
+  剪刀: 'shears',
 };
 
 function normalizeItemName(raw) {
@@ -199,6 +235,19 @@ export async function run(api, params) {
         if (normalizeItemName(it?.name) === itemName) {
           available += Number(it?.count) || 0;
         }
+      }
+      if (Array.isArray(inv.armor)) {
+        for (let i = 0; i < inv.armor.length; i += 1) {
+          const g = inv.armor[i];
+          if (normalizeItemName(g?.name) === itemName) {
+            available += Number(g?.count) || 1;
+          }
+        }
+      }
+      if (inv.offHandItem && normalizeItemName(inv.offHandItem?.name) === itemName) {
+        available += Number(inv.offHandItem?.count) || 1;
+      } else if (inv.offHandItemName && normalizeItemName(inv.offHandItemName) === itemName) {
+        available += 1;
       }
       if (available <= 0) {
         return {
@@ -425,6 +474,7 @@ export async function run(api, params) {
       remainingCount: dropRes.remainingCount ?? null,
       targetPlayer: deliverTarget.name ?? null,
       doorsOpened,
+      ...(dropRes.droppedFromSlot ? { droppedFromSlot: dropRes.droppedFromSlot } : {}),
     };
   } finally {
     if (!api.aborted) {
