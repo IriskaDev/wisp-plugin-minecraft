@@ -355,9 +355,9 @@ export function sampleBlueprintTerrain(input: {
     `4) own_structures（己方已留档建筑）:`,
     ownSummary,
     ``,
-    `5) protected_player_blocks（唯一禁碰坐标）: ${protSummary}`,
+    `5) protected_player_blocks（唯一禁碰坐标样本；完整三维聚类与非蓝图人造物清单见上方「周边已知人造物与禁动区」汇总）: ${protSummary}`,
     ``,
-    `6) 当前背包材料库存: ${invEntries.length > 0 ? invEntries.join(', ') : '未读取或为空'}`,
+    `6) 当前随身已有材料参考（仅作取材便利参考，绝不限制建造规模或配材，缺料伙伴会自动采集/合成）: ${invEntries.length > 0 ? invEntries.join(', ') : '未读取或为空'}`,
   ].join('\n');
 
   return {

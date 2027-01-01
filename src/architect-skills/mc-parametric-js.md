@@ -60,7 +60,9 @@ function generate(input) {
 - `riverbedAt(x, z)`：水下河床实土 Y（陆地等同 `surfaceAt`）
 - `waterSurfaceAt(x, z)`：水面 Y（无水返回 `null`）
 - `blockAt(x, y, z)` / `propsAt(x, y, z)`：精确方块名与属性
-- `isProtected(x, y, z)` / `isWaterSource(x, y, z)`：禁拆保护判断与真水源判断
+- `isProtected(x, y, z)` / `isNoTouch(x, y, z)` / `isWaterSource(x, y, z)`：禁拆保护判断（含 `noTouchZones` 禁动区）、显式禁动区判断与真水源判断
+- `input.noTouchZones`：显式禁动区数组（`[{ label?, min, max }]`），严禁写入 `blocks` 或 `reservedAir`
+- `input.neighborBlueprints`（含 `dominantMaterials`）/ `input.externalStructures` / `input.knownFacilities`：周边已留档蓝图、沙盘聚类出的非蓝图人造物/玩家建筑与已知工坊/庇护所/世界备忘清单，设计时请兼顾风格协调与安全间距
 
 ## 4. 高效迭代与省轮次技巧
 - **第一稿就调 `input.kit` 搭骨架**，尽量一次性通过结构体检，省掉昂贵的整稿重写；

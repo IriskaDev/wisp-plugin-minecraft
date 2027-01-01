@@ -1412,22 +1412,51 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
           additionalProperties: false,
           description: '锚点 { x, y, z }（默认脚下）',
         },
-        footprintHint: {
-          type: 'string',
-          maxLength: 120,
-          description: '期望占地与层高提示',
+        noTouchZones: {
+          type: 'array',
+          maxItems: 24,
+          description:
+            '可选：仅限定不可动的区域或坐标（绝不用于限制新建建筑大小）。每项支持 { label?, min: {x,y,z}, max: {x,y,z} } 或 { label?, center: {x,y,z}, radius?, yMin?, yMax? }（如地下刷铁机、主人炼药锅棚、既有农田等）。',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', maxLength: 80, description: '不可动区域名称/原因' },
+              min: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              max: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              center: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              radius: { type: 'integer', minimum: 0, maximum: 32, description: '围绕 center 的水平保护半径（默认 1）' },
+              yMin: { type: 'integer', description: '可选最小 Y' },
+              yMax: { type: 'integer', description: '可选最大 Y' },
+            },
+            additionalProperties: false,
+          },
         },
         terrainSummary: {
           type: 'string',
           minLength: 4,
           maxLength: 1200,
-          description: '近场地形摘要（坡度/水源/需避让建筑）',
+          description: '近场地形摘要（坡度/水源/周边已知设施与不可动位置）',
         },
         prompt: {
           type: 'string',
           minLength: 10,
           maxLength: 2400,
-          description: 'design/revise 必填完整详细设计需求（风格/建材/结构/内饰/地形与材料预算）',
+          description: 'design/revise 必填设计需求：聚焦功能诉求、门窗/开口方位、风格氛围、主色系偏好与需避让物；不用限制建造占地尺寸、层高或总方块预算，把体量比例、斜坡屋顶、外框纵深与环境协调交给蓝图规划结合周边实景自由发挥',
         },
         strictMaterials: {
           type: 'boolean',

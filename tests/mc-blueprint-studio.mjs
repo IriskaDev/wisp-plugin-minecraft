@@ -17,11 +17,13 @@ import {
   analyzeBlueprintSymmetry,
   analyzeBlueprintTerrainFit,
   applyBlueprintDraftPatch,
+  createMcTools,
   registerMcBlueprintArchitect,
   renderStudioCameraView,
   runBlueprintDraftJs,
   validateBlueprintDraft,
 } from '../dist/index.js';
+import { normalizeBlueprintNoTouchZones } from '../dist/runtime/blueprint-store.js';
 import {
   McAssetCatalog,
   McBlockModelResolver,
@@ -873,6 +875,303 @@ await test('New input.kit roof/frame/arch primitives validate with zero floating
   });
   assert.equal(asOrganic.ok, true, `organic should warn instead of reject: ${asOrganic.errors?.join('; ')}`);
   assert.ok(asOrganic.warnings.some((w) => w.includes('structureKind=organic')));
+});
+
+// ---------------------------------------------------------------------------
+// Test 9: Non-blueprint player build clustering + tree exclusion + knownFacilities + wide default radius
+// ---------------------------------------------------------------------------
+await test('9. Non-blueprint player builds cluster cleanly (skipping natural trees), include knownFacilities & omit footprintHint cap', async () => {
+  const map = new Map();
+  for (let z = 70; z <= 130; z += 1) {
+    for (let x = 70; x <= 130; x += 1) {
+      map.set(`${x},62,${z}`, { name: 'dirt' });
+      map.set(`${x},63,${z}`, { name: 'grass_block' });
+    }
+  }
+  // Player's 4x4 lava cauldron shed (stone_bricks + oak_log pillars + glass + lava_cauldron), NOT in ownBlueprints
+  for (let x = 108; x <= 112; x += 1) {
+    for (let z = 108; z <= 112; z += 1) {
+      map.set(`${x},64,${z}`, { name: 'stone_bricks' });
+      map.set(`${x},68,${z}`, { name: 'stone_bricks' });
+    }
+  }
+  for (const [px, pz] of [
+    [108, 108],
+    [112, 108],
+    [108, 112],
+    [112, 112],
+  ]) {
+    for (let y = 65; y <= 67; y += 1) {
+      map.set(`${px},${y},${pz}`, { name: 'oak_log', properties: { axis: 'y' } });
+    }
+  }
+  map.set('110,65,110', { name: 'lava_cauldron' });
+  map.set('110,69,108', { name: 'glass' });
+
+  // Natural oak tree near the shed (oak_log + oak_leaves canopy) must NOT be clustered as man-made
+  for (let y = 64; y <= 67; y += 1) {
+    map.set(`103,${y},108`, { name: 'oak_log', properties: { axis: 'y' } });
+  }
+  for (let dx = -1; dx <= 1; dx += 1) {
+    for (let dz = -1; dz <= 1; dz += 1) {
+      map.set(`${103 + dx},68,${108 + dz}`, { name: 'oak_leaves' });
+    }
+  }
+
+  const bot = createGridBot(map);
+  const neighborBp = makeNeighborBlueprint();
+  const sandbox = new BlueprintSiteSandbox({
+    bot,
+    anchor: { x: 100, y: 64, z: 100 },
+    // Deliberately omit footprintHint
+    ownBlueprints: [neighborBp],
+    currentBlueprintId: 'new_hall',
+    isProtectedPlayerBlock: (_p, n) => n === 'lava_cauldron' || n === 'stone_bricks' || n === 'glass',
+    knownFacilities: [
+      {
+        source: 'world_note',
+        id: 'iron_farm_note',
+        label: '地下刷铁机',
+        kind: 'pinned_note',
+        detail: '底座西南地下两格封死着刷铁机，严禁挖破',
+        isProtected: true,
+      },
+    ],
+  });
+
+  assert.ok(sandbox.bounds.maxX - sandbox.anchor.x >= 22, 'default sandbox radius without footprintHint should be >= 22');
+  assert.ok(sandbox.externalStructures.length >= 1, 'player cauldron shed should be detected in externalStructures');
+  const shed = sandbox.externalStructures.find((e) => e.functionalBlocks.some((f) => f.includes('lava_cauldron')));
+  assert.ok(shed, 'should cluster lava cauldron shed with functionalBlocks');
+  assert.equal(shed.label, '炼药锅/设施棚');
+  assert.equal(shed.isProtected, true);
+  assert.ok(shed.bounds.min.x >= 108, `natural tree at x=103 must not be absorbed into shed (got minX=${shed.bounds.min.x})`);
+  assert.ok(shed.dominantMaterials.some((m) => m.includes('stone_bricks')));
+  assert.ok(shed.dominantMaterials.some((m) => m.includes('oak_log')));
+
+  assert.equal(sandbox.neighborBlueprints.length, 1);
+  assert.ok(
+    Array.isArray(sandbox.neighborBlueprints[0].dominantMaterials) &&
+      sandbox.neighborBlueprints[0].dominantMaterials.length > 0,
+    'neighborBlueprints should include dominantMaterials',
+  );
+
+  const envText = sandbox.formatEnvironmentContext();
+  assert.ok(envText.includes('炼药锅/设施棚'), 'environment context should list external player shed');
+  assert.ok(envText.includes('地下刷铁机'), 'environment context should include world note facility');
+  assert.ok(envText.includes('neighbor_cottage'), 'environment context should list neighbor blueprint');
+});
+
+// ---------------------------------------------------------------------------
+// Test 10: noTouchZones hard validation + worker isNoTouch + architect prompt/input + schema hygiene
+// ---------------------------------------------------------------------------
+await test('10. noTouchZones hard-blocks drafts/reservedAir/door/bed, exposes input.terrain.isNoTouch, replaces footprintHint in mc_blueprint schema', async () => {
+  const zones = normalizeBlueprintNoTouchZones([
+    { label: '地下刷铁机', min: { x: 10, y: 60, z: 10 }, max: { x: 14, y: 66, z: 14 } },
+    { label: '告示牌点', center: { x: 20, y: 64, z: 20 }, radius: 1, yMin: 63, yMax: 66 },
+  ]);
+  assert.equal(zones.length, 2);
+
+  // Block collision (even with bot: null)
+  const hitBlock = validateBlueprintDraft({
+    id: 'nt_block',
+    worldKey: 'w1',
+    origin: { x: 10, y: 64, z: 10 },
+    blocks: [{ x: 12, y: 64, z: 12, role: 'floor', itemName: 'oak_planks' }],
+    reservedAir: [],
+    noTouchZones: zones,
+  });
+  assert.equal(hitBlock.ok, false);
+  assert.ok(hitBlock.errors.some((e) => e.includes('显式禁动区域') && e.includes('地下刷铁机')));
+
+  // reservedAir collision
+  const hitAir = validateBlueprintDraft({
+    id: 'nt_air',
+    worldKey: 'w1',
+    origin: { x: 8, y: 64, z: 8 },
+    blocks: [{ x: 8, y: 64, z: 8, role: 'floor', itemName: 'oak_planks' }],
+    reservedAir: [{ x: 10, y: 64, z: 10, reason: 'terrain_clear' }],
+    noTouchZones: zones,
+  });
+  assert.equal(hitAir.ok, false);
+  assert.ok(hitAir.errors.some((e) => e.includes('显式禁动区域')));
+
+  // Door upper half collision
+  const hitDoorTop = validateBlueprintDraft({
+    id: 'nt_door',
+    worldKey: 'w1',
+    origin: { x: 12, y: 66, z: 12 },
+    blocks: [
+      { x: 12, y: 66, z: 12, role: 'floor', itemName: 'oak_planks' },
+      { x: 12, y: 67, z: 12, role: 'door', itemName: 'oak_door', facing: 'south' },
+    ],
+    reservedAir: [],
+    noTouchZones: [{ label: '吊顶禁区', min: { x: 12, y: 68, z: 12 }, max: { x: 12, y: 68, z: 12 } }],
+  });
+  assert.equal(hitDoorTop.ok, false);
+  assert.ok(hitDoorTop.errors.some((e) => e.includes('吊顶禁区')));
+
+  // Bed head collision
+  const hitBedHead = validateBlueprintDraft({
+    id: 'nt_bed',
+    worldKey: 'w1',
+    origin: { x: 10, y: 64, z: 10 },
+    blocks: [
+      { x: 8, y: 64, z: 10, role: 'floor', itemName: 'oak_planks' },
+      { x: 9, y: 64, z: 10, role: 'floor', itemName: 'oak_planks' },
+      { x: 10, y: 64, z: 10, role: 'floor', itemName: 'oak_planks' },
+      { x: 9, y: 65, z: 10, role: 'furnishing', itemName: 'red_bed', facing: 'east' },
+    ],
+    reservedAir: [],
+    noTouchZones: [{ label: '床头禁区', min: { x: 10, y: 65, z: 10 }, max: { x: 10, y: 65, z: 10 } }],
+  });
+  assert.equal(hitBedHead.ok, false);
+  assert.ok(hitBedHead.errors.some((e) => e.includes('床头禁区')));
+
+  // Worker sandbox exposes input.terrain.isNoTouch and folds it into isProtected
+  const vmRes = await runBlueprintDraftJs({
+    code: `
+      function generate(input) {
+        if (!input.terrain.isNoTouch(12, 64, 12)) throw new Error('isNoTouch missed zone');
+        if (!input.terrain.isProtected(12, 64, 12)) throw new Error('isProtected missed noTouchZone');
+        if (input.terrain.isNoTouch(30, 64, 30)) throw new Error('isNoTouch false positive');
+        return { blocks: [{ x: 30, y: 64, z: 30, role: 'floor', itemName: 'oak_planks' }], reservedAir: [] };
+      }
+    `,
+    input: {
+      terrain: {
+        surfaceYMap: {},
+        voxelMap: {},
+        protectedKeys: [],
+        waterSourceKeys: [],
+        noTouchZones: zones,
+      },
+    },
+    timeoutMs: 2500,
+  });
+  assert.equal(vmRes.ok, true, vmRes.error);
+
+  // Architect session omits footprintHint cap from prompt and passes noTouchZones / externalStructures / knownFacilities
+  const map = new Map();
+  for (let z = -12; z <= 12; z += 1) {
+    for (let x = -12; x <= 12; x += 1) {
+      map.set(`${x},63,${z}`, { name: 'grass_block' });
+    }
+  }
+  for (let x = 5; x <= 7; x += 1) {
+    for (let z = 5; z <= 7; z += 1) {
+      map.set(`${x},64,${z}`, { name: 'stone_bricks' });
+    }
+  }
+  map.set('6,65,6', { name: 'lava_cauldron' });
+  const bot = createGridBot(map);
+  const toolsByName = new Map();
+  let capturedPrompt = '';
+  let finishedResolve;
+  const finishedPromise = new Promise((r) => { finishedResolve = r; });
+
+  const mockCtx = {
+    kernel: { gate: { running: true } },
+    prompts: {
+      section() {
+        return () => {};
+      },
+    },
+    entities: {
+      onAttach() {
+        return () => {};
+      },
+      get: (eid) => ({
+        entityId: eid,
+        loops: {
+          runOnce: async (_spec, trigger) => {
+            capturedPrompt = String(trigger?.content ?? '');
+            const draftTool = toolsByName.get('mc_blueprint_draft');
+            const exec = { entityId: eid, trigger };
+            const draftRes = await draftTool.execute(
+              {
+                code: `
+                  function generate(input) {
+                    if (!Array.isArray(input.noTouchZones) || input.noTouchZones.length !== 1) throw new Error('missing noTouchZones');
+                    if (!Array.isArray(input.externalStructures) || input.externalStructures.length < 1) throw new Error('missing externalStructures');
+                    if (!Array.isArray(input.knownFacilities) || input.knownFacilities.length !== 1) throw new Error('missing knownFacilities');
+                    return { blocks: [{ x: 0, y: 64, z: 0, role: 'floor', itemName: 'oak_planks' }], reservedAir: [] };
+                  }
+                `,
+                label: '测试建筑',
+              },
+              exec,
+            );
+            assert.equal(draftRes.ok, true, JSON.stringify(draftRes));
+            const commitTool = toolsByName.get('mc_blueprint_commit');
+            const commitRes = await commitTool.execute({ architectNotes: '已验证禁动区、外部人造物与已知设施上下文' }, exec);
+            assert.equal(commitRes.ok, true, JSON.stringify(commitRes));
+            return { status: 'completed' };
+          },
+        },
+      }),
+      list: () => [{ id: 'e1' }],
+    },
+    on: () => () => {},
+    effect: () => () => {},
+    tools: {
+      register: (def) => {
+        toolsByName.set(def.name, def);
+        return () => toolsByName.delete(def.name);
+      },
+    },
+    loops: {
+      define: () => () => {},
+    },
+  };
+
+  const { controller, dispose } = registerMcBlueprintArchitect(mockCtx, {
+    getEntityBlueprintRuntimeContext: () => ({
+      bot,
+      worldKey: 'w1',
+      selfPos: { x: 0, y: 64, z: 0 },
+      inventoryCounts: new Map([['oak_planks', 64]]),
+      ownBlueprints: [],
+      isSelfPlaced: () => false,
+      isProtectedPlayerBlock: (_p, n) => n === 'lava_cauldron' || n === 'stone_bricks',
+    }),
+    commitDesignedBlueprint: async (_eid, spec) => ({ ok: true, spec }),
+    notifyBlueprintDesignFinished: (_eid, res) => finishedResolve(res),
+  });
+
+  try {
+    const ack = controller.dispatchDesign({
+      entityId: 'e1',
+      id: 'ctx_test',
+      mode: 'design',
+      label: '上下文测试',
+      anchor: { x: 0, y: 64, z: 0 },
+      footprintHint: '6x6',
+      noTouchZones: [{ label: '禁动测试区', min: { x: 5, y: 64, z: 5 }, max: { x: 7, y: 66, z: 7 } }],
+      knownFacilities: [{ source: 'world_note', label: '主备忘', kind: 'pinned_note', detail: '不要拆东边棚子', isProtected: true }],
+      terrainSummary: '平地测试',
+      prompt: '在空地建一个简洁的测试地板',
+    });
+    assert.equal(ack.ok, true);
+    const done = await finishedPromise;
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(capturedPrompt.includes('期望占地提示'), false, 'architect prompt must not include footprintHint');
+    assert.ok(capturedPrompt.includes('不限制建造占地大小'));
+    assert.ok(capturedPrompt.includes('禁动测试区'));
+    assert.ok(capturedPrompt.includes('炼药锅/设施棚'));
+    assert.ok(capturedPrompt.includes('不要拆东边棚子'));
+  } finally {
+    dispose();
+  }
+
+  // mc_blueprint schema exposes noTouchZones and removes footprintHint, keeps immersion hygiene
+  const mcTools = createMcTools({});
+  const bpTool = mcTools.find((t) => t.name === 'mc_blueprint');
+  assert.ok(bpTool, 'mc_blueprint tool should exist');
+  assert.ok(bpTool.parameters.properties.noTouchZones, 'mc_blueprint should expose noTouchZones');
+  assert.equal(bpTool.parameters.properties.footprintHint, undefined, 'mc_blueprint should remove footprintHint');
+  assert.equal(bpTool.description.includes('小脑'), false);
+  assert.equal(bpTool.parameters.properties.prompt.description.includes('小脑'), false);
 });
 
 console.log(`\n[MC Blueprint Studio] 总结: ${passed}/${passed + failed} 通过`);

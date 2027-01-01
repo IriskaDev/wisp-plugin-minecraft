@@ -453,8 +453,10 @@ export {
 export {
   BlueprintSiteSandbox,
   parseFootprintHalfSpan,
+  type BlueprintKnownFacilityRef,
   type BlueprintSiteSandboxInit,
   type SandboxBounds,
+  type SandboxExternalStructure,
   type SandboxLiveVoxel,
   type SandboxNeighborBlueprint,
   type SandboxSlicePlane,

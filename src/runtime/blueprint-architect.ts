@@ -25,6 +25,7 @@ import {
   isWaterSourceBlock,
   type BlueprintBlockSpec,
   type BlueprintDesignBrief,
+  type BlueprintNoTouchZone,
   type BlueprintPlayerTouchRecord,
   type BlueprintSpec,
   type BlueprintStructureKind,
@@ -37,6 +38,7 @@ import {
 import type { MinecraftVisionService } from '../vision/vision-service.js';
 import {
   BlueprintSiteSandbox,
+  type BlueprintKnownFacilityRef,
   type SliceAxis,
   type SliceOp,
 } from './blueprint-sandbox.js';
@@ -60,11 +62,12 @@ import { normalizeMcBlockName } from './supervisor.js';
 
 export const MC_BLUEPRINT_ARCHITECT_GUIDELINES = [
   '[Minecraft 蓝图规划设计准则（非模板 · 参数化出图 · 3D 视觉自审 · 留档可修）]',
-  '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `protected_player_blocks`（静态玩家建筑/箱炉床）。**玩家本人（活体实体）站在选址或蓝图空地/室内绝不是冲突，严禁因此偏移锚点或另找地方建房**；施工时若玩家恰好踩在某个待放方块格上，系统会自动跳过那一格继续建完其余部分。',
+  '- **近场地形产权与修整自由（极重要）**：近场快照里的 `editable_terrain`（草/土/石/沙/树/水等）全都是**自然地形，绝不是禁拆建筑**！你可以顺坡筑石基，也完全可以通过 `reservedAir`（`reason: "terrain_clear"`）把坡顶/杂树/土包铲平、用 `foundation` 填平低洼，唯一严禁触碰的只有 `noTouchZones` 显式禁动区、`protected_player_blocks` 与周边非蓝图人造物。**不限制建造占地大小与总方块预算**，请结合周边全部已知人造物清单自主设计最协调的体量与风格。**玩家本人（活体实体）站在选址或蓝图空地/室内绝不是冲突，严禁因此偏移锚点或另找地方建房**；施工时若玩家恰好踩在某个待放方块格上，系统会自动跳过那一格继续建完其余部分。',
+  '- **把握审美主导权（严守功能与避让，主动升级平庸造型）**：必须严格满足需求里的功能点（门洞/射击口/内饰/照明边界）、站点定位与避让物（树/告示牌/玩家建筑）；若需求里顺带写了偏平庸的“偶数宽/矮平顶/极窄几十块配额/未去皮花纹原木混砌”等过渡性约束（且非主人明确要求的特殊样式），请在不突破避让边界与合理可采集建材的前提下，**主动以建筑师审美升级**（优先奇数外宽、用真斜坡人字顶/攒尖顶替代矮平顶、用去皮原木柱框+单色干净主墙+深色对比屋顶替代杂乱拼块），并在 `architectNotes` 中简要说明升级点。',
   '- **MC 立体建筑构造语法（决定房子好不好看的 5 条铁律）**：\n  1) **立体纵深（告别纸片方盒子）**：四角（及长墙中段）用原木柱 `*_log`（`axis: "y"`）做外框，优先让墙体与柱框有清晰框架层次或门口带 1–2 格小门廊雨棚；屋檐四边外挑 1 格并在山墙挑檐下配倒扣装饰楼梯（`half: "top"`），让建筑轮廓立刻有立体感。\n  2) **真斜坡屋顶数学铁律**：Minecraft 楼梯 `facing` 指向**高背/上坡方向**——西坡必须 `facing: "east"`，东坡必须 `facing: "west"`，北坡必须 `facing: "south"`，南坡必须 `facing: "north"`！作长椅/座椅时同样指**椅背方向**（与坐姿朝向相反 180°，如想面朝东看风景必须传 `facing: "west"`）！从外挑 1 格的檐口楼梯起，**每向屋脊内收 1 格必须同步抬高 1 格（`y + 1`）**，严禁在同一层并排铺两列楼梯（搓衣板）、严禁留 2 格宽平顶平台、严禁用实心木板层层堆成方块蛋糕！顶部屋脊用半砖 `*_slab`（`half: "bottom"`）或脊梁压顶，山墙两端内侧用木板填满完整三角形不漏风。\n  3) **克制三色板与干净立面**：一套建筑最多选 3 种主色调——底座深石（圆石/石砖 1 圈勒脚）+ 墙面浅色单一主木（如白桦/橡木板）+ 屋顶深色对比木楼梯（如云杉/深色橡木，或清晰明暗对比）；**窗洞直接开在木板墙上，可在窗下加倒扣半砖窗台或活板门百叶装饰，严禁在木板墙的窗洞周围乱糊一圈突兀圆石**；红砖仅成组用于修长烟囱或规整门柱。\n  4) **扩建顺接与无污染翻修**：加建厨房/储藏翼时，必须继承主屋三色板并做成低一层的顺接偏坡顶或 L 型十字坡顶，绝不在主屋旁边硬扣一个违和的方盒子；进入 `scope=renovate` 时放手重做整套外墙与屋顶美学，同时务必遍历保留 `input.preserveBlocks` 里的核心家具和主人改动格。\n  5) **严禁缺省 itemName 与显式属性**：每个方块必须显式写明 `itemName`（系统不再静默回退 `oak_planks`）与 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），原木立柱标 `axis: "y"`，门/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（功能块正面朝向室内通道）。**床（`*_bed`）朝向铁律**：Minecraft 中床的坐标是**床尾（`part=foot`）**，`facing` 指向**床头/枕头方向**（`head = pos + dir(facing)`）！床放房间中央时朝向自由不受限；**靠墙摆床时**必须把床坐标放在离墙 1 格的床尾位，并让 `facing` **指向墙体**（例如靠东墙 `x=867` 时床放 `x=865, facing="east"`，枕头自然落在 `x=866` 紧贴东墙、床尾朝向室内），避免把床尾贴在整面墙上而让枕头悬空朝向屋子中间。',
   `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；建筑规模不设硬上限，按实际需求与材料余量自由规划（从小木屋到大型宫殿均可）。`,
   '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示；耕地正上方留空勿盖方格。',
-  '- **建筑师虚拟创造沙盘工作室（8 工具协同工作流，告别盲算！）**：\n  1) **动笔前必读建筑工艺 SKILL（按需加载）**：调用 `mc_blueprint_skill(op="list")` 查看全部内置与自定义技能，在全新设计（`design`）或翻修（`renovate`）写代码前先用 `mc_blueprint_skill(op="read", names=["mc-aesthetics-core", "<对应题材技能>"])` 加载方法论（常见：`mc-roof-craft` 屋顶、`mc-cottage-house` 民居/室内、`mc-pavilion-bridge` 凉亭/桥/灯塔、`mc-organic-landmark` 沉船/雕塑/水景、`mc-parametric-js` JS 建模与 `input.kit` 速查）。\n  2) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  3) **高频结构与对称用 `input.kit` 直接算，减少返工**：自带 `mirrorX` / `mirrorZ`、`fillBox`、`columnToGround`、`diffAgainstExisting`，并新增 `frameBox`（柱梁框）、`gableRoof`（带托底双坡人字顶）、`pyramidRoof`（带托底四角攒尖凉亭顶）与 `archSpan`（拱桥弧券）。**非房屋题材**（沉船/雕塑/桥梁/功能设施）务必在 `mc_blueprint_draft` 传对应 `structureKind`（`"organic" | "bridge" | "utility" | "pavilion"`），避免触发房屋坡顶校验误杀。\n  4) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；审图优先用一次 `mc_blueprint_camera(view="six_views", includeTerrain=true)` 看全六向以节省往返，有室内时配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀顶查布局。\n  5) **确定性计算体检 + 局部微调**：务必调用 `mc_blueprint_analyze` 核对 `symmetry`、`terrain_fit` 与 `live_diff`；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改，满意后调 `mc_blueprint_commit` 留档。若需求确实无法通过当前蓝图工具满足，请明确说明阻塞原因且不要勉强提交。',
+  '- **建筑师虚拟创造沙盘工作室（8 工具协同工作流，告别盲算！）**：\n  1) **动笔前必读建筑工艺 SKILL（按需加载）**：调用 `mc_blueprint_skill(op="list")` 查看全部内置与自定义技能，在全新设计（`design`）或翻修（`renovate`）写代码前先用 `mc_blueprint_skill(op="read", names=["mc-aesthetics-core", "<对应题材技能>"])` 加载方法论（常见：`mc-roof-craft` 屋顶、`mc-cottage-house` 民居/室内、`mc-pavilion-bridge` 凉亭/桥/灯塔、`mc-organic-landmark` 沉船/雕塑/水景、`mc-parametric-js` JS 建模与 `input.kit` 速查）。\n  2) **周边环境与全部已知人造物已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)`、`input.terrain.isNoTouch(x,y,z)`、`input.noTouchZones`、`input.neighborBlueprints`、`input.externalStructures` 与 `input.knownFacilities`。\n  3) **高频结构与对称用 `input.kit` 直接算，减少返工**：自带 `mirrorX` / `mirrorZ`、`fillBox`、`columnToGround`、`diffAgainstExisting`，并新增 `frameBox`（柱梁框）、`gableRoof`（带托底双坡人字顶）、`pyramidRoof`（带托底四角攒尖凉亭顶）与 `archSpan`（拱桥弧券）。**非房屋题材**（沉船/雕塑/桥梁/功能设施）务必在 `mc_blueprint_draft` 传对应 `structureKind`（`"organic" | "bridge" | "utility" | "pavilion"`），避免触发房屋坡顶校验误杀。\n  4) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；审图优先用一次 `mc_blueprint_camera(view="six_views", includeTerrain=true)` 看全六向以节省往返，有室内时配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀顶查布局。\n  5) **确定性计算体检 + 局部微调**：务必调用 `mc_blueprint_analyze` 核对 `symmetry`、`terrain_fit` 与 `live_diff`；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改，满意后调 `mc_blueprint_commit` 留档。若需求确实无法通过当前蓝图工具满足，请明确说明阻塞原因且不要勉强提交。',
 ].join('\n');
 
 export const MC_BLUEPRINT_LOOP_KIND = 'mc-blueprint';
@@ -93,6 +96,8 @@ export interface BlueprintDesignRequestInput {
   readonly label?: string;
   readonly anchor: BlockPos;
   readonly footprintHint?: string;
+  readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+  readonly knownFacilities?: readonly BlueprintKnownFacilityRef[];
   readonly terrainSummary: string;
   readonly prompt: string;
   readonly strictMaterials?: boolean;
@@ -145,6 +150,8 @@ export interface McBlueprintArchitectHost {
     readonly ownBlueprints: readonly BlueprintSpec[];
     readonly isSelfPlaced: (pos: BlockPos, blockName?: string | null) => boolean;
     readonly isProtectedPlayerBlock: (pos: BlockPos, blockName: string) => boolean;
+    readonly protectedZones?: readonly BlueprintNoTouchZone[];
+    readonly knownFacilities?: readonly BlueprintKnownFacilityRef[];
     readonly isPlayerTouched?: (pos: BlockPos) => BlueprintPlayerTouchRecord | null;
   } | null;
   commitDesignedBlueprint(
@@ -796,7 +803,7 @@ function buildArchitectTaskPrompt(
     `- 蓝图 ID: ${req.id}`,
     ...(req.label ? [`- 指定标题: ${req.label}`] : []),
     `- 锚点坐标: (${req.anchor.x}, ${req.anchor.y}, ${req.anchor.z})`,
-    ...(req.footprintHint ? [`- 期望占地提示: ${req.footprintHint}`] : []),
+    '- 建造尺度权限: 不限制建造占地大小与方块预算，请根据周边实际地形、既有建筑与禁动区域，自主设计最协调舒展的体量与比例。',
     `- 近场地形观察与打算:\n${req.terrainSummary}`,
     `- 完整设计需求简报:\n${req.prompt}`,
   ];
@@ -843,9 +850,9 @@ function buildArchitectTaskPrompt(
     `[可用建筑工艺 SKILL 目录（动笔前请先调 mc_blueprint_skill 按题材 read 加载）]`,
     formatArchitectSkillCatalog(userSkillsDir),
     '',
-    `[虚拟创造沙盘范围与邻近建筑上下文]`,
+    `[虚拟创造沙盘范围与周边已知人造物/禁动区上下文]`,
     `- 沙盘已自动打包周边实景范围: X=[${sandbox.bounds.minX}..${sandbox.bounds.maxX}], Y=[${sandbox.bounds.minY}..${sandbox.bounds.maxY}], Z=[${sandbox.bounds.minZ}..${sandbox.bounds.maxZ}]（已载入 ${sandbox.loadedColumnCount} 列，实景非空气方块 ${sandbox.liveVoxels.size} 格）`,
-    `- ${sandbox.formatNeighborSummary()}`,
+    sandbox.formatEnvironmentContext(),
     '',
     terrain.renderedPrompt,
   );
@@ -1348,7 +1355,10 @@ export function registerMcBlueprintArchitect(
         prompt: session.request.prompt,
         scope: session.request.scope ?? (session.request.mode === 'revise' ? 'patch' : 'design'),
         terrain: workerTerrain,
+        noTouchZones: session.sandbox.noTouchZones,
         neighborBlueprints: session.sandbox.neighborBlueprints,
+        externalStructures: session.sandbox.externalStructures,
+        knownFacilities: session.sandbox.knownFacilities,
         inventory: Object.fromEntries(rtCtx.inventoryCounts),
         preserveBlocks: preserveBlocks.map((b) => ({
           x: b.x,
@@ -1430,7 +1440,7 @@ export function registerMcBlueprintArchitect(
         prompt: session.request.prompt,
         terrainSummary: session.request.terrainSummary,
         anchor: session.request.anchor,
-        ...(session.request.footprintHint ? { footprintHint: session.request.footprintHint } : {}),
+        ...(session.sandbox.noTouchZones.length > 0 ? { noTouchZones: session.sandbox.noTouchZones } : {}),
         ...(session.request.mode === 'revise' && session.request.existingSpec?.designBrief
           ? {
               revisionHistory: [
@@ -1441,8 +1451,12 @@ export function registerMcBlueprintArchitect(
           : {}),
       };
 
+      const ownBpKeysForDraft = collectOwnBlueprintBlockKeys(rtCtx.ownBlueprints);
       const isProtFn = (pos: BlockPos, actualName: string): boolean => {
         if (rtCtx.isSelfPlaced(pos, actualName)) return false;
+        if (ownBpKeysForDraft.has(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`)) {
+          return false;
+        }
         return rtCtx.isProtectedPlayerBlock(pos, actualName);
       };
 
@@ -1474,6 +1488,7 @@ export function registerMcBlueprintArchitect(
         bot: rtCtx.bot,
         inventoryCounts: rtCtx.inventoryCounts,
         isProtectedBlock: isProtFn,
+        ...(session.sandbox.noTouchZones.length > 0 ? { noTouchZones: session.sandbox.noTouchZones } : {}),
         designBrief,
         ...(typeof args.notes === 'string' && args.notes.trim() !== ''
           ? { architectNotes: args.notes.trim() }
@@ -1657,8 +1672,12 @@ export function registerMcBlueprintArchitect(
       session.phase = 'drafting';
       session.lastActivityAtMs = Date.now();
       const patched = applyBlueprintDraftPatch(session.candidateSpec, args);
+      const ownBpKeysForPatch = collectOwnBlueprintBlockKeys(rtCtx.ownBlueprints);
       const isProtFn = (pos: BlockPos, actualName: string): boolean => {
         if (rtCtx.isSelfPlaced(pos, actualName)) return false;
+        if (ownBpKeysForPatch.has(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`)) {
+          return false;
+        }
         return rtCtx.isProtectedPlayerBlock(pos, actualName);
       };
 
@@ -1673,6 +1692,7 @@ export function registerMcBlueprintArchitect(
         bot: rtCtx.bot,
         inventoryCounts: rtCtx.inventoryCounts,
         isProtectedBlock: isProtFn,
+        ...(session.sandbox.noTouchZones.length > 0 ? { noTouchZones: session.sandbox.noTouchZones } : {}),
         ...(session.candidateSpec.designBrief ? { designBrief: session.candidateSpec.designBrief } : {}),
         ...(session.candidateSpec.architectNotes ? { architectNotes: session.candidateSpec.architectNotes } : {}),
         ...(session.candidateSpec.generatorCode ? { generatorCode: session.candidateSpec.generatorCode } : {}),
@@ -2598,6 +2618,27 @@ export function registerMcBlueprintArchitect(
           };
         }
       }
+      const mergedNoTouchZones: BlueprintNoTouchZone[] = [];
+      const seenZoneKey = new Set<string>();
+      for (const z of [...(req.noTouchZones ?? []), ...(rtCtx.protectedZones ?? [])]) {
+        const zk = `${z.min.x},${z.min.y},${z.min.z}:${z.max.x},${z.max.y},${z.max.z}:${z.label ?? ''}`;
+        if (seenZoneKey.has(zk)) continue;
+        seenZoneKey.add(zk);
+        mergedNoTouchZones.push(z);
+      }
+      const mergedKnownFacilities: BlueprintKnownFacilityRef[] = [
+        ...(req.knownFacilities ?? []),
+        ...(rtCtx.knownFacilities ?? []),
+      ];
+      const dedupedFacilities: BlueprintKnownFacilityRef[] = [];
+      const seenFacKey = new Set<string>();
+      for (const f of mergedKnownFacilities) {
+        const fk = `${f.source}:${f.id ?? ''}:${f.label}:${f.position ? `${f.position.x},${f.position.y},${f.position.z}` : ''}:${f.bounds ? `${f.bounds.min.x},${f.bounds.min.y},${f.bounds.min.z}:${f.bounds.max.x},${f.bounds.max.y},${f.bounds.max.z}` : ''}`;
+        if (seenFacKey.has(fk)) continue;
+        seenFacKey.add(fk);
+        dedupedFacilities.push(f);
+      }
+
       const initialTerrain = sampleBlueprintTerrain({
         bot: rtCtx.bot,
         anchor: req.anchor,
@@ -2610,10 +2651,11 @@ export function registerMcBlueprintArchitect(
       const sandbox = new BlueprintSiteSandbox({
         bot: rtCtx.bot,
         anchor: req.anchor,
-        ...(req.footprintHint ? { footprintHint: req.footprintHint } : {}),
         ...(req.existingSpec !== undefined ? { existingSpec: req.existingSpec } : {}),
         ownBlueprints: rtCtx.ownBlueprints,
         currentBlueprintId: req.id,
+        ...(mergedNoTouchZones.length > 0 ? { noTouchZones: mergedNoTouchZones } : {}),
+        ...(dedupedFacilities.length > 0 ? { knownFacilities: dedupedFacilities } : {}),
         isSelfPlaced: rtCtx.isSelfPlaced,
         isProtectedPlayerBlock: rtCtx.isProtectedPlayerBlock,
       });

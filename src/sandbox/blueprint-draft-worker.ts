@@ -77,6 +77,9 @@ function createSandboxContext(inputJson: string): vm.Context {
     var propsMap = t.propsMap || {};
     var protSet = new Set(Array.isArray(t.protectedKeys) ? t.protectedKeys : []);
     var waterSet = new Set(Array.isArray(t.waterSourceKeys) ? t.waterSourceKeys : []);
+    var noTouchZones = Array.isArray(t.noTouchZones)
+      ? t.noTouchZones
+      : (Array.isArray(parsedInput.noTouchZones) ? parsedInput.noTouchZones : []);
     t.surfaceAt = function (x, z) {
       var k = Math.floor(Number(x)) + "," + Math.floor(Number(z));
       return Object.prototype.hasOwnProperty.call(surfaceMap, k) ? surfaceMap[k] : null;
@@ -98,9 +101,26 @@ function createSandboxContext(inputJson: string): vm.Context {
       var k = Math.floor(Number(x)) + "," + Math.floor(Number(y)) + "," + Math.floor(Number(z));
       return Object.prototype.hasOwnProperty.call(propsMap, k) ? propsMap[k] : null;
     };
+    t.isNoTouch = function (x, y, z) {
+      var ix = Math.floor(Number(x));
+      var iy = Math.floor(Number(y));
+      var iz = Math.floor(Number(z));
+      for (var i = 0; i < noTouchZones.length; i += 1) {
+        var zObj = noTouchZones[i];
+        if (!zObj || !zObj.min || !zObj.max) continue;
+        if (
+          ix >= zObj.min.x && ix <= zObj.max.x &&
+          iy >= zObj.min.y && iy <= zObj.max.y &&
+          iz >= zObj.min.z && iz <= zObj.max.z
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
     t.isProtected = function (x, y, z) {
       var k = Math.floor(Number(x)) + "," + Math.floor(Number(y)) + "," + Math.floor(Number(z));
-      return protSet.has(k);
+      return protSet.has(k) || t.isNoTouch(x, y, z);
     };
     t.isWaterSource = function (x, y, z) {
       var k = Math.floor(Number(x)) + "," + Math.floor(Number(y)) + "," + Math.floor(Number(z));

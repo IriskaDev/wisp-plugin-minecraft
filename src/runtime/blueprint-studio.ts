@@ -703,6 +703,8 @@ export interface LiveDiffAnalysisResult {
   readonly orphanedOldBlocksCount: number;
   readonly orphanedOldBlocksSample: readonly { readonly x: number; readonly y: number; readonly z: number; readonly liveName: string }[];
   readonly neighborOverlaps: readonly { readonly id: string; readonly label: string; readonly distanceBlocks: number; readonly overlappingCells: number }[];
+  readonly externalStructureOverlaps?: readonly { readonly id: string; readonly label: string; readonly distanceBlocks: number; readonly overlappingCells: number; readonly isProtected: boolean }[];
+  readonly noTouchZoneOverlaps?: readonly { readonly label: string; readonly overlappingCells: number }[];
   readonly summary: string;
 }
 
@@ -781,6 +783,75 @@ export function analyzeBlueprintLiveDiff(
     }
   }
 
+  const externalStructureOverlaps: {
+    readonly id: string;
+    readonly label: string;
+    readonly distanceBlocks: number;
+    readonly overlappingCells: number;
+    readonly isProtected: boolean;
+  }[] = [];
+  for (const ext of sandbox.externalStructures) {
+    const overlapsBox =
+      spec.bounds.min.x <= ext.bounds.max.x &&
+      spec.bounds.max.x >= ext.bounds.min.x &&
+      spec.bounds.min.y <= ext.bounds.max.y &&
+      spec.bounds.max.y >= ext.bounds.min.y &&
+      spec.bounds.min.z <= ext.bounds.max.z &&
+      spec.bounds.max.z >= ext.bounds.min.z;
+    if (overlapsBox) {
+      let cells = 0;
+      for (const b of spec.blocks) {
+        if (
+          b.x >= ext.bounds.min.x &&
+          b.x <= ext.bounds.max.x &&
+          b.y >= ext.bounds.min.y &&
+          b.y <= ext.bounds.max.y &&
+          b.z >= ext.bounds.min.z &&
+          b.z <= ext.bounds.max.z
+        ) {
+          cells += 1;
+        }
+      }
+      externalStructureOverlaps.push({
+        id: ext.id,
+        label: ext.label,
+        distanceBlocks: ext.distanceBlocks,
+        overlappingCells: cells,
+        isProtected: ext.isProtected,
+      });
+    }
+  }
+
+  const noTouchZoneOverlaps: { readonly label: string; readonly overlappingCells: number }[] = [];
+  for (const z of sandbox.noTouchZones) {
+    const overlapsBox =
+      spec.bounds.min.x <= z.max.x &&
+      spec.bounds.max.x >= z.min.x &&
+      spec.bounds.min.y <= z.max.y &&
+      spec.bounds.max.y >= z.min.y &&
+      spec.bounds.min.z <= z.max.z &&
+      spec.bounds.max.z >= z.min.z;
+    if (overlapsBox) {
+      let cells = 0;
+      for (const b of spec.blocks) {
+        if (
+          b.x >= z.min.x &&
+          b.x <= z.max.x &&
+          b.y >= z.min.y &&
+          b.y <= z.max.y &&
+          b.z >= z.min.z &&
+          b.z <= z.max.z
+        ) {
+          cells += 1;
+        }
+      }
+      noTouchZoneOverlaps.push({
+        label: z.label || '禁动区',
+        overlappingCells: cells,
+      });
+    }
+  }
+
   const parts: string[] = [];
   if (sandbox.existingSpec !== null) {
     parts.push(`相对原蓝图：新增 ${addedCount} 格、修改 ${changedCount} 格、移出 ${removedFromExistingCount} 格`);
@@ -797,6 +868,16 @@ export function analyzeBlueprintLiveDiff(
       `与邻近建筑包围盒重叠：${neighborOverlaps.map((o) => `「${o.label}」(${o.overlappingCells}格)`).join('、')}`,
     );
   }
+  if (externalStructureOverlaps.length > 0) {
+    parts.push(
+      `与周边非蓝图人造物包围盒重叠：${externalStructureOverlaps.map((o) => `「${o.label}」(${o.overlappingCells}格${o.isProtected ? '/受保护' : ''})`).join('、')}`,
+    );
+  }
+  if (noTouchZoneOverlaps.length > 0) {
+    parts.push(
+      `警告：与显式禁动区重叠：${noTouchZoneOverlaps.map((o) => `「${o.label}」(${o.overlappingCells}格)`).join('、')}`,
+    );
+  }
 
   return {
     addedCount,
@@ -805,6 +886,8 @@ export function analyzeBlueprintLiveDiff(
     orphanedOldBlocksCount: orphaned.length,
     orphanedOldBlocksSample: orphaned.slice(0, 30),
     neighborOverlaps,
+    externalStructureOverlaps,
+    noTouchZoneOverlaps,
     summary: parts.join('；'),
   };
 }

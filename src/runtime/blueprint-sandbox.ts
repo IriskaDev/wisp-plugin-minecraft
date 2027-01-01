@@ -17,8 +17,14 @@ import { toVec3 } from '../primitives/world.js';
 import type { BlockPropertyMap } from '../vision/mc-model-loader.js';
 import type { VisionBlockHighlight } from '../vision/types.js';
 import {
+  isBuildingSeedBlockName,
+  isBuildingSupportBlockName,
+} from '../perception/building-blocks.js';
+import {
   isWaterSourceBlock,
+  normalizeBlueprintNoTouchZones,
   type BlueprintBlockSpec,
+  type BlueprintNoTouchZone,
   type BlueprintSpec,
 } from './blueprint-store.js';
 import {
@@ -59,6 +65,40 @@ export interface SandboxNeighborBlueprint {
   readonly direction: string;
   readonly blockCount: number;
   readonly liveBlockCountInSandbox: number;
+  readonly dominantMaterials: readonly string[];
+}
+
+export interface SandboxExternalStructure {
+  readonly id: string;
+  readonly label: string;
+  readonly bounds: { readonly min: BlockPos; readonly max: BlockPos };
+  readonly center: BlockPos;
+  readonly blockCount: number;
+  readonly protectedBlockCount: number;
+  readonly distanceBlocks: number;
+  readonly direction: string;
+  readonly dominantMaterials: readonly string[];
+  readonly functionalBlocks: readonly string[];
+  readonly isProtected: boolean;
+}
+
+export interface BlueprintKnownFacilityRef {
+  readonly source:
+    | 'protected_zone'
+    | 'world_ledger_base'
+    | 'world_ledger_shelter'
+    | 'world_ledger_container'
+    | 'visible_building'
+    | 'world_note';
+  readonly id?: string;
+  readonly label: string;
+  readonly kind: string;
+  readonly bounds?: { readonly min: BlockPos; readonly max: BlockPos };
+  readonly position?: BlockPos;
+  readonly distanceBlocks?: number;
+  readonly direction?: string;
+  readonly detail?: string;
+  readonly isProtected: boolean;
 }
 
 export interface SandboxBounds {
@@ -319,6 +359,147 @@ function isConnectableSolidFor(selfKind: 'wall' | 'fence' | 'pane', neighborName
   return true;
 }
 
+const FUNCTIONAL_STRUCTURE_EXACT = new Set([
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'shulker_box',
+  'ender_chest',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'crafting_table',
+  'brewing_stand',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'hopper',
+  'dispenser',
+  'dropper',
+  'lectern',
+  'loom',
+  'cartography_table',
+  'smithing_table',
+  'stonecutter',
+  'grindstone',
+  'fletching_table',
+  'beacon',
+  'jukebox',
+  'composter',
+  'cauldron',
+  'water_cauldron',
+  'lava_cauldron',
+  'powder_snow_cauldron',
+  'bell',
+  'bookshelf',
+  'chiseled_bookshelf',
+  'farmland',
+  'lantern',
+  'soul_lantern',
+  'campfire',
+  'soul_campfire',
+]);
+
+function isFunctionalStructureBlock(norm: string): boolean {
+  if (FUNCTIONAL_STRUCTURE_EXACT.has(norm)) return true;
+  return (
+    norm.endsWith('_shulker_box') ||
+    norm.endsWith('_bed') ||
+    norm.endsWith('_door') ||
+    norm.endsWith('_sign') ||
+    norm.endsWith('_hanging_sign') ||
+    norm.endsWith('_wall_sign') ||
+    norm.endsWith('_wall_hanging_sign')
+  );
+}
+
+function summarizeTopCounts(counts: ReadonlyMap<string, number>, limit: number): string[] {
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([name, cnt]) => `${name}×${cnt}`);
+}
+
+function isNearLeafCanopy(
+  liveVoxels: ReadonlyMap<string, SandboxLiveVoxel>,
+  x: number,
+  y: number,
+  z: number,
+): boolean {
+  for (let dy = 1; dy <= 5; dy += 1) {
+    const up = liveVoxels.get(key3(x, y + dy, z));
+    if (up && up.name.endsWith('_leaves')) return true;
+    if (dy <= 4) {
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
+        const adj = liveVoxels.get(key3(x + dx, y + dy, z + dz));
+        if (adj && adj.name.endsWith('_leaves')) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function classifyExternalStructureLabel(
+  matCounts: ReadonlyMap<string, number>,
+  funcCounts: ReadonlyMap<string, number>,
+): string {
+  const hasAny = (pred: (n: string) => boolean): boolean => {
+    for (const k of funcCounts.keys()) if (pred(k)) return true;
+    return false;
+  };
+  const hasMat = (pred: (n: string) => boolean): boolean => {
+    for (const k of matCounts.keys()) if (pred(k)) return true;
+    return false;
+  };
+  if (hasAny((n) => n === 'cauldron' || n.endsWith('_cauldron'))) return '炼药锅/设施棚';
+  if (hasAny((n) => n === 'chest' || n === 'trapped_chest' || n === 'barrel' || n.endsWith('_shulker_box') || n === 'ender_chest')) {
+    if (hasAny((n) => n.endsWith('_bed') || n.endsWith('_door'))) return '玩家房屋/基地';
+    return '容器/仓储区';
+  }
+  if (hasAny((n) => n === 'farmland')) return '耕地/农田';
+  if (hasAny((n) => n.endsWith('_sign') || n.endsWith('_hanging_sign'))) {
+    if (matCounts.size <= 2) return '告示牌/标记';
+  }
+  if (hasAny((n) => n.endsWith('_bed')) || (hasAny((n) => n.endsWith('_door')) && hasMat((n) => n.endsWith('_planks') || n.endsWith('_bricks') || n === 'glass' || n === 'glass_pane'))) {
+    return '玩家房屋/建筑';
+  }
+  if (hasAny((n) => n === 'crafting_table' || n === 'furnace' || n === 'blast_furnace' || n === 'smoker' || n === 'anvil' || n.endsWith('_anvil') || n === 'enchanting_table' || n === 'brewing_stand')) {
+    return '工坊/功能区';
+  }
+  let fenceCount = 0;
+  for (const [k, v] of matCounts.entries()) {
+    if (k.endsWith('_fence') || k.endsWith('_fence_gate') || k.endsWith('_wall')) fenceCount += v;
+  }
+  let totalBlocks = 0;
+  for (const v of matCounts.values()) totalBlocks += v;
+  if (fenceCount >= 4 && fenceCount >= totalBlocks * 0.5) return '围栏/畜牧圈';
+  if (hasMat((n) => n.endsWith('_planks') || n.endsWith('_bricks') || n.endsWith('_stairs') || n.endsWith('_slab') || n === 'glass' || n === 'glass_pane')) {
+    return '木石建筑/设施';
+  }
+  return '人工结构';
+}
+
+function posInsideBounds(
+  pos: BlockPos,
+  bounds: { readonly min: BlockPos; readonly max: BlockPos },
+  margin = 0,
+): boolean {
+  return (
+    pos.x >= bounds.min.x - margin &&
+    pos.x <= bounds.max.x + margin &&
+    pos.y >= bounds.min.y - margin &&
+    pos.y <= bounds.max.y + margin &&
+    pos.z >= bounds.min.z - margin &&
+    pos.z <= bounds.max.z + margin
+  );
+}
+
 export interface BlueprintSiteSandboxInit {
   readonly bot: McBotLike | null | undefined;
   readonly anchor: BlockPos;
@@ -326,6 +507,8 @@ export interface BlueprintSiteSandboxInit {
   readonly existingSpec?: BlueprintSpec | null;
   readonly ownBlueprints?: readonly BlueprintSpec[];
   readonly currentBlueprintId?: string;
+  readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+  readonly knownFacilities?: readonly BlueprintKnownFacilityRef[];
   readonly isSelfPlaced?: (pos: BlockPos, blockName?: string | null) => boolean;
   readonly isProtectedPlayerBlock?: (pos: BlockPos, blockName: string) => boolean;
   readonly maxRadius?: number;
@@ -339,6 +522,9 @@ export class BlueprintSiteSandbox {
   readonly waterSurfaceMap = new Map<string, number>();
   readonly riverbedMap = new Map<string, number>();
   readonly neighborBlueprints: readonly SandboxNeighborBlueprint[];
+  readonly externalStructures: readonly SandboxExternalStructure[];
+  readonly noTouchZones: readonly BlueprintNoTouchZone[];
+  readonly knownFacilities: readonly BlueprintKnownFacilityRef[];
   readonly existingSpec: BlueprintSpec | null;
   readonly loadedColumnCount: number;
   readonly unloadedColumnCount: number;
@@ -365,7 +551,9 @@ export class BlueprintSiteSandbox {
 
     const maxRadius = Math.max(12, Math.min(34, Math.floor(init.maxRadius ?? 28)));
     const hintSpan = parseFootprintHalfSpan(init.footprintHint);
-    const baseRadius = Math.max(16, Math.min(maxRadius, hintSpan + 6));
+    const baseRadius = Math.max(22, Math.min(maxRadius, hintSpan + 6));
+
+    this.noTouchZones = normalizeBlueprintNoTouchZones(init.noTouchZones);
 
     let minX = this.anchor.x - baseRadius;
     let maxX = this.anchor.x + baseRadius;
@@ -383,7 +571,20 @@ export class BlueprintSiteSandbox {
       maxY = Math.min(319, Math.max(maxY, this.existingSpec.bounds.max.y + 10));
     }
 
-    // Detect nearby blueprints in the shared world store (within 24 blocks of target footprint)
+    for (const z of this.noTouchZones) {
+      const dist = boxDistance2D(
+        { minX, maxX, minZ, maxZ },
+        { minX: z.min.x, maxX: z.max.x, minZ: z.min.z, maxZ: z.max.z },
+      );
+      if (dist <= 8) {
+        minX = Math.max(this.anchor.x - maxRadius, Math.min(minX, z.min.x - 1));
+        maxX = Math.min(this.anchor.x + maxRadius, Math.max(maxX, z.max.x + 1));
+        minZ = Math.max(this.anchor.z - maxRadius, Math.min(minZ, z.min.z - 1));
+        maxZ = Math.min(this.anchor.z + maxRadius, Math.max(maxZ, z.max.z + 1));
+      }
+    }
+
+    // Detect nearby blueprints in the shared world store (within 32 blocks of target footprint)
     const targetBox = { minX, maxX, minZ, maxZ };
     const otherBps = (init.ownBlueprints ?? []).filter(
       (bp) => bp.id !== init.currentBlueprintId && bp.id !== this.existingSpec?.id,
@@ -400,7 +601,7 @@ export class BlueprintSiteSandbox {
         minZ: bp.bounds.min.z,
         maxZ: bp.bounds.max.z,
       });
-      if (dist <= 24) {
+      if (dist <= 32) {
         const cx = Math.round((bp.bounds.min.x + bp.bounds.max.x) / 2);
         const cy = Math.round((bp.bounds.min.y + bp.bounds.max.y) / 2);
         const cz = Math.round((bp.bounds.min.z + bp.bounds.max.z) / 2);
@@ -515,8 +716,11 @@ export class BlueprintSiteSandbox {
     // Count how many live blocks of each nearby blueprint are present in the sandbox
     this.neighborBlueprints = nearbyRaw.map(({ bp, dist, direction }) => {
       let liveCnt = 0;
+      const matCounts = new Map<string, number>();
       for (const b of bp.blocks) {
         if (this.liveVoxels.has(key3(b.x, b.y, b.z))) liveCnt += 1;
+        const m = normalizeMcBlockName(b.itemName);
+        if (m !== '') matCounts.set(m, (matCounts.get(m) ?? 0) + 1);
       }
       return {
         id: bp.id,
@@ -527,8 +731,164 @@ export class BlueprintSiteSandbox {
         direction,
         blockCount: bp.blocks.length,
         liveBlockCountInSandbox: liveCnt,
+        dominantMaterials: summarizeTopCounts(matCounts, 4),
       };
     });
+
+    // 3D connected-component clustering of non-blueprint man-made structures / player builds in sandbox
+    const candidateKeys = new Set<string>();
+    const leafCache = new Map<string, boolean>();
+    const isTreeTrunk = (v: SandboxLiveVoxel): boolean => {
+      if (!v.name.endsWith('_log') && !v.name.endsWith('_wood')) return false;
+      const colKey = key2(v.x, v.z);
+      const cached = leafCache.get(colKey);
+      if (cached !== undefined) return cached;
+      let hasLeaf = false;
+      for (let yy = v.y; yy <= this.bounds.maxY; yy += 1) {
+        const up = this.liveVoxels.get(key3(v.x, yy, v.z));
+        if (up && (up.name.endsWith('_log') || up.name.endsWith('_wood'))) {
+          if (isNearLeafCanopy(this.liveVoxels, v.x, yy, v.z)) {
+            hasLeaf = true;
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+      if (!hasLeaf) hasLeaf = isNearLeafCanopy(this.liveVoxels, v.x, v.y, v.z);
+      leafCache.set(colKey, hasLeaf);
+      return hasLeaf;
+    };
+
+    for (const [k, v] of this.liveVoxels.entries()) {
+      if (v.category === 'own_structure') continue;
+      if (v.category === 'protected_player_block' || isBuildingSeedBlockName(v.name)) {
+        candidateKeys.add(k);
+      }
+    }
+
+    // Two rounds of 6-neighbor bridging to pull in cobblestone walls and structural log pillars (skipping natural trees)
+    for (let round = 0; round < 2; round += 1) {
+      const additions: string[] = [];
+      for (const ck of candidateKeys) {
+        const cv = this.liveVoxels.get(ck);
+        if (!cv) continue;
+        for (const [dx, dy, dz] of [
+          [1, 0, 0],
+          [-1, 0, 0],
+          [0, 1, 0],
+          [0, -1, 0],
+          [0, 0, 1],
+          [0, 0, -1],
+        ] as const) {
+          const nk = key3(cv.x + dx, cv.y + dy, cv.z + dz);
+          if (candidateKeys.has(nk)) continue;
+          const nv = this.liveVoxels.get(nk);
+          if (!nv || nv.category === 'own_structure') continue;
+          if (!isBuildingSupportBlockName(nv.name)) continue;
+          if ((nv.name.endsWith('_log') || nv.name.endsWith('_wood')) && isTreeTrunk(nv)) continue;
+          additions.push(nk);
+        }
+      }
+      if (additions.length === 0) break;
+      for (const nk of additions) candidateKeys.add(nk);
+    }
+
+    const visited = new Set<string>();
+    const rawClusters: SandboxExternalStructure[] = [];
+    const anchorPt = { minX: this.anchor.x, maxX: this.anchor.x, minZ: this.anchor.z, maxZ: this.anchor.z };
+
+    for (const startKey of candidateKeys) {
+      if (visited.has(startKey)) continue;
+      const startVoxel = this.liveVoxels.get(startKey);
+      if (!startVoxel) continue;
+      const queue: SandboxLiveVoxel[] = [startVoxel];
+      visited.add(startKey);
+
+      let minCX = startVoxel.x;
+      let maxCX = startVoxel.x;
+      let minCY = startVoxel.y;
+      let maxCY = startVoxel.y;
+      let minCZ = startVoxel.z;
+      let maxCZ = startVoxel.z;
+      let blockCount = 0;
+      let protectedBlockCount = 0;
+      const matCounts = new Map<string, number>();
+      const funcCounts = new Map<string, number>();
+
+      for (let qi = 0; qi < queue.length; qi += 1) {
+        const cur = queue[qi]!;
+        blockCount += 1;
+        if (cur.category === 'protected_player_block') protectedBlockCount += 1;
+        matCounts.set(cur.name, (matCounts.get(cur.name) ?? 0) + 1);
+        if (isFunctionalStructureBlock(cur.name)) {
+          funcCounts.set(cur.name, (funcCounts.get(cur.name) ?? 0) + 1);
+        }
+        if (cur.x < minCX) minCX = cur.x;
+        if (cur.x > maxCX) maxCX = cur.x;
+        if (cur.y < minCY) minCY = cur.y;
+        if (cur.y > maxCY) maxCY = cur.y;
+        if (cur.z < minCZ) minCZ = cur.z;
+        if (cur.z > maxCZ) maxCZ = cur.z;
+
+        for (let dx = -1; dx <= 1; dx += 1) {
+          for (let dy = -1; dy <= 1; dy += 1) {
+            for (let dz = -1; dz <= 1; dz += 1) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const nk = key3(cur.x + dx, cur.y + dy, cur.z + dz);
+              if (visited.has(nk) || !candidateKeys.has(nk)) continue;
+              const nv = this.liveVoxels.get(nk);
+              if (!nv) continue;
+              visited.add(nk);
+              queue.push(nv);
+            }
+          }
+        }
+      }
+
+      if (protectedBlockCount < 1 && blockCount < 4) continue;
+      const center: BlockPos = {
+        x: Math.round((minCX + maxCX) / 2),
+        y: Math.round((minCY + maxCY) / 2),
+        z: Math.round((minCZ + maxCZ) / 2),
+      };
+      const dist =
+        Math.round(boxDistance2D(anchorPt, { minX: minCX, maxX: maxCX, minZ: minCZ, maxZ: maxCZ }) * 10) / 10;
+      rawClusters.push({
+        id: `ext_${rawClusters.length + 1}`,
+        label: classifyExternalStructureLabel(matCounts, funcCounts),
+        bounds: {
+          min: { x: minCX, y: minCY, z: minCZ },
+          max: { x: maxCX, y: maxCY, z: maxCZ },
+        },
+        center,
+        blockCount,
+        protectedBlockCount,
+        distanceBlocks: dist,
+        direction: describeDirectionFrom(this.anchor, center),
+        dominantMaterials: summarizeTopCounts(matCounts, 4),
+        functionalBlocks: summarizeTopCounts(funcCounts, 6),
+        isProtected: protectedBlockCount > 0,
+      });
+    }
+
+    rawClusters.sort((a, b) => a.distanceBlocks - b.distanceBlocks || b.blockCount - a.blockCount);
+    this.externalStructures = rawClusters.slice(0, 16).map((c, idx) => ({
+      ...c,
+      id: `ext_${idx + 1}`,
+    }));
+
+    // Deduplicate world_ledger_container refs already enclosed inside neighborBlueprints or externalStructures
+    const filteredFacilities: BlueprintKnownFacilityRef[] = [];
+    for (const f of init.knownFacilities ?? []) {
+      if (f.source === 'world_ledger_container' && f.position) {
+        const coveredByBp = this.neighborBlueprints.some((bp) => posInsideBounds(f.position!, bp.bounds, 0));
+        const coveredByExt = this.externalStructures.some((ext) => posInsideBounds(f.position!, ext.bounds, 0));
+        if (coveredByBp || coveredByExt) continue;
+      }
+      filteredFacilities.push(f);
+    }
+    this.knownFacilities = filteredFacilities;
   }
 
   get draftSpec(): BlueprintSpec | null {
@@ -841,6 +1201,7 @@ export class BlueprintSiteSandbox {
     readonly propsMap: Readonly<Record<string, BlockPropertyMap>>;
     readonly protectedKeys: readonly string[];
     readonly waterSourceKeys: readonly string[];
+    readonly noTouchZones: readonly BlueprintNoTouchZone[];
   } {
     const surfaceYMap: Record<string, number> = {};
     for (const [k, v] of this.surfaceYMap.entries()) surfaceYMap[k] = v;
@@ -897,6 +1258,7 @@ export class BlueprintSiteSandbox {
       propsMap,
       protectedKeys,
       waterSourceKeys,
+      noTouchZones: this.noTouchZones,
     };
   }
 
@@ -941,18 +1303,71 @@ export class BlueprintSiteSandbox {
     return virtualBot as unknown as Bot;
   }
 
-  /** Format a concise prompt summary of neighboring buildings found in the shared world store. */
-  formatNeighborSummary(): string {
-    if (this.neighborBlueprints.length === 0) {
-      return '周边 24 格内未发现其他已留档建筑。';
+  /** Format a complete structured environment context (no-touch zones, blueprints, player builds, known facilities). */
+  formatEnvironmentContext(): string {
+    const sections: string[] = [];
+
+    if (this.noTouchZones.length > 0) {
+      const zLines = this.noTouchZones.map(
+        (z) =>
+          `  - ${z.label || '显式禁动区'}: X=[${z.min.x}..${z.max.x}], Y=[${z.min.y}..${z.max.y}], Z=[${z.min.z}..${z.max.z}]（严禁放置或清除）`,
+      );
+      sections.push(`① 显式禁动区域（共 ${this.noTouchZones.length} 处，唯一硬性不可触碰边界）：`, ...zLines);
     }
-    const lines = this.neighborBlueprints.slice(0, 8).map(
-      (n) =>
-        `  - ${n.id}「${n.label}」(${n.status}，${n.direction}约 ${n.distanceBlocks} 格): 范围 X=[${n.bounds.min.x}..${n.bounds.max.x}], Y=[${n.bounds.min.y}..${n.bounds.max.y}], Z=[${n.bounds.min.z}..${n.bounds.max.z}]（沙盘已载入实景方块 ${n.liveBlockCountInSandbox}/${n.blockCount} 格）`,
-    );
-    return [
-      `周边 24 格内发现 ${this.neighborBlueprints.length} 座已有建筑（其真实方块与地基已自动重建在你的虚拟沙盘中，设计时请兼顾风格协调、通行衔接与安全间距）：`,
-      ...lines,
-    ].join('\n');
+
+    if (this.neighborBlueprints.length > 0) {
+      const lines = this.neighborBlueprints.slice(0, 12).map((n) => {
+        const matSuffix = n.dominantMaterials.length > 0 ? `，主材: ${n.dominantMaterials.join('/')}` : '';
+        return `  - ${n.id}「${n.label}」(${n.status}，${n.direction}约 ${n.distanceBlocks} 格): X=[${n.bounds.min.x}..${n.bounds.max.x}], Y=[${n.bounds.min.y}..${n.bounds.max.y}], Z=[${n.bounds.min.z}..${n.bounds.max.z}]（实景载入 ${n.liveBlockCountInSandbox}/${n.blockCount} 格${matSuffix}）`;
+      });
+      sections.push(
+        `② 周边 32 格内已留档蓝图（共 ${this.neighborBlueprints.length} 座，真实方块已重建在沙盘中，设计时请兼顾风格协调与安全间距）：`,
+        ...lines,
+      );
+    }
+
+    if (this.externalStructures.length > 0) {
+      const extLines = this.externalStructures.map((e) => {
+        const tag = e.isProtected ? '不可动/受保护' : '周边人工物/避让参考';
+        const funcPart = e.functionalBlocks.length > 0 ? `，功能件: ${e.functionalBlocks.join('/')}` : '';
+        const matPart = e.dominantMaterials.length > 0 ? `，主材: ${e.dominantMaterials.join('/')}` : '';
+        return `  - ${e.id}「${e.label}」(${tag}，${e.direction}约 ${e.distanceBlocks} 格，${e.blockCount} 格): X=[${e.bounds.min.x}..${e.bounds.max.x}], Y=[${e.bounds.min.y}..${e.bounds.max.y}], Z=[${e.bounds.min.z}..${e.bounds.max.z}]${funcPart}${matPart}`;
+      });
+      sections.push(
+        `③ 周边实测非蓝图人造物/玩家建筑与设施（共 ${this.externalStructures.length} 处，已按 3D 连通聚类，严禁破坏或重叠）：`,
+        ...extLines,
+      );
+    }
+
+    if (this.knownFacilities.length > 0) {
+      const facLines = this.knownFacilities.slice(0, 20).map((f) => {
+        const loc = f.bounds
+          ? `X=[${f.bounds.min.x}..${f.bounds.max.x}], Y=[${f.bounds.min.y}..${f.bounds.max.y}], Z=[${f.bounds.min.z}..${f.bounds.max.z}]`
+          : f.position
+            ? `(${f.position.x},${f.position.y},${f.position.z})`
+            : '';
+        const distPart =
+          f.direction || f.distanceBlocks !== undefined
+            ? `，${f.direction ?? ''}${f.distanceBlocks !== undefined ? `约 ${f.distanceBlocks} 格` : ''}`
+            : '';
+        const detailPart = f.detail ? ` — ${f.detail}` : '';
+        const protTag = f.isProtected ? '受保护' : '环境参考';
+        return `  - [${f.source}/${protTag}] ${f.label}${loc ? ` ${loc}` : ''}${distPart}${detailPart}`;
+      });
+      sections.push(
+        `④ 已知工坊/庇护所/远距建筑与世界备忘（共 ${this.knownFacilities.length} 条，含地下或沙盘外设施）：`,
+        ...facLines,
+      );
+    }
+
+    if (sections.length === 0) {
+      return '周边未发现已有建筑、人造设施或禁动区域。';
+    }
+    return sections.join('\n');
+  }
+
+  /** Format a concise prompt summary of neighboring buildings, external structures, facilities & no-touch zones. */
+  formatNeighborSummary(): string {
+    return this.formatEnvironmentContext();
   }
 }

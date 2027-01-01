@@ -128,7 +128,10 @@ import {
   isBuildingSeedBlockName,
   isBuildingSupportBlockName,
 } from '../perception/building-blocks.js';
-import { type VisibleBuildingsSnapshot } from '../perception/visible-buildings.js';
+import {
+  detectVisibleBuildings,
+  type VisibleBuildingsSnapshot,
+} from '../perception/visible-buildings.js';
 import {
   computeWorldFingerprint,
   isRecognizedWorkshopUtilityBlock,
@@ -406,17 +409,20 @@ import {
   isArtificialPlayerEditBlock,
   isBlueprintNewerThan,
   matchesBlueprintBlock,
+  normalizeBlueprintNoTouchZones,
   parseBlueprintCreatedMs,
   verifyBlueprintIntegrity,
   type BlueprintBlockSpec,
   type BlueprintInteriorInspectReport,
   type BlueprintMaterialMatchOptions,
+  type BlueprintNoTouchZone,
   type BlueprintPlayerTouchRecord,
   type BlueprintSpec,
   type BlueprintStatus,
   type BlueprintVerifyOwnershipOptions,
   type BlueprintVerifyReport,
 } from './blueprint-store.js';
+import type { BlueprintKnownFacilityRef } from './blueprint-sandbox.js';
 import type {
   BlueprintCancelResult,
   BlueprintDesignRequestInput,
@@ -8009,8 +8015,99 @@ export class CharacterRuntime {
         typeof args['footprintHint'] === 'string' && args['footprintHint'].trim() !== ''
           ? args['footprintHint'].trim()
           : undefined;
+      const explicitNoTouchZones = normalizeBlueprintNoTouchZones(args['noTouchZones']);
 
       await this.#ensureSelfPlacedAndBlueprintsSynced(worldKey).catch(() => {});
+
+      const ledger = await this.#ensureWorldLedgerLoaded().catch(() => this.#getOrRefreshWorldLedger());
+      const mergedNoTouchZones: BlueprintNoTouchZone[] = [...explicitNoTouchZones];
+      const seenZoneKeys = new Set(
+        mergedNoTouchZones.map((z) => `${z.min.x},${z.min.y},${z.min.z}:${z.max.x},${z.max.y},${z.max.z}:${z.label ?? ''}`),
+      );
+      for (const pz of this.#supervisor.protectedZones.listZones()) {
+        const cx = (pz.min.x + pz.max.x) / 2;
+        const cz = (pz.min.z + pz.max.z) / 2;
+        if (Math.hypot(cx - anchor.x, cz - anchor.z) > 64) continue;
+        const zone: BlueprintNoTouchZone = {
+          ...(pz.label ? { label: pz.label } : {}),
+          min: pz.min,
+          max: pz.max,
+        };
+        const zk = `${zone.min.x},${zone.min.y},${zone.min.z}:${zone.max.x},${zone.max.y},${zone.max.z}:${zone.label ?? ''}`;
+        if (seenZoneKeys.has(zk)) continue;
+        seenZoneKeys.add(zk);
+        mergedNoTouchZones.push(zone);
+      }
+
+      const knownFacilities: BlueprintKnownFacilityRef[] = this.#collectKnownFacilitiesSync(
+        anchor,
+        ledger,
+      );
+
+      if (bot !== null) {
+        try {
+          const vb = detectVisibleBuildings(bot, anchor, {
+            radius: 48,
+            dimension: this.#currentDimension(),
+            isSelfPlacedBlock: (p, n) =>
+              this.#supervisor.isOwnDismantlableBlock(p, n) ||
+              this.#blueprintCoBuild?.isTeamPlacedBlock(worldKey, p, n) === true,
+          });
+          for (const b of vb.buildings) {
+            if (b.isSelfBuilt || b.distance > 48) continue;
+            knownFacilities.push({
+              source: 'visible_building',
+              id: b.id,
+              label: b.styleLabelCn,
+              kind: 'visible_building',
+              bounds: {
+                min: { x: b.bounds.minX, y: b.bounds.minY, z: b.bounds.minZ },
+                max: { x: b.bounds.maxX, y: b.bounds.maxY, z: b.bounds.maxZ },
+              },
+              position: b.anchorPos,
+              distanceBlocks: Math.round(b.distance * 10) / 10,
+              direction: b.directionCn,
+              isProtected: true,
+            });
+          }
+        } catch {
+          // 忽略极简测试 bot 缺少区块调色板时的可见建筑扫描异常
+        }
+      }
+
+      if (this.#worldNotesBridge !== null) {
+        try {
+          const notes = await this.#worldNotesBridge.query({ limit: 40 });
+          const internalPrefixes = [
+            'bases/',
+            'containers/',
+            'furnaces/',
+            'regions/',
+            'shelters/',
+            'passages/',
+          ];
+          const facilityNoteRe =
+            /\d+\s*[,，\s]\s*-?\d+|刷铁|炼药锅|建筑|房|棚|桥|塔|田|围栏|箱|炉|不要拆|别拆|禁动|保护|地下|基地|工坊|庇护|码头|仓库|村/;
+          const candidateNotes = notes
+            .filter((n) => !internalPrefixes.some((p) => n.key.startsWith(p)))
+            .filter((n) => n.pinned === true || facilityNoteRe.test(`${n.key} ${n.value}`))
+            .sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true))
+            .slice(0, 8);
+          for (const note of candidateNotes) {
+            const cleanVal = note.value.replace(/\s+/g, ' ').trim();
+            knownFacilities.push({
+              source: 'world_note',
+              id: note.key,
+              label: note.key,
+              kind: note.pinned ? 'pinned_note' : 'world_note',
+              detail: cleanVal.length > 160 ? `${cleanVal.slice(0, 159)}…` : cleanVal,
+              isProtected: /不要拆|别拆|禁动|保护|刷铁|炼药锅/.test(`${note.key} ${cleanVal}`),
+            });
+          }
+        } catch {
+          // 世界备忘读取失败不影响正常起草
+        }
+      }
 
       const rawScope = typeof args['scope'] === 'string' ? args['scope'].trim().toLowerCase() : '';
       const scope: 'patch' | 'renovate' | undefined =
@@ -8061,6 +8158,8 @@ export class CharacterRuntime {
         ...(label !== undefined ? { label } : {}),
         anchor,
         ...(footprintHint !== undefined ? { footprintHint } : {}),
+        ...(mergedNoTouchZones.length > 0 ? { noTouchZones: mergedNoTouchZones } : {}),
+        ...(knownFacilities.length > 0 ? { knownFacilities } : {}),
         terrainSummary,
         prompt,
         ...(args['strictMaterials'] === true ? { strictMaterials: true } : {}),
@@ -25209,6 +25308,79 @@ export class CharacterRuntime {
     await savePromise;
   }
 
+  #collectKnownFacilitiesSync(
+    anchor: BlockPos,
+    ledger: WorldLedger | null,
+  ): BlueprintKnownFacilityRef[] {
+    const out: BlueprintKnownFacilityRef[] = [];
+    if (!ledger) return out;
+    const formatDir = (to: BlockPos): string => {
+      const dx = to.x - anchor.x;
+      const dz = to.z - anchor.z;
+      const ns = dz < -2 ? '北' : dz > 2 ? '南' : '';
+      const ew = dx > 2 ? '东' : dx < -2 ? '西' : '';
+      return ns === '' && ew === '' ? '原地/附近' : `${ew}${ns}侧`;
+    };
+
+    for (const base of ledger.listCachedBasesSync()) {
+      const dist = Math.hypot(base.center.x - anchor.x, base.center.z - anchor.z);
+      if (dist > 64) continue;
+      const kindCounts = new Map<string, number>();
+      for (const u of base.utilities) {
+        kindCounts.set(u.kind, (kindCounts.get(u.kind) ?? 0) + 1);
+      }
+      const utilSummary = [...kindCounts.entries()].map(([k, v]) => `${k}×${v}`).join('/');
+      out.push({
+        source: 'world_ledger_base',
+        id: base.key,
+        label: base.baseName || '基地工坊',
+        kind: 'base_workshop',
+        position: base.center,
+        distanceBlocks: Math.round(dist * 10) / 10,
+        direction: formatDir(base.center),
+        ...(utilSummary ? { detail: `设施: ${utilSummary}` } : {}),
+        isProtected: true,
+      });
+    }
+
+    for (const sh of ledger.listCachedSheltersSync()) {
+      const dist = Math.hypot(sh.pos.x - anchor.x, sh.pos.z - anchor.z);
+      if (dist > 64) continue;
+      out.push({
+        source: 'world_ledger_shelter',
+        id: sh.key,
+        label: sh.kind === 'home' ? '家/主庇护所' : '临时庇护所',
+        kind: sh.kind,
+        position: sh.pos,
+        distanceBlocks: Math.round(dist * 10) / 10,
+        direction: formatDir(sh.pos),
+        ...(sh.summary ? { detail: sh.summary } : {}),
+        isProtected: sh.kind === 'home' || sh.pinned,
+      });
+    }
+
+    for (const c of ledger.listCachedContainerSnapshotsSync()) {
+      const dist = Math.hypot(c.pos.x - anchor.x, c.pos.z - anchor.z);
+      if (dist > 40) continue;
+      const itemSummary = c.items
+        .slice(0, 4)
+        .map((it) => `${it.itemName}×${it.count}`)
+        .join('/');
+      out.push({
+        source: 'world_ledger_container',
+        id: c.key,
+        label: c.containerType || 'chest',
+        kind: c.containerType || 'chest',
+        position: c.pos,
+        distanceBlocks: Math.round(dist * 10) / 10,
+        direction: formatDir(c.pos),
+        ...(itemSummary ? { detail: `内含: ${itemSummary}` } : {}),
+        isProtected: true,
+      });
+    }
+    return out;
+  }
+
   /** 为蓝图规划后台提供实景运行时上下文。 */
   getBlueprintRuntimeContext(): {
     readonly bot: McBotLike | null;
@@ -25218,6 +25390,8 @@ export class CharacterRuntime {
     readonly ownBlueprints: readonly BlueprintSpec[];
     readonly isSelfPlaced: (pos: BlockPos, blockName?: string | null) => boolean;
     readonly isProtectedPlayerBlock: (pos: BlockPos, blockName: string) => boolean;
+    readonly protectedZones: readonly BlueprintNoTouchZone[];
+    readonly knownFacilities: readonly BlueprintKnownFacilityRef[];
     readonly isPlayerTouched: (pos: BlockPos) => BlueprintPlayerTouchRecord | null;
   } {
     const bot =
@@ -25226,20 +25400,102 @@ export class CharacterRuntime {
     const worldKey = this.#currentWorldKey();
     const selfPos = this.#selfPosition();
     const inventoryCounts = this.#liveInventoryCounts(bot);
+    const classifier = this.#supervisor.buildingClassifier;
+    const isSelfOrTeam = (pos: BlockPos, blockName?: string | null): boolean =>
+      this.#supervisor.isOwnDismantlableBlock(pos, blockName) ||
+      this.#blueprintCoBuild?.isTeamPlacedBlock(worldKey, pos, blockName) === true;
+
+    const readBlockNameSafe = (p: BlockPos): string | null => {
+      if (bot === null || typeof bot.blockAt !== 'function') return null;
+      try {
+        const blk = bot.blockAt(toVec3(bot, p));
+        return blk ? normalizeMcBlockName(blk.name) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const isNaturalTreeLog = (pos: BlockPos): boolean => {
+      for (let dy = 1; dy <= 5; dy += 1) {
+        const up = readBlockNameSafe({ x: pos.x, y: pos.y + dy, z: pos.z });
+        if (up && up.endsWith('_leaves')) return true;
+        if (dy <= 4) {
+          for (const [dx, dz] of [
+            [1, 0],
+            [-1, 0],
+            [0, 1],
+            [0, -1],
+          ] as const) {
+            const adj = readBlockNameSafe({ x: pos.x + dx, y: pos.y + dy, z: pos.z + dz });
+            if (adj && adj.endsWith('_leaves')) return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const protectedZones: BlueprintNoTouchZone[] = this.#supervisor.protectedZones
+      .listZones()
+      .map((pz) => ({
+        ...(pz.label ? { label: pz.label } : {}),
+        min: pz.min,
+        max: pz.max,
+      }));
+    const anchorRef = selfPos ?? { x: 0, y: 64, z: 0 };
+    const knownFacilities = selfPos
+      ? this.#collectKnownFacilitiesSync(anchorRef, this.#getOrRefreshWorldLedger())
+      : [];
+
     return {
       bot,
       worldKey,
       selfPos,
       inventoryCounts,
       ownBlueprints: this.#cachedOwnBlueprints,
-      isSelfPlaced: (pos, blockName) =>
-        this.#supervisor.isOwnDismantlableBlock(pos, blockName) ||
-        this.#blueprintCoBuild?.isTeamPlacedBlock(worldKey, pos, blockName) === true,
-      isProtectedPlayerBlock: (pos, blockName) =>
-        !this.#supervisor.isOwnDismantlableBlock(pos, blockName) &&
-        this.#blueprintCoBuild?.isTeamPlacedBlock(worldKey, pos, blockName) !== true &&
-        (isProtectedPlayerStructureName(blockName) ||
-          this.#supervisor.protectedZones.findZoneContaining(pos) !== null),
+      isSelfPlaced: isSelfOrTeam,
+      isProtectedPlayerBlock: (pos, blockName) => {
+        if (isSelfOrTeam(pos, blockName)) return false;
+        if (this.#supervisor.protectedZones.findZoneContaining(pos) !== null) return true;
+        const norm = normalizeMcBlockName(blockName);
+        if (norm === '') return false;
+        if (classifier.isFunctionalAnchor(norm) || classifier.isArtificialMaterial(norm)) {
+          return true;
+        }
+        if (classifier.isAmbiguousMaterial(norm) && bot !== null) {
+          const isLog = norm.endsWith('_log') || norm.endsWith('_wood');
+          if (isLog && isNaturalTreeLog(pos)) return false;
+          const offsets: readonly (readonly [number, number, number])[] = isLog
+            ? [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+                [0, 2, 0],
+                [0, -2, 0],
+              ]
+            : [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+              ];
+          for (const [dx, dy, dz] of offsets) {
+            const np: BlockPos = { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz };
+            const nName = readBlockNameSafe(np);
+            if (!nName || isSelfOrTeam(np, nName)) continue;
+            if (classifier.isFunctionalAnchor(nName) || classifier.isArtificialMaterial(nName)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      },
+      protectedZones,
+      knownFacilities,
       isPlayerTouched: (pos) =>
         this.#playerTouchedBlueprintCoords.get(`${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`) ?? null,
     };

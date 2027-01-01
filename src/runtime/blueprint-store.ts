@@ -117,11 +117,118 @@ export interface BlueprintAirSpec {
   readonly reason: BlueprintAirReason;
 }
 
+export interface BlueprintNoTouchZone {
+  readonly label?: string;
+  readonly min: BlockPos;
+  readonly max: BlockPos;
+}
+
+function parseFiniteIntCoord(raw: unknown): BlockPos | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const x = Number(o['x']);
+  const y = Number(o['y']);
+  const z = Number(o['z']);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+
+/**
+ * 规范化显式禁动区输入（支持 `{ label?, min, max }`、`{ label?, center, radius?, yMin?, yMax? }`
+ * 与 `{ label?, x, y, z, radius? }` 三种写法），自动按 `min <= max` 整理整数包围盒。
+ */
+export function normalizeBlueprintNoTouchZones(raw: unknown, maxZones = 24): BlueprintNoTouchZone[] {
+  if (!Array.isArray(raw)) return [];
+  const cap = Math.max(0, Math.floor(maxZones));
+  const out: BlueprintNoTouchZone[] = [];
+  for (const item of raw) {
+    if (out.length >= cap) break;
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const rawLabel = typeof o['label'] === 'string' ? o['label'].trim() : '';
+    const label = rawLabel.length > 0 ? rawLabel.slice(0, 80) : undefined;
+
+    let min: BlockPos | null = null;
+    let max: BlockPos | null = null;
+
+    const minPt = parseFiniteIntCoord(o['min']);
+    const maxPt = parseFiniteIntCoord(o['max']);
+    if (minPt !== null && maxPt !== null) {
+      min = {
+        x: Math.min(minPt.x, maxPt.x),
+        y: Math.min(minPt.y, maxPt.y),
+        z: Math.min(minPt.z, maxPt.z),
+      };
+      max = {
+        x: Math.max(minPt.x, maxPt.x),
+        y: Math.max(minPt.y, maxPt.y),
+        z: Math.max(minPt.z, maxPt.z),
+      };
+    } else {
+      const center = parseFiniteIntCoord(o['center']) ?? parseFiniteIntCoord(o);
+      if (center !== null) {
+        const rawR = o['radius'];
+        const r =
+          typeof rawR === 'number' && Number.isFinite(rawR)
+            ? Math.max(0, Math.min(32, Math.floor(rawR)))
+            : 1;
+        const rawYMin = Number(o['yMin']);
+        const rawYMax = Number(o['yMax']);
+        const yMin = Number.isFinite(rawYMin) ? Math.floor(rawYMin) : center.y - r;
+        const yMax = Number.isFinite(rawYMax) ? Math.floor(rawYMax) : center.y + r;
+        min = {
+          x: center.x - r,
+          y: Math.min(yMin, yMax),
+          z: center.z - r,
+        };
+        max = {
+          x: center.x + r,
+          y: Math.max(yMin, yMax),
+          z: center.z + r,
+        };
+      }
+    }
+
+    if (min === null || max === null) continue;
+    out.push({
+      ...(label !== undefined ? { label } : {}),
+      min,
+      max,
+    });
+  }
+  return out;
+}
+
+/** 判断整数方块坐标是否落入任一显式禁动区。 */
+export function findMatchingNoTouchZone(
+  pos: BlockPos,
+  zones: readonly BlueprintNoTouchZone[] | undefined,
+): BlueprintNoTouchZone | null {
+  if (!zones || zones.length === 0) return null;
+  const x = Math.floor(pos.x);
+  const y = Math.floor(pos.y);
+  const z = Math.floor(pos.z);
+  for (const zone of zones) {
+    if (
+      x >= zone.min.x &&
+      x <= zone.max.x &&
+      y >= zone.min.y &&
+      y <= zone.max.y &&
+      z >= zone.min.z &&
+      z <= zone.max.z
+    ) {
+      return zone;
+    }
+  }
+  return null;
+}
+
 export interface BlueprintDesignBrief {
   readonly prompt: string;
   readonly terrainSummary?: string;
   readonly anchor?: BlockPos;
   readonly footprintHint?: string;
+  readonly noTouchZones?: readonly BlueprintNoTouchZone[];
   readonly revisionHistory?: readonly string[];
 }
 
@@ -346,6 +453,7 @@ export interface ValidateBlueprintDraftInput {
   readonly bot?: McBotLike | null;
   readonly inventoryCounts?: ReadonlyMap<string, number>;
   readonly isProtectedBlock?: (pos: BlockPos, actualName: string) => boolean;
+  readonly noTouchZones?: readonly BlueprintNoTouchZone[];
   readonly designBrief?: BlueprintDesignBrief;
   readonly architectNotes?: string;
   readonly generatorCode?: string;
@@ -1689,6 +1797,41 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
     if (protectedHits.length > 0) {
       errors.push(
         `蓝图命中了不可破坏的玩家受保护建筑/容器 (${protectedHits.slice(0, 6).join(', ')})${protectedHits.length > 6 ? ` 等共 ${protectedHits.length} 处` : ''}，请避让这些坐标`,
+      );
+    }
+  }
+
+  // 2b. Explicit noTouchZones hard collision check (independent of live bot/loading state)
+  if (input.noTouchZones && input.noTouchZones.length > 0) {
+    const noTouchHits: string[] = [];
+    const seenHit = new Set<string>();
+    const checkNoTouch = (p: BlockPos): void => {
+      const hit = findMatchingNoTouchZone(p, input.noTouchZones);
+      if (hit === null) return;
+      const k = `${p.x},${p.y},${p.z}`;
+      if (seenHit.has(k)) return;
+      seenHit.add(k);
+      noTouchHits.push(`(${p.x},${p.y},${p.z} -> ${hit.label || '禁动区'})`);
+    };
+    for (const b of dedupedRaw) {
+      checkNoTouch(b);
+      if (b.role === 'door') {
+        checkNoTouch({ x: b.x, y: b.y + 1, z: b.z });
+      }
+      if (
+        isBedBlock(b.itemName) &&
+        (b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west')
+      ) {
+        const [dx, dz] = DIR_VECS[b.facing];
+        checkNoTouch({ x: b.x + dx, y: b.y, z: b.z + dz });
+      }
+    }
+    for (const a of parsedAir) {
+      checkNoTouch(a);
+    }
+    if (noTouchHits.length > 0) {
+      errors.push(
+        `蓝图命中了显式禁动区域 (${noTouchHits.slice(0, 6).join(', ')})${noTouchHits.length > 6 ? ` 等共 ${noTouchHits.length} 处` : ''}，请避让这些坐标`,
       );
     }
   }
