@@ -1460,7 +1460,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
         },
         strictMaterials: {
           type: 'boolean',
-          description: '禁止同类木石互代（默认 false）',
+          description: '严格精准还原蓝图指定材质（默认 true，不拿圆石/杂木/普通玻璃平替；仅明确允许同系替代时传 false）',
         },
         includeBlocks: {
           type: 'boolean',

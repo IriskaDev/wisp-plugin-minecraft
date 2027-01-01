@@ -8162,7 +8162,7 @@ export class CharacterRuntime {
         ...(knownFacilities.length > 0 ? { knownFacilities } : {}),
         terrainSummary,
         prompt,
-        ...(args['strictMaterials'] === true ? { strictMaterials: true } : {}),
+        strictMaterials: args['strictMaterials'] !== false,
         ...(existingSpec ? { existingSpec } : {}),
         ...(preserveBlocks !== undefined ? { preserveBlocks } : {}),
       });
@@ -25621,7 +25621,7 @@ export class CharacterRuntime {
           : []),
         `- 下一步: ${
           hasShortfall
-            ? `可先备齐缺口材料（或允许部分建造），再调用 mc_run_behavior({ name: "build_blueprint", params: { id: "${result.id}" } }) 施工`
+            ? `蓝图施工默认严格精准用料（不会拿圆石/杂木/普通玻璃平替）。缺料（含珍稀材料）请先翻家里箱存（store_or_fetch_chest / mc_inventory({ includeLedger: true })）；不确定怎么获取就调 play_consult_playbook(query="...") 查实时百科，主动通过合成、烧炼、切石、深层下矿、划船远航找新群系、村民/流浪商人交易甚至凑黑曜石进下界自己获取（长线可记到 play_world_board 分步或与同伴分工）。实在难搞的材料可以向主人求助，但即使求助也不要放弃自己继续尝试与探索；手头已齐的部分可先调 mc_run_behavior({ name: "build_blueprint", params: { id: "${result.id}" } }) 分段施工`
             : `请立即调用 mc_run_behavior({ name: "build_blueprint", params: { id: "${result.id}" } }) 按蓝图施工`
         }`,
       ];

@@ -940,6 +940,80 @@ function extractWoodSpecies(rawName: string): string | null {
   return null;
 }
 
+function extractStoneFamily(rawName: string): string {
+  const n = normalizeMcBlockName(rawName);
+  if (n === '') return '';
+  if (n.includes('deepslate')) return 'deepslate';
+  if (n.includes('blackstone')) return 'blackstone';
+  if (n.includes('red_sandstone')) return 'red_sandstone';
+  if (n.includes('sandstone')) return 'sandstone';
+  if (n.includes('nether_brick')) return 'nether_brick';
+  if (n.includes('mud_brick')) return 'mud_brick';
+  if (n.includes('prismarine')) return 'prismarine';
+  if (n.includes('quartz')) return 'quartz';
+  if (n.includes('copper')) return 'copper';
+  if (n.includes('purpur')) return 'purpur';
+  if (n.includes('tuff')) return 'tuff';
+  if (n === 'netherrack') return 'netherrack';
+  if (n === 'bricks' || n === 'brick_stairs' || n === 'brick_slab' || n === 'brick_wall') return 'brick';
+  if (n.includes('granite')) return 'granite';
+  if (n.includes('diorite')) return 'diorite';
+  if (n.includes('andesite')) return 'andesite';
+  if (
+    n === 'cobblestone' ||
+    n === 'cobblestone_stairs' ||
+    n === 'cobblestone_slab' ||
+    n === 'stone' ||
+    n === 'stone_stairs' ||
+    n === 'stone_slab' ||
+    n === 'stone_bricks' ||
+    n === 'stone_brick_stairs' ||
+    n === 'stone_brick_slab' ||
+    n === 'smooth_stone' ||
+    n === 'smooth_stone_slab' ||
+    n === 'mossy_cobblestone' ||
+    n === 'mossy_cobblestone_stairs' ||
+    n === 'mossy_cobblestone_slab' ||
+    n === 'mossy_stone_bricks' ||
+    n === 'mossy_stone_brick_stairs' ||
+    n === 'mossy_stone_brick_slab' ||
+    n === 'cracked_stone_bricks' ||
+    n === 'chiseled_stone_bricks'
+  ) {
+    return 'cobble_stone';
+  }
+  return n;
+}
+
+function sameStoneFamily(actualRaw: string, expectedRaw: string): boolean {
+  const actual = normalizeMcBlockName(actualRaw);
+  const expected = normalizeMcBlockName(expectedRaw);
+  if (actual === expected) return true;
+  if (actual === '' || expected === '') return false;
+  return extractStoneFamily(actual) === extractStoneFamily(expected);
+}
+
+function glassVariantKey(rawName: string): string {
+  const n = normalizeMcBlockName(rawName);
+  if (n === 'glass' || n === 'glass_pane') return 'plain';
+  if (n === 'tinted_glass') return 'tinted';
+  if (n.endsWith('_stained_glass_pane')) {
+    return `stained:${n.slice(0, -'_stained_glass_pane'.length)}`;
+  }
+  if (n.endsWith('_stained_glass')) {
+    return `stained:${n.slice(0, -'_stained_glass'.length)}`;
+  }
+  return n;
+}
+
+function sameGlassVariant(actualRaw: string, expectedRaw: string): boolean {
+  const actual = normalizeMcBlockName(actualRaw);
+  const expected = normalizeMcBlockName(expectedRaw);
+  if (actual === expected) return true;
+  if (actual === '' || expected === '') return false;
+  return glassVariantKey(actual) === glassVariantKey(expected);
+}
+
 function sameWoodTone(actualRaw: string, expectedRaw: string): boolean {
   const actual = normalizeMcBlockName(actualRaw);
   const expected = normalizeMcBlockName(expectedRaw);
@@ -1034,6 +1108,7 @@ function isSlabOrStairsOrNonFullWall(name: string): boolean {
 function inferAcceptGroup(itemName: string, role: BlueprintBlockRole, strictMaterials: boolean): BlueprintAcceptGroup {
   if (role === 'water' || isWaterBlock(itemName)) return 'water';
   if (role === 'farmland' || itemName === 'farmland') return 'farmland';
+  if (strictMaterials) return 'exact';
   if (role === 'fence_gate' || isFenceGateBlock(itemName)) return 'fence_gate';
   if (role === 'fence' || isFenceBlock(itemName)) return 'fence';
   if (role === 'door' || isDoorBlockName(itemName)) return 'door';
@@ -1042,14 +1117,15 @@ function inferAcceptGroup(itemName: string, role: BlueprintBlockRole, strictMate
   if (isBedBlock(itemName)) return 'bed';
   // 功能方块必须先于 foundation/floor/wall/roof 判定，确保不被宽泛分组吞并
   if (UTILITY_EXACT_BLOCKS.has(itemName)) return 'exact';
-  if (isGlassLike(itemName)) return strictMaterials ? 'exact' : 'glass';
-  if (strictMaterials) return 'exact';
+  if (isGlassLike(itemName)) return 'glass';
   if (itemName.endsWith('_stairs')) return isWoodStairs(itemName) ? 'wood_stairs' : 'stone_stairs';
   if (itemName.endsWith('_slab')) return isWoodSlab(itemName) ? 'wood_slab' : 'stone_slab';
   if (isLogBlock(itemName)) return 'log';
   if (itemName.endsWith('_planks')) return 'planks';
   if (STONE_LIKE_BLOCKS.has(itemName)) return 'stone_like';
-  if (role === 'foundation' || role === 'floor') return 'any_solid';
+  if ((role === 'foundation' || role === 'floor') && isDirtSubstitutionBlock(itemName)) {
+    return 'any_solid';
+  }
   return 'exact';
 }
 
@@ -1106,7 +1182,11 @@ export function matchesBlueprintBlock(
 
   switch (group) {
     case 'exact':
-      return actual === expected;
+      return (
+        actual === expected ||
+        (expected === 'torch' && actual === 'wall_torch') ||
+        (expected === 'soul_torch' && actual === 'soul_wall_torch')
+      );
     case 'door':
       return isDoorBlockName(actual);
     case 'fence_gate':
@@ -1123,28 +1203,28 @@ export function matchesBlueprintBlock(
         (actual.endsWith('_planks') && (allowAnyWoodTone || sameWoodTone(actual, expected)))
       );
     case 'stone_like':
-      return actual === expected || STONE_LIKE_BLOCKS.has(actual);
+      return actual === expected || (STONE_LIKE_BLOCKS.has(actual) && sameStoneFamily(actual, expected));
     case 'wood_stairs':
       return (
         actual === expected ||
         (isWoodStairs(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
       );
     case 'stone_stairs':
-      return actual === expected || isStoneStairs(actual);
+      return actual === expected || (isStoneStairs(actual) && sameStoneFamily(actual, expected));
     case 'wood_slab':
       return (
         actual === expected ||
         (isWoodSlab(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
       );
     case 'stone_slab':
-      return actual === expected || isStoneSlab(actual);
+      return actual === expected || (isStoneSlab(actual) && sameStoneFamily(actual, expected));
     case 'log':
       return (
         actual === expected ||
         (isLogBlock(actual) && (allowAnyWoodTone || sameWoodTone(actual, expected)))
       );
     case 'glass':
-      return actual === expected || isGlassLike(actual);
+      return actual === expected || (isGlassLike(actual) && sameGlassVariant(actual, expected));
     case 'any_solid':
       if (
         isDoorBlockName(actual) ||
@@ -1253,25 +1333,25 @@ function computeMaterialSummary(
         (n) => n.endsWith('_planks') && (allowAnyWoodTone || sameWoodTone(n, item)),
       );
     } else if (grp === 'stone_like') {
-      satisfied = consumePredicate((n) => STONE_LIKE_BLOCKS.has(n));
+      satisfied = consumePredicate((n) => STONE_LIKE_BLOCKS.has(n) && sameStoneFamily(n, item));
     } else if (grp === 'wood_stairs') {
       satisfied = consumePredicate(
         (n) => isWoodStairs(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
       );
     } else if (grp === 'stone_stairs') {
-      satisfied = consumePredicate((n) => isStoneStairs(n));
+      satisfied = consumePredicate((n) => isStoneStairs(n) && sameStoneFamily(n, item));
     } else if (grp === 'wood_slab') {
       satisfied = consumePredicate(
         (n) => isWoodSlab(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
       );
     } else if (grp === 'stone_slab') {
-      satisfied = consumePredicate((n) => isStoneSlab(n));
+      satisfied = consumePredicate((n) => isStoneSlab(n) && sameStoneFamily(n, item));
     } else if (grp === 'log') {
       satisfied = consumePredicate(
         (n) => isLogBlock(n) && (allowAnyWoodTone || sameWoodTone(n, item)),
       );
     } else if (grp === 'glass') {
-      satisfied = consumePredicate((n) => isGlassLike(n));
+      satisfied = consumePredicate((n) => isGlassLike(n) && sameGlassVariant(n, item));
     } else if (grp === 'any_solid') {
       const allowDirt = b.role === 'foundation' || isDirtSubstitutionBlock(item);
       satisfied = consumePredicate(

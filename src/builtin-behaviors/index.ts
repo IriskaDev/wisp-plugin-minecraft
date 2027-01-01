@@ -1279,8 +1279,8 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       allowSubstituteMaterials: {
         type: 'boolean',
-        default: true,
-        description: '主材不足时是否允许同类建材替代，如其他木板或石料（默认 true）',
+        default: false,
+        description: '主材不足时是否允许同系同类建材替代（默认 false，严格按蓝图精准用料；仅显式传 true 时允许同色系/同石系替代）',
       },
       allowAnyWoodTone: {
         type: 'boolean',

@@ -23,7 +23,8 @@ import {
   runBlueprintDraftJs,
   validateBlueprintDraft,
 } from '../dist/index.js';
-import { normalizeBlueprintNoTouchZones } from '../dist/runtime/blueprint-store.js';
+import { normalizeBlueprintNoTouchZones, matchesBlueprintBlock, verifyBlueprintIntegrity } from '../dist/runtime/blueprint-store.js';
+import { run as runBuildBlueprintBehavior } from '../dist/builtin-behaviors/build_blueprint.js';
 import {
   McAssetCatalog,
   McBlockModelResolver,
@@ -1172,6 +1173,253 @@ await test('10. noTouchZones hard-blocks drafts/reservedAir/door/bed, exposes in
   assert.equal(bpTool.parameters.properties.footprintHint, undefined, 'mc_blueprint should remove footprintHint');
   assert.equal(bpTool.description.includes('小脑'), false);
   assert.equal(bpTool.parameters.properties.prompt.description.includes('小脑'), false);
+});
+
+// ---------------------------------------------------------------------------
+// Test 11: Exact blueprint materials by default + stone family / glass variant isolation
+// ---------------------------------------------------------------------------
+await test('11. Blueprint defaults to strict exact materials, isolates stone/glass families, and auto-crafts exact stairs', async () => {
+  // 1) mc_blueprint_draft defaults to strictMaterials: true -> acceptGroup = exact (except water/farmland)
+  const map = new Map();
+  for (let z = -6; z <= 6; z += 1) {
+    for (let x = -6; x <= 6; x += 1) {
+      map.set(`${x},63,${z}`, { name: 'grass_block' });
+    }
+  }
+  const bot = createGridBot(map);
+  const toolsByName = new Map();
+  let committedSpec = null;
+  let finishedResolve;
+  const finishedPromise = new Promise((r) => { finishedResolve = r; });
+
+  const mockCtx = {
+    kernel: { gate: { running: true } },
+    prompts: { section: () => () => {} },
+    entities: {
+      onAttach: () => () => {},
+      get: (eid) => ({
+        entityId: eid,
+        loops: {
+          runOnce: async (_spec, trigger) => {
+            const exec = { entityId: eid, trigger };
+            const draftRes = await toolsByName.get('mc_blueprint_draft').execute(
+              {
+                code: `
+                  function generate() {
+                    return {
+                      blocks: [
+                        { x: 0, y: 64, z: 0, role: 'foundation', itemName: 'deepslate_bricks' },
+                        { x: 1, y: 64, z: 0, role: 'wall', itemName: 'spruce_planks' },
+                        { x: 2, y: 64, z: 0, role: 'window', itemName: 'blue_stained_glass' },
+                        { x: 3, y: 64, z: 0, role: 'door', itemName: 'spruce_door', facing: 'south' },
+                        { x: 4, y: 64, z: 0, role: 'roof', itemName: 'deepslate_tile_stairs', facing: 'east' },
+                        { x: 5, y: 64, z: 0, role: 'torch', itemName: 'soul_torch' },
+                        { x: 0, y: 65, z: 0, role: 'torch', itemName: 'torch' },
+                        { x: 1, y: 65, z: 0, role: 'water', itemName: 'water' },
+                        { x: 2, y: 65, z: 0, role: 'farmland', itemName: 'farmland' },
+                      ],
+                      reservedAir: [],
+                    };
+                  }
+                `,
+                label: '精准用料测试',
+                structureKind: 'utility',
+                allowOpenWater: true,
+              },
+              exec,
+            );
+            assert.equal(draftRes.ok, true, JSON.stringify(draftRes));
+            const commitRes = await toolsByName.get('mc_blueprint_commit').execute(
+              { architectNotes: '默认严格精准用料' },
+              exec,
+            );
+            assert.equal(commitRes.ok, true, JSON.stringify(commitRes));
+            return { status: 'completed' };
+          },
+        },
+      }),
+      list: () => [{ id: 'e1' }],
+    },
+    on: () => () => {},
+    effect: () => () => {},
+    tools: {
+      register: (def) => {
+        toolsByName.set(def.name, def);
+        return () => toolsByName.delete(def.name);
+      },
+    },
+    loops: { define: () => () => {} },
+  };
+
+  const { controller, dispose } = registerMcBlueprintArchitect(mockCtx, {
+    getEntityBlueprintRuntimeContext: () => ({
+      bot,
+      worldKey: 'w1',
+      selfPos: { x: 0, y: 64, z: 0 },
+      inventoryCounts: new Map(),
+      ownBlueprints: [],
+      isSelfPlaced: () => false,
+      isProtectedPlayerBlock: () => false,
+    }),
+    commitDesignedBlueprint: async (_eid, spec) => {
+      committedSpec = spec;
+      return { ok: true, spec };
+    },
+    notifyBlueprintDesignFinished: (_eid, res) => finishedResolve(res),
+  });
+
+  try {
+    controller.dispatchDesign({
+      entityId: 'e1',
+      id: 'exact_mat_test',
+      mode: 'design',
+      label: '精准用料',
+      anchor: { x: 0, y: 64, z: 0 },
+      terrainSummary: '平地',
+      prompt: '使用深板岩砖、云杉门、蓝染色玻璃和灵魂火把',
+    });
+    const done = await finishedPromise;
+    assert.equal(done.ok, true, JSON.stringify(done));
+  } finally {
+    dispose();
+  }
+
+  assert.ok(committedSpec);
+  const byItem = new Map(committedSpec.blocks.map((b) => [b.itemName, b]));
+  for (const name of ['deepslate_bricks', 'spruce_planks', 'blue_stained_glass', 'spruce_door', 'deepslate_tile_stairs', 'soul_torch', 'torch']) {
+    assert.equal(byItem.get(name)?.acceptGroup, 'exact', `${name} must default to acceptGroup='exact'`);
+  }
+  assert.equal(byItem.get('water')?.acceptGroup, 'water');
+  assert.equal(byItem.get('farmland')?.acceptGroup, 'farmland');
+
+  // Torch <-> wall_torch exact equivalence, but never torch <-> soul_torch
+  assert.equal(matchesBlueprintBlock('wall_torch', byItem.get('torch')), true);
+  assert.equal(matchesBlueprintBlock('soul_torch', byItem.get('torch')), false);
+  assert.equal(matchesBlueprintBlock('soul_wall_torch', byItem.get('soul_torch')), true);
+  assert.equal(matchesBlueprintBlock('torch', byItem.get('soul_torch')), false);
+
+  // 2) Even in relaxed (strictMaterials: false) groups, stone families and glass variants do not downgrade
+  const relaxed = validateBlueprintDraft({
+    id: 'relaxed_fam',
+    worldKey: 'w1',
+    strictMaterials: false,
+    origin: { x: 0, y: 64, z: 0 },
+    blocks: [
+      { x: 0, y: 64, z: 0, role: 'foundation', itemName: 'deepslate_bricks' },
+      { x: 1, y: 64, z: 0, role: 'foundation', itemName: 'deepslate_tile_stairs', facing: 'east' },
+      { x: 2, y: 64, z: 0, role: 'foundation', itemName: 'blackstone' },
+      { x: 3, y: 64, z: 0, role: 'foundation', itemName: 'prismarine_stairs', facing: 'east' },
+      { x: 4, y: 64, z: 0, role: 'window', itemName: 'blue_stained_glass' },
+    ],
+  });
+  assert.equal(relaxed.ok, true);
+  const rByX = new Map(relaxed.spec.blocks.map((b) => [b.x, b]));
+  assert.equal(matchesBlueprintBlock('cobblestone', rByX.get(0)), false);
+  assert.equal(matchesBlueprintBlock('cobbled_deepslate', rByX.get(0)), false);
+  assert.equal(matchesBlueprintBlock('deepslate_bricks', rByX.get(0)), true);
+  assert.equal(matchesBlueprintBlock('cobblestone_stairs', rByX.get(1)), false);
+  assert.equal(matchesBlueprintBlock('deepslate_brick_stairs', rByX.get(1)), true);
+  assert.equal(matchesBlueprintBlock('cobblestone', rByX.get(2)), false);
+  assert.equal(matchesBlueprintBlock('cobblestone_stairs', rByX.get(3)), false);
+  assert.equal(matchesBlueprintBlock('glass', rByX.get(4)), false);
+  assert.equal(matchesBlueprintBlock('blue_stained_glass_pane', rByX.get(4)), true);
+
+  const rep = verifyBlueprintIntegrity(
+    bot,
+    relaxed.spec,
+    new Map([['cobblestone', 64], ['cobblestone_stairs', 64], ['glass', 64]]),
+  );
+  assert.equal(rep.materialShortfall.deepslate_bricks, 1);
+  assert.equal(rep.materialShortfall.deepslate_tile_stairs, 1);
+  assert.equal(rep.materialShortfall.blackstone, 1);
+  assert.equal(rep.materialShortfall.prismarine_stairs, 1);
+  assert.equal(rep.materialShortfall.blue_stained_glass, 1);
+
+  // 3) build_blueprint defaults to allowSubstituteMaterials: false, yet auto-crafts exact stairs
+  let placedCalls = 0;
+  const noSubBp = {
+    id: 'no_sub_default',
+    label: '禁平替默认',
+    bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 1, y: 64, z: 0 } },
+    blocks: [
+      { x: 0, y: 64, z: 0, role: 'foundation', itemName: 'stone_bricks', acceptGroup: 'stone_like' },
+      { x: 1, y: 64, z: 0, role: 'wall', itemName: 'spruce_planks', acceptGroup: 'planks' },
+    ],
+  };
+  const noSubRes = await runBuildBlueprintBehavior(
+    {
+      aborted: false,
+      sense: {
+        vitals: async () => ({ position: { x: 0.5, y: 64, z: 2.0 } }),
+        inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 32 }, { name: 'oak_planks', count: 32 }] }),
+        blueprintStore: async () => ({
+          ok: true,
+          blueprint: noSubBp,
+          report: {
+            summary: { state: 'in_progress', intactCount: 0, checkedBlocks: 2 },
+            missing: noSubBp.blocks,
+            wrongBlocks: [],
+            blockedAir: [],
+            materialShortfall: { stone_bricks: 1, spruce_planks: 1 },
+          },
+        }),
+      },
+      actions: {
+        place: async () => { placedCalls += 1; return { ok: true }; },
+        manageBlueprint: async () => ({
+          ok: true,
+          report: { summary: { state: 'in_progress', intactCount: 0, checkedBlocks: 2 }, missing: noSubBp.blocks, wrongBlocks: [], blockedAir: [], materialShortfall: { stone_bricks: 1, spruce_planks: 1 } },
+        }),
+      },
+    },
+    { id: 'no_sub_default', maxPasses: 1 },
+  );
+  assert.equal(noSubRes.ok, false);
+  assert.equal(placedCalls, 0, 'build_blueprint default allowSubstituteMaterials=false must refuse cobblestone/oak substitution');
+
+  const invCraft = [{ name: 'spruce_planks', count: 12 }];
+  const craftLog = [];
+  let stairsDone = 0;
+  const exactStairBp = {
+    id: 'exact_stair_craft',
+    label: '精确楼梯自动合成',
+    bounds: { min: { x: 0, y: 65, z: 0 }, max: { x: 3, y: 65, z: 0 } },
+    blocks: [0, 1, 2, 3].map((x) => ({ x, y: 65, z: 0, role: 'roof', itemName: 'spruce_stairs', acceptGroup: 'exact', facing: 'east' })),
+  };
+  const craftRes = await runBuildBlueprintBehavior(
+    {
+      aborted: false,
+      sense: {
+        vitals: async () => ({ position: { x: 1.5, y: 64, z: 2.0 } }),
+        inventory: async () => ({ readable: true, items: invCraft.map((x) => ({ ...x })) }),
+        blueprintStore: async () => ({
+          ok: true,
+          blueprint: exactStairBp,
+          report: stairsDone >= 4
+            ? { summary: { state: 'intact', intactCount: 4, checkedBlocks: 4 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} }
+            : { summary: { state: 'in_progress', intactCount: 0, checkedBlocks: 4 }, missing: exactStairBp.blocks, wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+        }),
+      },
+      actions: {
+        craft: async (args) => {
+          craftLog.push(args);
+          invCraft[0].count -= 6;
+          invCraft.push({ name: args.itemName, count: args.count });
+          return { ok: true, outcome: 'success', itemName: args.itemName, craftedCount: args.count };
+        },
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        place: async () => { stairsDone += 1; return { ok: true, outcome: 'success' }; },
+        manageBlueprint: async () => ({
+          ok: true,
+          report: { summary: { state: stairsDone >= 4 ? 'intact' : 'in_progress', intactCount: stairsDone, checkedBlocks: 4 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+        }),
+      },
+    },
+    { id: 'exact_stair_craft', maxPasses: 2 },
+  );
+  assert.equal(craftRes.ok, true, JSON.stringify(craftRes));
+  assert.equal(craftLog.length, 1);
+  assert.equal(craftLog[0].itemName, 'spruce_stairs');
 });
 
 console.log(`\n[MC Blueprint Studio] 总结: ${passed}/${passed + failed} 通过`);

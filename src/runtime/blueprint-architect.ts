@@ -563,7 +563,7 @@ const DRAFT_BLUEPRINT_PARAMS: JsonSchema = {
     },
     strictMaterials: {
       type: 'boolean',
-      description: '是否严格禁止同类木材/石料替换（默认 false）',
+      description: '是否严格精准匹配原定材质（默认 true，禁止同类降级替换）',
     },
     allowOpenWater: {
       type: 'boolean',
@@ -1482,7 +1482,7 @@ export function registerMcBlueprintArchitect(
         origin: session.request.anchor,
         blocks: jsRes.blocks,
         reservedAir: jsRes.reservedAir,
-        strictMaterials: args.strictMaterials ?? session.request.strictMaterials ?? false,
+        strictMaterials: args.strictMaterials ?? session.request.strictMaterials ?? true,
         ...(draftArgs.allowOpenWater === true ? { allowOpenWater: true } : {}),
         ...(draftArgs.allowAnyWoodTone === true ? { allowAnyWoodTone: true } : {}),
         bot: rtCtx.bot,
@@ -1688,7 +1688,7 @@ export function registerMcBlueprintArchitect(
         origin: session.request.anchor,
         blocks: patched.blocks,
         reservedAir: patched.reservedAir,
-        strictMaterials: session.request.strictMaterials ?? false,
+        strictMaterials: session.request.strictMaterials ?? true,
         bot: rtCtx.bot,
         inventoryCounts: rtCtx.inventoryCounts,
         isProtectedBlock: isProtFn,

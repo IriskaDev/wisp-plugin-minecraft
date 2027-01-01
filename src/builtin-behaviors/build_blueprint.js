@@ -5,7 +5,7 @@ export const meta = {
     id: { type: 'string', required: true, description: '蓝图 ID（通过 mc_blueprint design/list 规划或查询）' },
     maxPasses: { type: 'number', default: 3, description: '缺格多轮回填最大轮数（1–5，默认 3）' },
     autoCraftDoor: { type: 'boolean', default: true, description: '缺木门且背包有足够木板时是否自动合成木门（默认 true）' },
-    allowSubstituteMaterials: { type: 'boolean', default: true, description: '主材不足时是否允许同类建材替代，如其他木板或石料（默认 true）' },
+    allowSubstituteMaterials: { type: 'boolean', default: false, description: '主材不足时是否允许同系同类建材替代（默认 false，严格按蓝图精准用料；仅显式传 true 时允许同色系/同石系替代）' },
     allowAnyWoodTone: { type: 'boolean', default: false, description: '是否允许跨木料色系自由混拼替代（默认 false）' },
     allowPartial: { type: 'boolean', default: true, description: '材料不足以一次完工时是否先尽量建造并保存进度（默认 true）' },
     clearObstacles: { type: 'boolean', default: true, description: '施工前是否自动清理占住门洞或设计格的非保护杂物（默认 true）' },
@@ -26,6 +26,44 @@ const extractWoodSpecies = (raw) => {
     if (base.endsWith(sfx)) { const sp = base.slice(0, -sfx.length); if (WOOD_SPECIES.has(sp)) return sp; }
   }
   return '';
+};
+const extractStoneFamily = (raw) => {
+  const n = cleanName(raw);
+  if (!n) return '';
+  if (n.includes('deepslate')) return 'deepslate';
+  if (n.includes('blackstone')) return 'blackstone';
+  if (n.includes('red_sandstone')) return 'red_sandstone';
+  if (n.includes('sandstone')) return 'sandstone';
+  if (n.includes('nether_brick')) return 'nether_brick';
+  if (n.includes('mud_brick')) return 'mud_brick';
+  if (n.includes('prismarine')) return 'prismarine';
+  if (n.includes('quartz')) return 'quartz';
+  if (n.includes('copper')) return 'copper';
+  if (n.includes('purpur')) return 'purpur';
+  if (n.includes('tuff')) return 'tuff';
+  if (n === 'netherrack') return 'netherrack';
+  if (n === 'bricks' || n === 'brick_stairs' || n === 'brick_slab' || n === 'brick_wall') return 'brick';
+  if (n.includes('granite')) return 'granite';
+  if (n.includes('diorite')) return 'diorite';
+  if (n.includes('andesite')) return 'andesite';
+  if (/^(cobblestone|stone|stone_bricks?|smooth_stone|mossy_cobblestone|mossy_stone_bricks?|cracked_stone_bricks|chiseled_stone_bricks)(_stairs|_slab)?$/.test(n)) return 'cobble_stone';
+  return n;
+};
+const sameStoneFamily = (a, b) => {
+  const ca = cleanName(a), cb = cleanName(b);
+  return ca === cb || (Boolean(ca && cb) && extractStoneFamily(ca) === extractStoneFamily(cb));
+};
+const glassVariantKey = (raw) => {
+  const n = cleanName(raw);
+  if (n === 'glass' || n === 'glass_pane') return 'plain';
+  if (n === 'tinted_glass') return 'tinted';
+  if (n.endsWith('_stained_glass_pane')) return `stained:${n.slice(0, -19)}`;
+  if (n.endsWith('_stained_glass')) return `stained:${n.slice(0, -14)}`;
+  return n;
+};
+const sameGlassVariant = (a, b) => {
+  const ca = cleanName(a), cb = cleanName(b);
+  return ca === cb || (Boolean(ca && cb) && glassVariantKey(ca) === glassVariantKey(cb));
 };
 const sameWoodTone = (a, b) => {
   const ca = cleanName(a), cb = cleanName(b);
@@ -118,13 +156,13 @@ if (grp === 'fence') return pick(isFenceName);
 if (grp === 'bed') return pick(isBedName);
 if (grp === 'torch') return pick(isTorchName);
 if (grp === 'planks') return pick((n) => n.endsWith('_planks') && (allowAnyTone || sameWoodTone(n, want)));
-if (grp === 'stone_like') return pick((n) => STONE_LIKE.has(n));
+if (grp === 'stone_like') return pick((n) => STONE_LIKE.has(n) && sameStoneFamily(n, want));
 if (grp === 'wood_stairs') return pick((n) => isWoodStairs(n) && (allowAnyTone || sameWoodTone(n, want)));
-if (grp === 'stone_stairs') return pick(isStoneStairs);
+if (grp === 'stone_stairs') return pick((n) => isStoneStairs(n) && sameStoneFamily(n, want));
 if (grp === 'wood_slab') return pick((n) => isWoodSlab(n) && (allowAnyTone || sameWoodTone(n, want)));
-if (grp === 'stone_slab') return pick(isStoneSlab);
+if (grp === 'stone_slab') return pick((n) => isStoneSlab(n) && sameStoneFamily(n, want));
 if (grp === 'log') return pick((n) => isLogName(n) && (allowAnyTone || sameWoodTone(n, want)));
-if (grp === 'glass') return pick(isGlassLike);
+if (grp === 'glass') return pick((n) => isGlassLike(n) && sameGlassVariant(n, want));
 if (grp === 'any_solid') {
 const allowDirt = spec.role === 'foundation' || isDirtLike(want);
 return pick((n) => n.endsWith('_planks') || STONE_LIKE.has(n) || isLogName(n) || (allowDirt && isDirtLike(n)));
@@ -140,9 +178,11 @@ if (cobble >= 2 && (sticks >= 2 || planks >= 2 || logs >= 1)) return 'stone_hoe'
 if ((planks >= 2 && (sticks >= 2 || planks >= 4 || logs >= 1)) || logs >= 2) return 'wooden_hoe';
 return '';
 }
-function chooseCraftableDoor(counts, prefDoor) {
-const p = isDoorName(prefDoor) ? `${prefDoor.slice(0, -5)}_planks` : '';
-if (p && (counts.get(p) || 0) >= 6) return prefDoor;
+function chooseCraftableDoor(counts, prefDoor, allowSub = false) {
+const want = cleanName(prefDoor);
+const p = isDoorName(want) ? `${want.slice(0, -5)}_planks` : '';
+if (p && (counts.get(p) || 0) >= 6) return want;
+if (!allowSub) return '';
 for (const [k, v] of counts.entries()) if (k.endsWith('_planks') && v >= 6) return `${k.slice(0, -7)}_door`;
 return '';
 }
@@ -250,7 +290,7 @@ const id = String(p.id ?? p.name ?? '').trim();
 if (!id) return { ok: false, outcome: 'failure', reason: 'missing_blueprint_id', detail: '请提供要施工的蓝图 id' };
 if (typeof api.sense.blueprintStore !== 'function' || typeof api.actions.place !== 'function') return { ok: false, outcome: 'failure', reason: 'blueprint_bridge_unavailable' };
 const maxPasses = Math.max(1, Math.min(5, Math.floor(Number(p.maxPasses ?? 3) || 3)));
-const autoCraftDoor = p.autoCraftDoor !== false, autoCraftScaffolding = p.autoCraftScaffolding !== false, allowSubst = p.allowSubstituteMaterials !== false;
+const autoCraftDoor = p.autoCraftDoor !== false, autoCraftScaffolding = p.autoCraftScaffolding !== false, allowSubst = p.allowSubstituteMaterials === true;
 const allowPartial = p.allowPartial !== false, clearObstacles = p.clearObstacles !== false;
 const cleanScaffoldsOnly = p.cleanScaffoldsOnly === true;
 const rawCleanScaffolds = typeof p.cleanScaffolds === 'string' ? p.cleanScaffolds.trim().toLowerCase() : p.cleanScaffolds;
@@ -1320,8 +1360,13 @@ else setFail(tRes?.reason || 'till_failed', tRes?.detail);
 continue;
 }
 if (t.role === 'door' && autoCraftDoor && !doorCraftTried && inv.readable && typeof api.actions.craft === 'function') {
-if (![...inv.counts.entries()].some(([k, v]) => v > 0 && isDoorName(k))) {
-const dName = chooseCraftableDoor(inv.counts, cleanName(t.itemName));
+const doorAllowSub = allowSubst && resolveGroup(t) !== 'exact';
+const wantDoor = cleanName(t.itemName);
+const hasMatchingDoor = doorAllowSub
+  ? [...inv.counts.entries()].some(([k, v]) => v > 0 && isDoorName(k))
+  : (inv.counts.get(wantDoor) || 0) > 0;
+if (!hasMatchingDoor) {
+const dName = chooseCraftableDoor(inv.counts, wantDoor, doorAllowSub);
 if (dName) {
 doorCraftTried = true;
 if (api.aborted) break;
@@ -1333,13 +1378,19 @@ if (isOk(cr)) { inv = await readInvCounts(api); if (api.aborted) break; }
 }
 const wantClean = cleanName(t.itemName);
 if (isWoodStairs(wantClean) && inv.readable && stairsCraftAttempts < 3 && typeof api.actions.craft === 'function') {
-const hasStairs = (inv.counts.get(wantClean) || 0) > 0 || (allowSubst && [...inv.counts.entries()].some(([k, v]) => v > 0 && isWoodStairs(k) && (allowAnyWoodTone || sameWoodTone(k, wantClean))));
+const stairAllowSub = allowSubst && resolveGroup(t) !== 'exact';
+const hasStairs = (inv.counts.get(wantClean) || 0) > 0 || (stairAllowSub && [...inv.counts.entries()].some(([k, v]) => v > 0 && isWoodStairs(k) && (allowAnyWoodTone || sameWoodTone(k, wantClean))));
 if (!hasStairs) {
-const sp = chooseCraftableStairs(inv.counts, wantClean, allowSubst, allowAnyWoodTone);
+const sp = chooseCraftableStairs(inv.counts, wantClean, stairAllowSub, allowAnyWoodTone);
 if (sp && !triedStairs.has(sp.itemName)) {
 triedStairs.add(sp.itemName); stairsCraftAttempts += 1;
-let need = 1 + rem.filter((b) => resolveGroup(b) === 'wood_stairs').length;
-for (let fi = bIdx + 1; fi < batches.length; fi++) need += batches[fi].items.filter((b) => resolveGroup(b) === 'wood_stairs').length;
+const matchNeedStair = (b) => {
+  const bn = cleanName(b.itemName);
+  if (bn === wantClean) return true;
+  return stairAllowSub && resolveGroup(b) === 'wood_stairs' && (allowAnyWoodTone || sameWoodTone(bn, wantClean));
+};
+let need = 1 + rem.filter(matchNeedStair).length;
+for (let fi = bIdx + 1; fi < batches.length; fi++) need += batches[fi].items.filter(matchNeedStair).length;
 const batchCount = Math.min(32, sp.maxCraftable, Math.max(4, Math.ceil(need / 4) * 4));
 if (api.aborted) break;
 let crS = await api.actions.craft({ itemName: sp.itemName, count: batchCount, autoExpandBase: true });
