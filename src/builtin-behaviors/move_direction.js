@@ -25,6 +25,11 @@ export const meta = {
       default: true,
       description: '可选：是否允许跨 1–2 格窄沟起跳',
     },
+    allowDig: {
+      type: 'boolean',
+      default: false,
+      description: '可选：是否允许在遇阻时挖开障碍方块（默认 false，常规移动不顺手挖方块；仅确需破障开路时显式传 true）',
+    },
   },
 };
 
@@ -130,7 +135,7 @@ export async function run(api, params) {
       distance: 1.5,
       verticalTolerance: 2,
       allowOpenDoors,
-      allowDig: explicitAllowDig ?? true,
+      ...(explicitAllowDig === true ? { allowDig: true } : {}),
       allowPlace: downPlaceAllowed,
       ...(downPlaceAllowed ? { maxScaffoldBlocks: explicitAllowPlace === true ? 6 : 3 } : {}),
       maxDropDown: dropCap,
@@ -389,8 +394,7 @@ export async function run(api, params) {
       if (
         !isOk(mv) &&
         mv?.reason === 'no_path' &&
-        (!floatingWaterAfterAssist || explicitAllowDig === true) &&
-        explicitAllowDig !== false &&
+        explicitAllowDig === true &&
         (!vNow?.position || hopMoved < minProgress)
       ) {
         const digRetryArgs = {
@@ -419,7 +423,7 @@ export async function run(api, params) {
       ) {
         mv = await api.actions.moveNear({
           ...assistedArgs,
-          allowDig: explicitAllowDig !== false,
+          ...(explicitAllowDig === true ? { allowDig: true } : {}),
           maxDropDown: curHp >= 16 ? 7 : 5,
         });
         if (api.aborted) break;

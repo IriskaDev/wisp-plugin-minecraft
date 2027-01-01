@@ -3344,6 +3344,18 @@ export function placeBlock(
         } catch {
           /* ignore */
         }
+        if (typeof bot.waitForTicks === 'function') {
+          await bot.waitForTicks(1).catch(() => {});
+        }
+        const afterSneak = ctx.checkAlive();
+        if (!afterSneak.ok) {
+          try {
+            bot.setControlState!('sneak', false);
+          } catch {
+            /* ignore */
+          }
+          return interrupted(afterSneak.reason);
+        }
       }
       let placeRes: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
       try {
@@ -4634,6 +4646,34 @@ const OPPOSITE_SIX_FACING: Readonly<Record<BlockSixFacing, BlockSixFacing>> = {
   down: 'up',
 };
 
+const SIGN_LABEL_CONTAINER_BLOCKS: ReadonlySet<string> = new Set([
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'ender_chest',
+  'shulker_box',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'hopper',
+  'dispenser',
+  'dropper',
+  'crafter',
+]);
+
+function isRegularSignItemName(normName: string): boolean {
+  return (
+    normName === 'sign' ||
+    (normName.endsWith('_sign') &&
+      !normName.endsWith('_hanging_sign') &&
+      !normName.endsWith('_wall_sign'))
+  );
+}
+
+function isSignLabelContainerBlock(normName: string): boolean {
+  return SIGN_LABEL_CONTAINER_BLOCKS.has(normName) || normName.endsWith('_shulker_box');
+}
+
 function findPlacementSupportInternal(
   bot: McBotLike,
   pos: BlockPos,
@@ -4721,6 +4761,29 @@ function findPlacementSupportInternal(
       const wallDir = DIR_BY_CARDINAL_OFFSET[OPPOSITE_SIX_FACING[facing]];
       directions = [DIR_BELOW, DIR_ABOVE, wallDir];
     }
+  } else if (isRegularSignItemName(normName)) {
+    if (face === 'floor') {
+      directions = [DIR_BELOW];
+      failCode = 'missing_face_support';
+      failDetail = `告示牌 ${blockHandleOf(pos)} 设 face="floor"，但下方不可依附`;
+    } else if (face === 'wall') {
+      failCode = 'missing_wall_support';
+      if (facing !== null && facing !== 'up' && facing !== 'down') {
+        const wallDir = DIR_BY_CARDINAL_OFFSET[OPPOSITE_SIX_FACING[facing]];
+        directions = [wallDir];
+        failDetail = `告示牌 ${blockHandleOf(pos)} 设 face="wall"/facing="${facing}"，但背面（${wallDir.name}）不可依附`;
+      } else {
+        directions = [DIR_NORTH, DIR_SOUTH, DIR_WEST, DIR_EAST];
+        failDetail = `告示牌 ${blockHandleOf(pos)} 设 face="wall"，但四周无实心墙面或容器可贴`;
+      }
+    } else if (facing !== null && facing !== 'up' && facing !== 'down') {
+      const wallDir = DIR_BY_CARDINAL_OFFSET[OPPOSITE_SIX_FACING[facing]];
+      directions = [
+        wallDir,
+        DIR_BELOW,
+        ...[DIR_NORTH, DIR_SOUTH, DIR_WEST, DIR_EAST].filter((d) => d.name !== wallDir.name),
+      ];
+    }
   } else if (isTrapdoorBlockName(normName) && facing !== null && facing !== 'up' && facing !== 'down' && half === null) {
     failCode = 'missing_half_support';
     const wallDir = DIR_BY_CARDINAL_OFFSET[OPPOSITE_SIX_FACING[facing]];
@@ -4757,9 +4820,17 @@ function findPlacementSupportInternal(
     directions = matched;
   }
 
+  const signPreferredWallCandidates: {
+    readonly cand: PlacementSupportCandidate;
+    readonly rank: number;
+  }[] = [];
   const fullCandidates: PlacementSupportCandidate[] = [];
   const nonFullCandidates: PlacementSupportCandidate[] = [];
   const interactiveCandidates: PlacementSupportCandidate[] = [];
+  const preferSignWallAttach =
+    isRegularSignItemName(normName) && face !== 'floor' && supportSide === null;
+  const preferredSignBackDir =
+    facing !== null && facing !== 'up' && facing !== 'down' ? OPPOSITE_SIX_FACING[facing] : null;
   let skippedSlabMergeCount = 0;
 
   for (const dir of directions) {
@@ -4784,6 +4855,22 @@ function findPlacementSupportInternal(
       skippedSlabMergeCount += 1;
       continue;
     }
+    if (preferSignWallAttach && cand.faceVector.y === 0) {
+      const isContainerRef = isSignLabelContainerBlock(refNorm);
+      const matchesFacingBack = preferredSignBackDir !== null && dir.name === preferredSignBackDir;
+      if (isContainerRef && matchesFacingBack) {
+        signPreferredWallCandidates.push({ cand, rank: 0 });
+        continue;
+      }
+      if (isContainerRef) {
+        signPreferredWallCandidates.push({ cand, rank: 1 });
+        continue;
+      }
+      if (matchesFacingBack) {
+        signPreferredWallCandidates.push({ cand, rank: 2 });
+        continue;
+      }
+    }
     if (isInteractiveSupportBlock(ref)) {
       interactiveCandidates.push(cand);
       continue;
@@ -4796,7 +4883,13 @@ function findPlacementSupportInternal(
     fullCandidates.push(cand);
   }
 
-  const ordered = [...fullCandidates, ...nonFullCandidates, ...interactiveCandidates];
+  signPreferredWallCandidates.sort((a, b) => a.rank - b.rank);
+  const ordered = [
+    ...signPreferredWallCandidates.map((e) => e.cand),
+    ...fullCandidates,
+    ...nonFullCandidates,
+    ...interactiveCandidates,
+  ];
   if (ordered.length > 0) {
     return { ok: true, support: ordered[0]!, candidates: ordered };
   }

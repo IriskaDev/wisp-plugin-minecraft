@@ -43,7 +43,8 @@ export const meta = {
     },
     allowDig: {
       type: 'boolean',
-      description: '是否允许在寻路遇阻时受控挖开障碍方块',
+      default: false,
+      description: '是否允许在寻路遇阻时受控挖开障碍方块（默认 false，常规寻路不顺手挖方块；仅确需破障开路时显式传 true）',
     },
     allowPlace: {
       type: 'boolean',
@@ -727,11 +728,7 @@ export async function run(api, params) {
         distXZ(selfPos, effectiveTarget) <= 12;
       const forceNonDestructiveFirstPass =
         noPathCount === 0 && (isPassageLeg || isSteepDirectVertical);
-      const useAllowDig = forceNonDestructiveFirstPass
-        ? false
-        : explicitAllowDig !== null
-          ? explicitAllowDig
-          : !isFloatingDeepWater && noPathCount >= 1;
+      const useAllowDig = forceNonDestructiveFirstPass ? false : explicitAllowDig === true;
       const useAllowPlace = forceNonDestructiveFirstPass
         ? false
         : explicitAllowPlace !== null

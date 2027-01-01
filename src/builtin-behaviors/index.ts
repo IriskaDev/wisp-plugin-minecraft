@@ -524,7 +524,8 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       allowDig: {
         type: 'boolean',
-        description: '是否允许在寻路遇阻时受控挖开障碍方块',
+        default: false,
+        description: '是否允许在寻路遇阻时受控挖开障碍方块（默认 false，常规寻路不顺手挖方块；仅确需破障开路时显式传 true）',
       },
       allowPlace: {
         type: 'boolean',
@@ -937,9 +938,9 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       itemName: { type: 'string', default: '', description: '方块 ID' },
       material: { type: 'string', default: '', description: '方块 ID（itemName 别名）' },
       half: { type: 'string', default: '', description: '可选：精确半格位置 top|bottom（上半砖/下半砖、倒/正楼梯、上/下活板门、挂/立灯笼），也可写在 blocks 每项里' },
-      facing: { type: 'string', default: '', description: '可选：方块朝向 north|south|east|west|up|down（楼梯/活板门/漏斗/木桶/熔炉/床等），也可写在 blocks 每项里' },
+      facing: { type: 'string', default: '', description: '可选：方块朝向 north|south|east|west|up|down（楼梯/活板门/漏斗/木桶/熔炉/床等；注意楼梯 *_stairs 的 facing 指向高边/上坡/椅背方向，作座椅想面朝某方向时需传其相反方向，如面朝东坐传 facing:"west"），也可写在 blocks 每项里' },
       axis: { type: 'string', default: '', description: '可选：原木/柱子/锁链轴向 x|y|z，也可写在 blocks 每项里' },
-      face: { type: 'string', default: '', description: '可选：拉杆/按钮附着面 floor|wall|ceiling，也可写在 blocks 每项里' },
+      face: { type: 'string', default: '', description: '可选：拉杆/按钮/告示牌附着面 floor|wall|ceiling（告示牌紧邻箱子/木桶/熔炉时默认自动潜行贴壁，传 face:"floor" 才插地立牌），也可写在 blocks 每项里' },
       supportSide: { type: 'string', default: '', description: '可选：显式指定依附相邻方向方块 below|above|north|south|east|west（缺省自动优先整块实心方块并避开同材质半砖合并），也可写在 blocks 每项里' },
       direction: { type: 'string', default: '', description: 'wall/stairs/bridge 方向: north|south|east|west' },
       length: { type: 'number', description: 'wall/stairs/bridge/line 长度' },
@@ -1234,6 +1235,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'boolean',
         default: true,
         description: '可选：是否允许跨 1–2 格窄沟起跳',
+      },
+      allowDig: {
+        type: 'boolean',
+        default: false,
+        description: '可选：是否允许在遇阻时挖开障碍方块（默认 false，常规移动不顺手挖方块；仅确需破障开路时显式传 true）',
       },
     },
   },

@@ -924,12 +924,37 @@ await test('9. place_blocks 防活埋(would_entomb_self)/悬空门(door_requires
 await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚底自掘深坑', async () => {
   const runner = new WorkerScriptRunner();
 
-  // 10a. move_direction 遇 no_path 时依次尝试 allowPlace -> allowPlace+allowDig 并成功脱困
+  // 10a. move_direction 默认不隐式开启 allowDig；显式传 allowDig:true 时依次尝试步行->allowPlace->allowPlace+allowDig
+  {
+    const posDefault = { x: 0.5, y: 64, z: 0.5 };
+    const defaultCalls = [];
+    await runner.start(
+      builtins.get('move_direction').code,
+      { direction: 'east', steps: 8 },
+      {
+        sense: {
+          vitals: async () => ({ health: 20, food: 20, position: posDefault, inWater: false }),
+          findSafeSpot: async () => ({ found: false }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            defaultCalls.push({ allowPlace: args.allowPlace, allowDig: args.allowDig });
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          },
+          escapePit: async () => ({ ok: false, outcome: 'failure', reason: 'not_trapped' }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.ok(defaultCalls.length >= 2, `默认应至少尝试步行->allowPlace，实际 calls=${JSON.stringify(defaultCalls)}`);
+    assert.equal(defaultCalls.some((c) => c.allowDig === true), false, `默认未传 allowDig 时严禁隐式开启 allowDig: ${JSON.stringify(defaultCalls)}`);
+  }
+
   let pos = { x: 0.5, y: 64, z: 0.5 };
   const moveCalls = [];
   const moveClimbRes = await runner.start(
     builtins.get('move_direction').code,
-    { direction: 'east', steps: 8 },
+    { direction: 'east', steps: 8, allowDig: true },
     {
       sense: {
         vitals: async () => ({ health: 20, food: 20, position: pos, inWater: false }),
@@ -950,12 +975,10 @@ await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚�
     { timeoutMs: 4000 },
   ).done;
   assert.equal(moveClimbRes.output.ok, true);
-  assert.ok(moveCalls.length >= 3, `应经历步行->allowPlace->allowPlace+allowDig 降级，实际 calls=${JSON.stringify(moveCalls)}`);
-  assert.equal(moveCalls[0].allowPlace, undefined);
+  assert.ok(moveCalls.length >= 2, `显式 allowDig:true 时应尝试 allowDig 脱困，实际 calls=${JSON.stringify(moveCalls)}`);
+  assert.equal(moveCalls[0].allowDig, true);
   assert.equal(moveCalls[1].allowPlace, true);
-  assert.equal(moveCalls[1].allowDig, undefined);
-  assert.equal(moveCalls[2].allowPlace, true);
-  assert.equal(moveCalls[2].allowDig, true);
+  assert.equal(moveCalls[1].allowDig, true);
 
   // 10b. dig_blocks 按 blockName 挖掘时优先传 minDy:0 找侧壁，绝不直接挖脚正下方
   const findCalls = [];
@@ -2713,6 +2736,33 @@ await test('21. goto_position 透传 allowPillar / allowDig / arriveRadius 与�
   assert.equal(moveCalls[0].allowPlace, true, 'allowPillar=true 应透传为 allowPlace: true');
   assert.equal(moveCalls[0].allowDig, undefined, '显式 allowDig=false 时不应强制开启 allowDig');
   assert.equal(moveCalls[moveCalls.length - 1].distance, 1.2, 'arriveRadius=1.2 应作为最终到达距离容差');
+
+  // 21a-extra. 默认未传 allowDig 时，goto_position 在多次 no_path 重试中也严禁隐式开启 allowDig
+  const defaultGotoMoves = [];
+  await runner.start(
+    gotoCode,
+    { x: 8, y: 64, z: 0, distance: 1, timeoutMs: 2500 },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 }, inWater: false, onGround: true }),
+        findUtilityBlock: async () => ({ found: false }),
+      },
+      actions: {
+        moveNear: async (args) => {
+          defaultGotoMoves.push(args);
+          return { ok: false, outcome: 'failure', reason: 'no_path' };
+        },
+        stopMove: async () => ({ ok: true }),
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.ok(defaultGotoMoves.length >= 2, '应触发至少一次 no_path 重试');
+  assert.equal(
+    defaultGotoMoves.some((m) => m.allowDig === true),
+    false,
+    `goto_position 默认未传 allowDig 时不得隐式开启 allowDig: ${JSON.stringify(defaultGotoMoves)}`,
+  );
 
   // 21b. dig_blocks({ pattern: 'stairs', direction: 'east', steps: 2 }) 挖上坡台阶，容忍部分格子已是空气
   const digCode = builtins.get('dig_blocks').code;

@@ -34,6 +34,7 @@ import { run as runWriteBook } from '../dist/builtin-behaviors/write_book.js';
 import { run as runUseItemOnBlock } from '../dist/builtin-behaviors/use_item_on_block.js';
 import { run as runRideVehicle } from '../dist/builtin-behaviors/ride_vehicle.js';
 import { run as runStoreOrFetchChest } from '../dist/builtin-behaviors/store_or_fetch_chest.js';
+import { placeBlock } from '../dist/primitives/world.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -776,6 +777,85 @@ await test('T6. P2 升级（ender_chest / steerMount / lead on fence）与 5 新
     const v = await runner.validateScript(code, 1000);
     assert.equal(v.ok, true, `${name} validation failed: ${JSON.stringify(v)}`);
     assert.deepEqual(v.meta, BUILTIN_BEHAVIOR_METAS[name], `${name} meta mismatch`);
+  }
+});
+
+// -------------------------------------------------------------------------
+// T7. 告示牌紧邻箱子默认潜行贴壁 + face:'floor' 强制立牌 + face:'wall'+facing 贴实心墙
+// -------------------------------------------------------------------------
+await test('T7. placeBlock 告示牌紧邻箱子默认优先潜行贴箱壁（并 waitForTicks(1) 同步潜行）', async () => {
+  const makeSignBot = (worldMap) => {
+    const events = [];
+    const inv = makeInventory({ 36: { name: 'oak_sign', count: 4 } });
+    const held = inv.slots[36];
+    const bot = {
+      entity: { position: { x: 2.5, y: 64, z: 3.5 } },
+      inventory: inv,
+      heldItem: held,
+      itemByName: (n) => inv.items().find((it) => it.name === n) ?? null,
+      equip: async () => {},
+      look: async () => {},
+      lookAt: async () => {},
+      setControlState: (k, v) => events.push(`ctrl:${k}:${v}`),
+      waitForTicks: async (n) => events.push(`wait:${n}`),
+      blockAt: (p) => {
+        const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+        return worldMap.get(key) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), { boundingBox: 'empty' });
+      },
+      placeBlock: async (ref, face) => {
+        events.push(`place:${ref.name}:${ref.position.x},${ref.position.y},${ref.position.z}:face=${face.x},${face.y},${face.z}`);
+        worldMap.set('2,64,1', makeBlock(face.y === 0 ? 'oak_wall_sign' : 'oak_sign', 2, 64, 1));
+      },
+      _placeBlockWithOptions: async (ref, face) => {
+        events.push(`place:${ref.name}:${ref.position.x},${ref.position.y},${ref.position.z}:face=${face.x},${face.y},${face.z}`);
+        worldMap.set('2,64,1', makeBlock(face.y === 0 ? 'oak_wall_sign' : 'oak_sign', 2, 64, 1));
+      },
+    };
+    return { bot, events };
+  };
+
+  // 7a. 未传 face/supportSide：紧邻箱子 (2,64,0) 且下方有圆石 (2,63,1) -> 必须优先潜行贴箱壁，且 sneak:true -> wait:1 -> place -> sneak:false
+  {
+    const world = new Map([
+      ['2,63,1', makeBlock('cobblestone', 2, 63, 1)],
+      ['2,64,0', makeBlock('chest', 2, 64, 0)],
+    ]);
+    const { bot, events } = makeSignBot(world);
+    const res = await placeBlock(bot)({ placePos: { x: 2, y: 64, z: 1 }, itemName: 'oak_sign' }, makeCtx());
+    assert.equal(res.outcome, 'success');
+    assert.equal(res.output.placed, 'oak_wall_sign');
+    assert.ok(events.includes('place:chest:2,64,0:face=0,0,1'), `应贴到箱子上，实际 events=${JSON.stringify(events)}`);
+    const iSneakOn = events.indexOf('ctrl:sneak:true');
+    const iWait = events.indexOf('wait:1');
+    const iPlace = events.findIndex((e) => e.startsWith('place:chest:'));
+    const iSneakOff = events.indexOf('ctrl:sneak:false');
+    assert.ok(iSneakOn >= 0 && iWait > iSneakOn && iPlace > iWait && iSneakOff > iPlace, `潜行时序须为 sneak:true -> wait:1 -> place -> sneak:false，实际=${JSON.stringify(events)}`);
+  }
+
+  // 7b. 显式传 face:'floor' -> 插在圆石上立牌
+  {
+    const world = new Map([
+      ['2,63,1', makeBlock('cobblestone', 2, 63, 1)],
+      ['2,64,0', makeBlock('chest', 2, 64, 0)],
+    ]);
+    const { bot, events } = makeSignBot(world);
+    const res = await placeBlock(bot)({ placePos: { x: 2, y: 64, z: 1 }, itemName: 'oak_sign', face: 'floor' }, makeCtx());
+    assert.equal(res.outcome, 'success');
+    assert.equal(res.output.placed, 'oak_sign');
+    assert.ok(events.includes('place:cobblestone:2,63,1:face=0,1,0'), `显式 floor 应立在圆石上，实际 events=${JSON.stringify(events)}`);
+  }
+
+  // 7c. 显式 face:'wall', facing:'east' -> 贴到西侧实心石砖 (1,64,1)
+  {
+    const world = new Map([
+      ['2,63,1', makeBlock('cobblestone', 2, 63, 1)],
+      ['1,64,1', makeBlock('stone_bricks', 1, 64, 1)],
+    ]);
+    const { bot, events } = makeSignBot(world);
+    const res = await placeBlock(bot)({ placePos: { x: 2, y: 64, z: 1 }, itemName: 'oak_sign', face: 'wall', facing: 'east' }, makeCtx());
+    assert.equal(res.outcome, 'success');
+    assert.equal(res.output.placed, 'oak_wall_sign');
+    assert.ok(events.includes('place:stone_bricks:1,64,1:face=1,0,0'), `应贴到西侧石砖，实际 events=${JSON.stringify(events)}`);
   }
 });
 

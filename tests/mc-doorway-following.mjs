@@ -1408,10 +1408,40 @@ await test('Wave 3 导航回归：goto_position 柱面分轴到达/水陆 requir
     assert.equal(shallowGotoMoves[0]?.allowDig, true, '水中不得覆写调用方显式传入的 allowDig=true');
     assert.equal(shallowGotoMoves[0]?.allowPlace, true, '水中不得覆写调用方显式传入的 allowPlace=true');
 
+    const shallowDefaultMoves = [];
+    await runner.start(
+      builtins.get('move_direction'),
+      { direction: 'east', steps: 2, timeoutMs: 4000 },
+      {
+        sense: {
+          vitals: async () => ({
+            health: 20,
+            food: 20,
+            position: { x: 0.5, y: 64, z: 0.5 },
+            inWater: true,
+            onGround: true,
+          }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            shallowDefaultMoves.push(args);
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          },
+          stopMove: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(
+      shallowDefaultMoves.some((m) => m.allowDig === true),
+      false,
+      'move_direction 浅水未显式传 allowDig 时也不得隐式尝试 allowDig',
+    );
+
     let mdDigTried = false;
     const shallowDir = await runner.start(
       builtins.get('move_direction'),
-      { direction: 'east', steps: 2, timeoutMs: 4000 },
+      { direction: 'east', steps: 2, allowDig: true, timeoutMs: 4000 },
       {
         sense: {
           vitals: async () => ({
@@ -1435,7 +1465,7 @@ await test('Wave 3 导航回归：goto_position 柱面分轴到达/水陆 requir
       },
       { timeoutMs: 4000 },
     ).done;
-    assert.equal(mdDigTried, true, 'move_direction 浅水遇 no_path 时不得一刀切跳过 allowDig 重试');
+    assert.equal(mdDigTried, true, 'move_direction 浅水显式传 allowDig:true 时应尊重调用方');
     assert.equal(shallowDir.output?.ok, true);
 
     // 深水浮游 (inWater: true, onGround: false) 时，未显式传 allowDig 时仍抑制隐式 allowDig/allowPlace；显式 allowDig: true 则尊重调用方
