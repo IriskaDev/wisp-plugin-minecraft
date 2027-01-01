@@ -21,8 +21,10 @@ import {
   isBuildingSupportBlockName,
 } from '../perception/building-blocks.js';
 import {
+  isExemptByRenovateZones,
   isWaterSourceBlock,
   normalizeBlueprintNoTouchZones,
+  normalizeBlueprintRenovateZones,
   type BlueprintBlockSpec,
   type BlueprintNoTouchZone,
   type BlueprintSpec,
@@ -508,6 +510,7 @@ export interface BlueprintSiteSandboxInit {
   readonly ownBlueprints?: readonly BlueprintSpec[];
   readonly currentBlueprintId?: string;
   readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+  readonly renovateZones?: readonly BlueprintNoTouchZone[];
   readonly knownFacilities?: readonly BlueprintKnownFacilityRef[];
   readonly isSelfPlaced?: (pos: BlockPos, blockName?: string | null) => boolean;
   readonly isProtectedPlayerBlock?: (pos: BlockPos, blockName: string) => boolean;
@@ -524,6 +527,7 @@ export class BlueprintSiteSandbox {
   readonly neighborBlueprints: readonly SandboxNeighborBlueprint[];
   readonly externalStructures: readonly SandboxExternalStructure[];
   readonly noTouchZones: readonly BlueprintNoTouchZone[];
+  readonly renovateZones: readonly BlueprintNoTouchZone[];
   readonly knownFacilities: readonly BlueprintKnownFacilityRef[];
   readonly existingSpec: BlueprintSpec | null;
   readonly loadedColumnCount: number;
@@ -554,6 +558,7 @@ export class BlueprintSiteSandbox {
     const baseRadius = Math.max(22, Math.min(maxRadius, hintSpan + 6));
 
     this.noTouchZones = normalizeBlueprintNoTouchZones(init.noTouchZones);
+    this.renovateZones = normalizeBlueprintRenovateZones(init.renovateZones);
 
     let minX = this.anchor.x - baseRadius;
     let maxX = this.anchor.x + baseRadius;
@@ -571,7 +576,7 @@ export class BlueprintSiteSandbox {
       maxY = Math.min(319, Math.max(maxY, this.existingSpec.bounds.max.y + 10));
     }
 
-    for (const z of this.noTouchZones) {
+    for (const z of [...this.noTouchZones, ...this.renovateZones]) {
       const dist = boxDistance2D(
         { minX, maxX, minZ, maxZ },
         { minX: z.min.x, maxX: z.max.x, minZ: z.min.z, maxZ: z.max.z },
@@ -661,13 +666,23 @@ export class BlueprintSiteSandbox {
             const norm = normalizeMcBlockName(blk.name);
             if (AIR_NAMES.has(norm)) continue;
 
-            const cat = classifyLiveBlock(p, blk, {
+            let cat = classifyLiveBlock(p, blk, {
               ...(init.isSelfPlaced !== undefined ? { isSelfPlaced: init.isSelfPlaced } : {}),
               ownBlueprintKeys: ownKeys,
               ...(init.isProtectedPlayerBlock !== undefined
                 ? { isProtectedPlayerBlock: init.isProtectedPlayerBlock }
                 : {}),
             });
+            if (
+              cat === 'protected_player_block' &&
+              isExemptByRenovateZones(p, norm, {
+                renovateZones: this.renovateZones,
+                noTouchZones: this.noTouchZones,
+                bot,
+              })
+            ) {
+              cat = 'own_structure';
+            }
             const waterSrc = isWaterSourceBlock(blk);
             this.liveVoxels.set(key3(x, y, z), {
               x,
@@ -1202,6 +1217,7 @@ export class BlueprintSiteSandbox {
     readonly protectedKeys: readonly string[];
     readonly waterSourceKeys: readonly string[];
     readonly noTouchZones: readonly BlueprintNoTouchZone[];
+    readonly renovateZones: readonly BlueprintNoTouchZone[];
   } {
     const surfaceYMap: Record<string, number> = {};
     for (const [k, v] of this.surfaceYMap.entries()) surfaceYMap[k] = v;
@@ -1259,6 +1275,7 @@ export class BlueprintSiteSandbox {
       protectedKeys,
       waterSourceKeys,
       noTouchZones: this.noTouchZones,
+      renovateZones: this.renovateZones,
     };
   }
 
@@ -1313,6 +1330,14 @@ export class BlueprintSiteSandbox {
           `  - ${z.label || '显式禁动区'}: X=[${z.min.x}..${z.max.x}], Y=[${z.min.y}..${z.max.y}], Z=[${z.min.z}..${z.max.z}]（严禁放置或清除）`,
       );
       sections.push(`① 显式禁动区域（共 ${this.noTouchZones.length} 处，唯一硬性不可触碰边界）：`, ...zLines);
+    }
+
+    if (this.renovateZones.length > 0) {
+      const rLines = this.renovateZones.map(
+        (z) =>
+          `  - ${z.label || '允许原地改造区'}: X=[${z.min.x}..${z.max.x}], Y=[${z.min.y}..${z.max.y}], Z=[${z.min.z}..${z.max.z}]（仅普通旧墙/旧顶/旧柱可原地拆改，冗余旧格请加入 reservedAir reason:"terrain_clear"；容器/熔炉/床/告示牌/炼药锅/滴水石/岩浆及紧邻岩浆围挡墙永久受保护不可动）`,
+      );
+      sections.push(`①b 显式允许原地改造区（共 ${this.renovateZones.length} 处，优先级低于 noTouchZones 与岩浆/容器硬底线）：`, ...rLines);
     }
 
     if (this.neighborBlueprints.length > 0) {

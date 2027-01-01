@@ -223,12 +223,130 @@ export function findMatchingNoTouchZone(
   return null;
 }
 
+const HARD_PROTECTED_NEVER_RENOVATE_EXACT = new Set([
+  'lava',
+  'flowing_lava',
+  'cauldron',
+  'lava_cauldron',
+  'water_cauldron',
+  'powder_snow_cauldron',
+  'pointed_dripstone',
+  'dripstone_block',
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'ender_chest',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'beacon',
+  'brewing_stand',
+  'respawn_anchor',
+  'lodestone',
+  'spawner',
+  'jukebox',
+  'bell',
+  'farmland',
+  'armor_stand',
+  'chiseled_bookshelf',
+  'decorated_pot',
+  'crafter',
+]);
+
+/**
+ * 规范化显式原地改造区 `renovateZones`（最多 6 盒，单轴跨度裁剪至 <= 24 格，防止误框整座基地）。
+ */
+export function normalizeBlueprintRenovateZones(
+  raw: unknown,
+  maxZones = 6,
+  maxSpan = 24,
+): BlueprintNoTouchZone[] {
+  const capSpan = Math.max(1, Math.floor(maxSpan));
+  return normalizeBlueprintNoTouchZones(raw, maxZones).map((z) => {
+    const clampAxis = (lo: number, hi: number): readonly [number, number] => {
+      if (hi - lo + 1 <= capSpan) return [lo, hi];
+      const mid = Math.floor((lo + hi) / 2);
+      const halfLo = Math.floor((capSpan - 1) / 2);
+      return [mid - halfLo, mid - halfLo + capSpan - 1];
+    };
+    const [minX, maxX] = clampAxis(z.min.x, z.max.x);
+    const [minY, maxY] = clampAxis(z.min.y, z.max.y);
+    const [minZ, maxZ] = clampAxis(z.min.z, z.max.z);
+    return {
+      ...(z.label !== undefined ? { label: z.label } : {}),
+      min: { x: minX, y: minY, z: minZ },
+      max: { x: maxX, y: maxY, z: maxZ },
+    };
+  });
+}
+
+/**
+ * 永久禁止通过 `renovateZones` 或跨重启团队自放豁免拆除的核心方块：
+ * 岩浆/炼药锅/滴水石、高价值容器、熔炉、工作站核心、床、告示牌与耕地。
+ */
+export function isHardProtectedNeverRenovateBlock(rawName: string | null | undefined): boolean {
+  const n = normalizeMcBlockName(rawName);
+  if (n === '') return false;
+  if (HARD_PROTECTED_NEVER_RENOVATE_EXACT.has(n)) return true;
+  return (
+    n.endsWith('_shulker_box') ||
+    n.endsWith('_bed') ||
+    n.endsWith('_sign') ||
+    n.endsWith('_hanging_sign') ||
+    n.endsWith('_wall_sign') ||
+    n.endsWith('_wall_hanging_sign')
+  );
+}
+
+/** 检查目标方块 6-邻域内是否存在岩浆，防止拆穿无限岩浆机或熔岩池围挡墙烧家。 */
+export function isAdjacentToLava(bot: McBotLike | null | undefined, pos: BlockPos): boolean {
+  if (!bot || typeof bot.blockAt !== 'function') return false;
+  const x = Math.floor(pos.x);
+  const y = Math.floor(pos.y);
+  const z = Math.floor(pos.z);
+  for (const [dx, dy, dz] of [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ] as const) {
+    const n = safeBlockNameAt(bot, { x: x + dx, y: y + dy, z: z + dz });
+    if (n === 'lava' || n === 'flowing_lava') return true;
+  }
+  return false;
+}
+
+/** 判断某位置方块是否可被 `renovateZones` 安全豁免拆改（`noTouchZones`、岩浆邻格与核心方块永远优先保护）。 */
+export function isExemptByRenovateZones(
+  pos: BlockPos,
+  blockName: string,
+  opts: {
+    readonly renovateZones?: readonly BlueprintNoTouchZone[];
+    readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+    readonly bot?: McBotLike | null;
+  },
+): boolean {
+  if (!opts.renovateZones || opts.renovateZones.length === 0) return false;
+  if (findMatchingNoTouchZone(pos, opts.renovateZones) === null) return false;
+  if (findMatchingNoTouchZone(pos, opts.noTouchZones) !== null) return false;
+  if (isHardProtectedNeverRenovateBlock(blockName)) return false;
+  if (isAdjacentToLava(opts.bot, pos)) return false;
+  return true;
+}
+
 export interface BlueprintDesignBrief {
   readonly prompt: string;
   readonly terrainSummary?: string;
   readonly anchor?: BlockPos;
   readonly footprintHint?: string;
   readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+  readonly renovateZones?: readonly BlueprintNoTouchZone[];
   readonly revisionHistory?: readonly string[];
 }
 
@@ -454,6 +572,7 @@ export interface ValidateBlueprintDraftInput {
   readonly inventoryCounts?: ReadonlyMap<string, number>;
   readonly isProtectedBlock?: (pos: BlockPos, actualName: string) => boolean;
   readonly noTouchZones?: readonly BlueprintNoTouchZone[];
+  readonly renovateZones?: readonly BlueprintNoTouchZone[];
   readonly designBrief?: BlueprintDesignBrief;
   readonly architectNotes?: string;
   readonly generatorCode?: string;
@@ -1859,18 +1978,38 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
     }
   }
 
-  // 2. Protected player structure collision check (live bot)
+  // 2. Protected player structure collision check (live bot; lava is ALWAYS checked even though it is fluid)
   if (hasBot && input.isProtectedBlock) {
+    const isProtectedCheckTarget = (name: string): boolean =>
+      !isNonSolidOrFoliage(name) || name === 'lava' || name === 'flowing_lava';
     const protectedHits: string[] = [];
     for (const b of dedupedRaw) {
       const actual = safeBlockNameAt(bot!, b);
-      if (actual !== null && !isNonSolidOrFoliage(actual) && input.isProtectedBlock(b, actual)) {
+      if (
+        actual !== null &&
+        isProtectedCheckTarget(actual) &&
+        input.isProtectedBlock(b, actual) &&
+        !isExemptByRenovateZones(b, actual, {
+          ...(input.renovateZones ? { renovateZones: input.renovateZones } : {}),
+          ...(input.noTouchZones ? { noTouchZones: input.noTouchZones } : {}),
+          bot,
+        })
+      ) {
         protectedHits.push(`(${b.x},${b.y},${b.z}:${actual})`);
       }
     }
     for (const a of parsedAir) {
       const actual = safeBlockNameAt(bot!, a);
-      if (actual !== null && !isNonSolidOrFoliage(actual) && input.isProtectedBlock(a, actual)) {
+      if (
+        actual !== null &&
+        isProtectedCheckTarget(actual) &&
+        input.isProtectedBlock(a, actual) &&
+        !isExemptByRenovateZones(a, actual, {
+          ...(input.renovateZones ? { renovateZones: input.renovateZones } : {}),
+          ...(input.noTouchZones ? { noTouchZones: input.noTouchZones } : {}),
+          bot,
+        })
+      ) {
         protectedHits.push(`(${a.x},${a.y},${a.z}:${actual})`);
       }
     }

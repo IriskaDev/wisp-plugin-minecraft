@@ -1364,7 +1364,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcBlueprint = defineTool<Json, Json>({
     name: 'mc_blueprint',
     description:
-      '共享无模板蓝图规划与体检工具（同伴可共享协同）：搭建多格结构化建筑（房屋/凉亭/桥梁/沉船/塔楼等）优先走蓝图而非纯 place_blocks 手堆！先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）；支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。op="cancel" 仅在放弃计划或 status 确认长时间无活跃时使用。施工、续建或拆脚手架调 build_blueprint。',
+      '共享无模板蓝图规划与体检工具（同伴可共享协同）：搭建多格结构化建筑优先走蓝图而非纯 place_blocks 手堆！先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）。原地翻修已有蓝图请直接用 op="revise", scope="renovate", id="<原ID>"（勿另起新 ID）；原地改造非蓝图旧建筑可传 renovateZones。支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。施工、续建或拆脚手架调 build_blueprint。',
     mode: 'write',
     loops: ['main'],
     parameters: {
@@ -1440,6 +1440,40 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
                 additionalProperties: false,
               },
               radius: { type: 'integer', minimum: 0, maximum: 32, description: '围绕 center 的水平保护半径（默认 1）' },
+              yMin: { type: 'integer', description: '可选最小 Y' },
+              yMax: { type: 'integer', description: '可选最大 Y' },
+            },
+            additionalProperties: false,
+          },
+        },
+        renovateZones: {
+          type: 'array',
+          maxItems: 6,
+          description:
+            '可选：仅用于原地改造非蓝图旧建筑或主人授权翻新的建筑（最多 6 盒，单轴限 24 格）。容器/熔炉/床/告示牌/炼药锅/滴水石/岩浆及紧邻岩浆围挡墙永久受保护不可拆，且 noTouchZones 优先级永远更高。',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', maxLength: 80, description: '待改造旧建筑名称' },
+              min: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              max: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              center: {
+                type: 'object',
+                properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+                required: ['x', 'y', 'z'],
+                additionalProperties: false,
+              },
+              radius: { type: 'integer', minimum: 0, maximum: 12, description: '围绕 center 的水平改造半径（默认 1）' },
               yMin: { type: 'integer', description: '可选最小 Y' },
               yMax: { type: 'integer', description: '可选最大 Y' },
             },

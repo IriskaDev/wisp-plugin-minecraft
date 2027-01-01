@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { BEHAVIOR_IDENTIFIER_RE } from '../sandbox/types.js';
 import { normalizeMcBlockName } from './supervisor.js';
@@ -151,6 +151,49 @@ export class SelfPlacedStore {
     const wk = normalizeWorldKey(worldKey);
     const doc = await this.#readDoc(entityId);
     return normalizeStoredEntries(doc.worlds[wk]);
+  }
+
+  /**
+   * 加载同世界下所有其他实体的历史自放方块映射，用于跨重启团队共建互认。
+   * 仅读取合法实体目录下的 `mc-self-placed.json`，容忍单文件缺失或损坏。
+   */
+  async loadAllEntitiesForWorld(
+    worldKey?: string,
+    excludeEntityId?: string,
+  ): Promise<Array<{ readonly entityId: string; readonly entries: Map<string, string | null> }>> {
+    const wk = normalizeWorldKey(worldKey);
+    const exclude = typeof excludeEntityId === 'string' ? excludeEntityId.trim() : '';
+    const out: Array<{ readonly entityId: string; readonly entries: Map<string, string | null> }> = [];
+
+    if (this.dataDir === null) {
+      for (const [eid, doc] of this.#memoryDocs.entries()) {
+        if (eid === exclude) continue;
+        const entries = normalizeStoredEntries(doc.worlds[wk]);
+        if (entries.size > 0) out.push({ entityId: eid, entries });
+      }
+      return out;
+    }
+
+    const entitiesRoot = resolve(this.dataDir, 'entities');
+    let dirEntries: import('node:fs').Dirent[] = [];
+    try {
+      dirEntries = await readdir(entitiesRoot, { withFileTypes: true });
+    } catch {
+      return out;
+    }
+    for (const ent of dirEntries) {
+      if (!ent.isDirectory()) continue;
+      const eid = ent.name.trim();
+      if (eid === exclude || !BEHAVIOR_IDENTIFIER_RE.test(eid)) continue;
+      try {
+        const doc = await this.#readDoc(eid);
+        const entries = normalizeStoredEntries(doc.worlds[wk]);
+        if (entries.size > 0) out.push({ entityId: eid, entries });
+      } catch {
+        // 忽略单个损坏文件，不影响其余伙伴互认
+      }
+    }
+    return out;
   }
 
   async save(

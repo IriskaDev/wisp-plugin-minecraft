@@ -406,10 +406,14 @@ import {
   BlueprintStore,
   adoptLiveWorldIntoBlueprint,
   inspectBlueprintInterior,
+  findMatchingNoTouchZone,
+  isAdjacentToLava,
   isArtificialPlayerEditBlock,
   isBlueprintNewerThan,
+  isHardProtectedNeverRenovateBlock,
   matchesBlueprintBlock,
   normalizeBlueprintNoTouchZones,
+  normalizeBlueprintRenovateZones,
   parseBlueprintCreatedMs,
   verifyBlueprintIntegrity,
   type BlueprintBlockSpec,
@@ -2151,6 +2155,7 @@ export class CharacterRuntime {
     }[]
   >();
   readonly #ownBlueprintClearKeys = new Set<string>();
+  #ownBlueprintRenovateZones: BlueprintNoTouchZone[] = [];
   readonly #playerTouchedBlueprintCoords = new Map<string, BlueprintPlayerTouchRecord>();
   readonly #recentExplosions: Array<{ readonly pos: BlockPos; readonly atMs: number }> = [];
   #cachedOwnBlueprints: readonly BlueprintSpec[] = [];
@@ -2698,6 +2703,27 @@ export class CharacterRuntime {
         norm !== 'trapped_chest' &&
         norm !== 'barrel' &&
         norm !== 'ender_chest'
+      ) {
+        return true;
+      }
+      const liveBotForMatch =
+        this.#adaptedBot ??
+        (this.#connection.bot !== null ? createSafeMcBotView(this.#connection.bot) : null);
+      const inProtectedZone = this.#supervisor.protectedZones.findZoneContaining(pos) !== null;
+      if (
+        isTeamPlaced &&
+        !inProtectedZone &&
+        !isHardProtectedNeverRenovateBlock(norm) &&
+        !isAdjacentToLava(liveBotForMatch, pos)
+      ) {
+        return true;
+      }
+      if (
+        !this.#ownBlueprintClearKeys.has(k) &&
+        findMatchingNoTouchZone(pos, this.#ownBlueprintRenovateZones) !== null &&
+        !inProtectedZone &&
+        !isHardProtectedNeverRenovateBlock(norm) &&
+        !isAdjacentToLava(liveBotForMatch, pos)
       ) {
         return true;
       }
@@ -8016,6 +8042,7 @@ export class CharacterRuntime {
           ? args['footprintHint'].trim()
           : undefined;
       const explicitNoTouchZones = normalizeBlueprintNoTouchZones(args['noTouchZones']);
+      const renovateZones = normalizeBlueprintRenovateZones(args['renovateZones']);
 
       await this.#ensureSelfPlacedAndBlueprintsSynced(worldKey).catch(() => {});
 
@@ -8159,6 +8186,7 @@ export class CharacterRuntime {
         anchor,
         ...(footprintHint !== undefined ? { footprintHint } : {}),
         ...(mergedNoTouchZones.length > 0 ? { noTouchZones: mergedNoTouchZones } : {}),
+        ...(renovateZones.length > 0 ? { renovateZones } : {}),
         ...(knownFacilities.length > 0 ? { knownFacilities } : {}),
         terrainSummary,
         prompt,
@@ -8166,6 +8194,29 @@ export class CharacterRuntime {
         ...(existingSpec ? { existingSpec } : {}),
         ...(preserveBlocks !== undefined ? { preserveBlocks } : {}),
       });
+      if (opRaw === 'design' && ack.ok) {
+        const overlappingBp = this.#cachedOwnBlueprints.find(
+          (bp) =>
+            bp.status !== 'demolished' &&
+            anchor.x >= bp.bounds.min.x - 1 &&
+            anchor.x <= bp.bounds.max.x + 1 &&
+            anchor.y >= bp.bounds.min.y - 1 &&
+            anchor.y <= bp.bounds.max.y + 1 &&
+            anchor.z >= bp.bounds.min.z - 1 &&
+            anchor.z <= bp.bounds.max.z + 1,
+        );
+        if (overlappingBp) {
+          return toApiJson({
+            ...ack,
+            overlappingExistingBlueprint: {
+              id: overlappingBp.id,
+              label: overlappingBp.label,
+              status: overlappingBp.status,
+            },
+            detail: `${ack.detail} 提示：锚点位于已有蓝图「${overlappingBp.label}」(id="${overlappingBp.id}") 范围内；若意图原地翻修该蓝图本身，建议先 cancel 本次任务并改用 mc_blueprint({ op: "revise", scope: "renovate", id: "${overlappingBp.id}", ... })，以自动保留核心家具并清理旧结构。`,
+          });
+        }
+      }
       return toApiJson(ack);
     }
 
@@ -24435,13 +24486,20 @@ export class CharacterRuntime {
       if (prevWorldKey !== null && prevWorldKey !== worldKey && this.#selfPlacedDirty) {
         await this.#flushSelfPlacedPersistForWorld(prevWorldKey).catch(() => {});
       }
-      const [loadedSelfPlaced, specs] = await Promise.all([
+      const [loadedSelfPlaced, companionSelfPlaced, specs] = await Promise.all([
         this.#selfPlacedStore.load(this.#storageEntityId, worldKey).catch(() => new Map<string, string | null>()),
+        this.#blueprintCoBuild !== null
+          ? this.#selfPlacedStore.loadAllEntitiesForWorld(worldKey, this.#storageEntityId).catch(() => [])
+          : Promise.resolve([]),
         this.#blueprintStore.listSpecs(this.#storageEntityId, worldKey).catch(() => [] as readonly BlueprintSpec[]),
       ]);
       if (this.#disposed) return;
       const isSwitch = prevWorldKey !== null && prevWorldKey !== worldKey;
       this.#supervisor.hydrateSelfPlacedBlocks(loadedSelfPlaced.entries(), isSwitch);
+      this.#blueprintCoBuild?.hydrateTeamPlacedBlocks(worldKey, this.entityId, loadedSelfPlaced.entries());
+      for (const comp of companionSelfPlaced) {
+        this.#blueprintCoBuild?.hydrateTeamPlacedBlocks(worldKey, comp.entityId, comp.entries.entries());
+      }
       this.#applyOwnBlueprintSpecs(specs);
       this.#blueprintCoBuild?.registerCompanion(worldKey, this.entityId, this.#username);
       this.#selfPlacedHydratedWorldKey = worldKey;
@@ -25199,6 +25257,7 @@ export class CharacterRuntime {
     this.#ownBlueprintBlockSpecs.clear();
     this.#ownBlueprintBlockOwners.clear();
     this.#ownBlueprintClearKeys.clear();
+    const nextRenovateZones: BlueprintNoTouchZone[] = [];
     const activeSpecs = specs
       .filter((bp) => bp.status !== 'demolished')
       .sort((a, b) => {
@@ -25246,8 +25305,14 @@ export class CharacterRuntime {
             this.#ownBlueprintClearKeys.add(`${a.x},${a.y},${a.z}`);
           }
         }
+        if (bp.status !== 'completed' && bp.designBrief?.renovateZones) {
+          for (const rz of bp.designBrief.renovateZones) {
+            nextRenovateZones.push(rz);
+          }
+        }
       }
     }
+    this.#ownBlueprintRenovateZones = nextRenovateZones;
     for (const [k, list] of ownersBuilder.entries()) {
       list.reverse();
       this.#ownBlueprintBlockOwners.set(k, list);

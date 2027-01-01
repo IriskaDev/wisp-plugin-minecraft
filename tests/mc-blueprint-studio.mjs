@@ -10,6 +10,9 @@
 
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   BlueprintSiteSandbox,
   MC_BLUEPRINT_TOOL_NAMES,
@@ -23,7 +26,16 @@ import {
   runBlueprintDraftJs,
   validateBlueprintDraft,
 } from '../dist/index.js';
-import { normalizeBlueprintNoTouchZones, matchesBlueprintBlock, verifyBlueprintIntegrity } from '../dist/runtime/blueprint-store.js';
+import {
+  normalizeBlueprintNoTouchZones,
+  normalizeBlueprintRenovateZones,
+  isHardProtectedNeverRenovateBlock,
+  isAdjacentToLava,
+  matchesBlueprintBlock,
+  verifyBlueprintIntegrity,
+} from '../dist/runtime/blueprint-store.js';
+import { SelfPlacedStore } from '../dist/runtime/self-placed-store.js';
+import { BlueprintCoBuildCoordinator } from '../dist/runtime/blueprint-cobuild.js';
 import { run as runBuildBlueprintBehavior } from '../dist/builtin-behaviors/build_blueprint.js';
 import {
   McAssetCatalog,
@@ -1420,6 +1432,154 @@ await test('11. Blueprint defaults to strict exact materials, isolates stone/gla
   assert.equal(craftRes.ok, true, JSON.stringify(craftRes));
   assert.equal(craftLog.length, 1);
   assert.equal(craftLog[0].itemName, 'spruce_stairs');
+});
+
+// ---------------------------------------------------------------------------
+// Test 12: Cross-restart team self-placed hydration + renovateZones + permanent lava/container locks
+// ---------------------------------------------------------------------------
+await test('12. Cross-restart team hydration recognizes partner builds, renovateZones unlocks old shells but permanently locks lava/dripstone/cauldron/adjacent walls/chests', async () => {
+  // 1) Cross-restart companion self-placed hydration via disk SelfPlacedStore
+  const dir = await mkdtemp(join(tmpdir(), 'mc-studio-renovate-'));
+  try {
+    const store1 = new SelfPlacedStore({ dataDir: dir });
+    const entABlocks = new Map();
+    for (let x = 843; x <= 847; x += 1) {
+      entABlocks.set(`${x},64,-40`, 'birch_planks');
+    }
+    const entBBlocks = new Map();
+    for (let z = -42; z <= -38; z += 1) {
+      entBBlocks.set(`845,64,${z}`, 'oak_fence');
+    }
+    await store1.save('ent_alpha', 'w1', entABlocks);
+    await store1.save('ent_beta', 'w1', entBBlocks);
+
+    // Simulate process restart with brand-new store & coordinator
+    const store2 = new SelfPlacedStore({ dataDir: dir });
+    const coord = new BlueprintCoBuildCoordinator();
+    const companionsForBeta = await store2.loadAllEntitiesForWorld('w1', 'ent_beta');
+    assert.equal(companionsForBeta.length, 1);
+    assert.equal(companionsForBeta[0].entityId, 'ent_alpha');
+    const hydrated = coord.hydrateTeamPlacedBlocks('w1', companionsForBeta[0].entityId, companionsForBeta[0].entries.entries());
+    assert.equal(hydrated, 5);
+    assert.equal(coord.isTeamPlacedBlock('w1', { x: 843, y: 64, z: -40 }, 'birch_planks'), true);
+    assert.equal(coord.isTeamPlacedBlock('w1', { x: 847, y: 64, z: -40 }, 'birch_planks'), true);
+    // Player's unlogged lava farm block is NEVER marked team-placed
+    assert.equal(coord.isTeamPlacedBlock('w1', { x: 860, y: 64, z: -40 }, 'stone_bricks'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 2) renovateZones unlocks old pavilion shell, but permanently protects lava, adjacent retaining wall, dripstone, cauldron, and chest
+  const map = new Map();
+  for (let x = 835; x <= 865; x += 1) {
+    for (let z = -50; z <= -30; z += 1) {
+      map.set(`${x},63,${z}`, { name: 'grass_block' });
+    }
+  }
+  // Old pavilion shell at (843..845, 64, -40)
+  map.set('843,64,-40', { name: 'birch_planks' });
+  map.set('844,64,-40', { name: 'oak_fence' });
+  map.set('845,64,-40', { name: 'stone_bricks' });
+  // Player's infinite lava farm right next door (even intentionally swallowed by an overly broad renovateZone!)
+  map.set('850,64,-40', { name: 'lava', metadata: 0 });
+  map.set('849,64,-40', { name: 'stone_bricks' }); // directly adjacent retaining wall!
+  map.set('850,65,-40', { name: 'dripstone_block' });
+  map.set('850,66,-40', { name: 'pointed_dripstone' });
+  map.set('850,67,-40', { name: 'lava_cauldron' });
+  map.set('852,64,-40', { name: 'chest' });
+  // Block inside noTouchZones overlapping renovateZones
+  map.set('846,64,-40', { name: 'birch_planks' });
+
+  const bot = createGridBot(map);
+  const renovateZones = normalizeBlueprintRenovateZones([
+    { label: '过宽改造区', min: { x: 842, y: 64, z: -42 }, max: { x: 855, y: 68, z: -38 } },
+  ]);
+  const noTouchZones = normalizeBlueprintNoTouchZones([
+    { label: '显式禁动柱', min: { x: 846, y: 64, z: -40 }, max: { x: 846, y: 64, z: -40 } },
+  ]);
+  const isProt = (_p, n) =>
+    n === 'birch_planks' ||
+    n === 'oak_fence' ||
+    n === 'stone_bricks' ||
+    n === 'lava' ||
+    n === 'dripstone_block' ||
+    n === 'pointed_dripstone' ||
+    n === 'lava_cauldron' ||
+    n === 'chest';
+
+  const sandbox = new BlueprintSiteSandbox({
+    bot,
+    anchor: { x: 845, y: 64, z: -40 },
+    renovateZones,
+    noTouchZones,
+    isProtectedPlayerBlock: isProt,
+  });
+
+  // Old pavilion ordinary shell -> unlocked as own_structure
+  assert.equal(sandbox.liveVoxels.get('843,64,-40')?.category, 'own_structure');
+  assert.equal(sandbox.liveVoxels.get('844,64,-40')?.category, 'own_structure');
+  assert.equal(sandbox.liveVoxels.get('845,64,-40')?.category, 'own_structure');
+  // Lava farm & chest & noTouchZones -> STILL strictly protected_player_block
+  assert.equal(isHardProtectedNeverRenovateBlock('lava_cauldron'), true);
+  assert.equal(isHardProtectedNeverRenovateBlock('pointed_dripstone'), true);
+  assert.equal(isHardProtectedNeverRenovateBlock('dripstone_block'), true);
+  assert.equal(isHardProtectedNeverRenovateBlock('chest'), true);
+  assert.equal(isAdjacentToLava(bot, { x: 849, y: 64, z: -40 }), true);
+  assert.equal(sandbox.liveVoxels.get('850,64,-40')?.category, 'protected_player_block');
+  assert.equal(sandbox.liveVoxels.get('849,64,-40')?.category, 'protected_player_block', 'wall adjacent to lava must stay protected');
+  assert.equal(sandbox.liveVoxels.get('850,65,-40')?.category, 'protected_player_block');
+  assert.equal(sandbox.liveVoxels.get('850,66,-40')?.category, 'protected_player_block');
+  assert.equal(sandbox.liveVoxels.get('850,67,-40')?.category, 'protected_player_block');
+  assert.equal(sandbox.liveVoxels.get('852,64,-40')?.category, 'protected_player_block');
+  assert.equal(sandbox.liveVoxels.get('846,64,-40')?.category, 'protected_player_block', 'noTouchZones must override renovateZones');
+
+  const envCtx = sandbox.formatEnvironmentContext();
+  assert.ok(envCtx.includes('显式允许原地改造区'));
+  assert.ok(envCtx.includes('炼药锅/滴水石/岩浆'));
+
+  // validateBlueprintDraft allows renovating ordinary old pavilion shell
+  const okDraft = validateBlueprintDraft({
+    id: 'renovate_ok',
+    worldKey: 'w1',
+    bot,
+    origin: { x: 843, y: 64, z: -40 },
+    blocks: [{ x: 843, y: 64, z: -40, role: 'floor', itemName: 'spruce_planks' }],
+    reservedAir: [{ x: 844, y: 64, z: -40, reason: 'terrain_clear' }],
+    renovateZones,
+    noTouchZones,
+    isProtectedBlock: isProt,
+  });
+  assert.equal(okDraft.ok, true, `should allow renovating old shell: ${JSON.stringify(okDraft)}`);
+
+  // validateBlueprintDraft HARD-REJECTS touching lava retaining wall, dripstone, cauldron, chest, or noTouchZone
+  for (const [label, tx, ty, tz] of [
+    ['lava retaining wall', 849, 64, -40],
+    ['lava source', 850, 64, -40],
+    ['dripstone block', 850, 65, -40],
+    ['pointed dripstone', 850, 66, -40],
+    ['lava cauldron', 850, 67, -40],
+    ['chest', 852, 64, -40],
+    ['noTouch override', 846, 64, -40],
+  ]) {
+    const blocked = validateBlueprintDraft({
+      id: 'renovate_bad',
+      worldKey: 'w1',
+      bot,
+      origin: { x: tx, y: ty, z: tz },
+      blocks: [{ x: tx, y: ty, z: tz, role: 'floor', itemName: 'spruce_planks' }],
+      reservedAir: [],
+      renovateZones,
+      noTouchZones,
+      isProtectedBlock: isProt,
+    });
+    assert.equal(blocked.ok, false, `must hard-reject renovating ${label}`);
+  }
+
+  // mc_blueprint schema exposes renovateZones without leaking forbidden terms
+  const bpTool = createMcTools({}).find((t) => t.name === 'mc_blueprint');
+  assert.ok(bpTool.parameters.properties.renovateZones);
+  assert.equal(bpTool.description.includes('小脑'), false);
+  assert.equal(bpTool.parameters.properties.renovateZones.description.includes('小脑'), false);
 });
 
 console.log(`\n[MC Blueprint Studio] 总结: ${passed}/${passed + failed} 通过`);

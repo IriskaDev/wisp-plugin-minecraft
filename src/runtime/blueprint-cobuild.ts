@@ -15,7 +15,7 @@ import { isNaturallyEvolvedBlockMatch, normalizeMcBlockName } from './supervisor
 export const DEFAULT_COBUILD_CLAIM_TTL_MS = 20_000;
 export const DEFAULT_COBUILD_BUILDER_TTL_MS = 45_000;
 export const DEFAULT_COBUILD_MAX_BATCH_CLAIMS = 16;
-const MAX_TEAM_PLACED_PER_WORLD = 8_192;
+const MAX_TEAM_PLACED_PER_WORLD = 32_768;
 const MAX_TEAM_SCAFFOLDS_PER_WORLD = 1_024;
 
 export interface CoBuildActiveBuilder {
@@ -588,6 +588,41 @@ export class BlueprintCoBuildCoordinator {
       if (oldestKey === undefined) break;
       map.delete(oldestKey);
     }
+  }
+
+  /**
+   * 批量从持久化自放账本水合某伙伴的历史方块记录（供重启后跨伙伴互认手搭建筑）。
+   * 保留内存中更鲜活的在线记录，避免覆盖最新变更。
+   */
+  hydrateTeamPlacedBlocks(
+    worldKey: string,
+    entityId: string,
+    entries: Iterable<readonly [string, string | null]>,
+  ): number {
+    if (!worldKey || !entityId) return 0;
+    let map = this.#teamPlacedByWorld.get(worldKey);
+    if (!map) {
+      map = new Map<string, TeamBlockEntry>();
+      this.#teamPlacedByWorld.set(worldKey, map);
+    }
+    let added = 0;
+    const nowMs = this.#now();
+    for (const [k, rawName] of entries) {
+      if (map.has(k)) continue;
+      const norm = rawName !== null ? normalizeMcBlockName(rawName) : '';
+      map.set(k, {
+        blockName: norm !== '' ? norm : null,
+        entityId,
+        placedAtMs: nowMs,
+      });
+      added += 1;
+      while (map.size > MAX_TEAM_PLACED_PER_WORLD) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    }
+    return added;
   }
 
   /** 移除某坐标的团队已放记录（挖掘/拆除时同步）。 */
