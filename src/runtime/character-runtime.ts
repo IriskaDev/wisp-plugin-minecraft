@@ -228,6 +228,7 @@ import {
   castFishing,
   dismountVehicle,
   dropItem,
+  elytraGlide,
   harvestMatureCrop,
   interactEntity,
   isActivatableBlockName,
@@ -235,6 +236,7 @@ import {
   mountVehicle,
   parseFaceVector,
   placeBoat,
+  placeHangingEntity,
   readBedOccupiedState,
   readBlockOpenState,
   readCurrentVehicleInfo,
@@ -243,10 +245,17 @@ import {
   scanNearbyCrops,
   sleepInBed,
   steerBoat,
+  steerMount,
   updateSignBlock,
+  useHeldItem,
   useItemOnBlock,
   wakeFromBed,
 } from '../primitives/interaction.js';
+import {
+  tradeVillager,
+  useWorkstation,
+  writeBook,
+} from '../primitives/workstations.js';
 import {
   classifyNaturalResourceBlock,
   isAnyToolName,
@@ -1672,6 +1681,16 @@ function createRunScopedBot(
     'openContainer',
     'openChest',
     'openFurnace',
+    'openAnvil',
+    'openVillager',
+    'openEntity',
+    'openEnchantmentTable',
+    'trade',
+    'writeBook',
+    'signBook',
+    'elytraFly',
+    'activateEntity',
+    'placeEntity',
     'transfer',
     'clickWindow',
     'putSelectedItemRange',
@@ -9651,16 +9670,53 @@ export class CharacterRuntime {
         `- 建筑蓝图（mc_blueprint / build_blueprint）：${itemsSummary.join('、')}${moreSuffix}`,
       );
     }
-    const activeDesignIds =
-      this.#getActiveBlueprintDesignIds?.() ??
-      (() => {
-        const single = this.#getActiveBlueprintDesignId?.() ?? null;
-        return single !== null && single !== '' ? [single] : [];
-      })();
-    if (activeDesignIds.length > 0) {
+    const activeDesigns = this.#getBlueprintDesignStatus?.() ?? [];
+    if (activeDesigns.length > 0) {
+      const phaseLabel = (phase: string): string => {
+        switch (phase) {
+          case 'queued':
+            return '排队中';
+          case 'thinking':
+            return '深度思考中';
+          case 'probing':
+            return '勘测地形中';
+          case 'drafting':
+            return '起草脚本中';
+          case 'validating':
+            return '校验出图中';
+          case 'reviewing':
+            return '看图自审中';
+          case 'committing':
+            return '留档提交中';
+          case 'waiting_retry':
+            return '等待重试';
+          default:
+            return phase;
+        }
+      };
+      const items = activeDesigns.map((d) => {
+        const idle =
+          typeof d.idleSeconds === 'number'
+            ? d.idleSeconds
+            : Math.max(0, Math.round((nowMs - d.lastActivityAtMs) / 1000));
+        const extra = d.activitySummary ? d.activitySummary : phaseLabel(d.phase);
+        return `${d.id}(${extra}，活跃于 ${idle}s 前)`;
+      });
       lines.push(
-        `- 蓝图起草中：${activeDesignIds.join('、')}（画好后会自动提醒，同 ID 勿重复提交；不同蓝图可并行起草）`,
+        `- 蓝图起草中：${items.join('、')}（精装设计常需数分钟，只要仍在活跃推进请勿 cancel，可先备料或忙别的，出图后会自动提醒；同 ID 勿重复提交）`,
       );
+    } else {
+      const activeDesignIds =
+        this.#getActiveBlueprintDesignIds?.() ??
+        (() => {
+          const single = this.#getActiveBlueprintDesignId?.() ?? null;
+          return single !== null && single !== '' ? [single] : [];
+        })();
+      if (activeDesignIds.length > 0) {
+        lines.push(
+          `- 蓝图起草中：${activeDesignIds.join('、')}（精装设计常需数分钟，只要仍在活跃推进请勿 cancel，画好后会自动提醒；同 ID 勿重复提交）`,
+        );
+      }
     }
 
     if (this.#pendingTacticNotice !== null) {
@@ -14474,14 +14530,49 @@ export class CharacterRuntime {
         findUtilityBlock: async (args) => {
           const a = asRecord(args);
           const rawKind = typeof a['kind'] === 'string' ? a['kind'].trim() : 'crafting_table';
-          const allowedKinds = new Set(['crafting_table', 'furnace', 'chest', 'bed', 'door', 'anvil']);
+          const allowedKinds = new Set([
+            'crafting_table',
+            'furnace',
+            'chest',
+            'bed',
+            'door',
+            'anvil',
+            'ender_chest',
+            'shulker_box',
+            'cartography_table',
+            'enchanting_table',
+            'grindstone',
+            'brewing_stand',
+            'stonecutter',
+            'smithing_table',
+            'loom',
+            'lectern',
+            'jukebox',
+            'composter',
+            'cauldron',
+            'bell',
+          ]);
           const kind = (allowedKinds.has(rawKind) ? rawKind : 'crafting_table') as
             | 'crafting_table'
             | 'furnace'
             | 'chest'
             | 'bed'
             | 'door'
-            | 'anvil';
+            | 'anvil'
+            | 'ender_chest'
+            | 'shulker_box'
+            | 'cartography_table'
+            | 'enchanting_table'
+            | 'grindstone'
+            | 'brewing_stand'
+            | 'stonecutter'
+            | 'smithing_table'
+            | 'loom'
+            | 'lectern'
+            | 'jukebox'
+            | 'composter'
+            | 'cauldron'
+            | 'bell';
           const maxDistance = clampFinite(a['maxDistance'], 12, 1, 48);
           const includeBaseAnchor = a['includeBaseAnchor'] !== false;
           const excludePositions = this.#parseExcludePositions(a['excludePositions']);
@@ -19520,6 +19611,294 @@ export class CharacterRuntime {
             return wrapResult(res);
           }),
 
+        useHeldItem: async (args, callSignal) =>
+          await this.#runSandboxHandAction('useHeldItem', 7_000, callSignal, async (scopedSignal) => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const res = await useHeldItem(bot)(toApiJson(a), makePrimCtx(6_500, scopedSignal));
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+              this.#activeBehavior?.handle.touchProgress?.();
+              const outObj = asRecord(res.output);
+              const usedItem = typeof outObj['itemName'] === 'string' ? outObj['itemName'] : 'item';
+              const createdItem = typeof outObj['createdItem'] === 'string' ? outObj['createdItem'] : '';
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'use_item',
+                kind: 'task',
+                collapseKey: `mc:use_held_item:${usedItem}`,
+                summary:
+                  createdItem !== ''
+                    ? `使用了${formatMcReadableName(usedItem, 'item')}，获得${formatMcReadableName(createdItem, 'item')}`
+                    : `使用了手持${formatMcReadableName(usedItem, 'item')}`,
+                count: 1,
+                outcome: 'completed',
+                salience: 'normal',
+              });
+            }
+            return wrapResult(res);
+          }),
+
+        placeHangingEntity: async (args, callSignal) =>
+          await this.#runSandboxHandAction('placeHangingEntity', 6_000, callSignal, async (scopedSignal) => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const posObj = extractFinitePos(a['position'] ?? a['blockPos'] ?? a);
+            if (posObj !== null) {
+              const radiusBlocked = this.#guardRadiusOrBlock('placeHangingEntity', {
+                x: Math.floor(posObj.x),
+                y: Math.floor(posObj.y),
+                z: Math.floor(posObj.z),
+              });
+              if (radiusBlocked !== null) return radiusBlocked;
+            }
+            const anchor = this.#getAutonomyAnchor();
+            const res = await placeHangingEntity(bot, {
+              checkWithinRadius: (pos) => this.#supervisor.checkWithinAutonomyRadius(pos, anchor),
+            })(toApiJson(a), makePrimCtx(5_500, scopedSignal));
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+              this.#activeBehavior?.handle.touchProgress?.();
+              const outObj = asRecord(res.output);
+              const itemName = typeof outObj['itemName'] === 'string' ? outObj['itemName'] : 'item_frame';
+              const coordText = formatMcBlockCoords(outObj['position']);
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'decorate_wall',
+                kind: 'task',
+                collapseKey: `mc:hanging:${itemName}`,
+                summary: `放置了${formatMcReadableName(itemName, 'item')}${coordText}`,
+                count: 1,
+                outcome: 'completed',
+                salience: 'normal',
+              });
+            }
+            return wrapResult(res);
+          }),
+
+        tradeVillager: async (args, callSignal) =>
+          await this.#runSandboxHandAction('tradeVillager', 12_000, callSignal, async (scopedSignal) => {
+            if (this.#isWatchdogRecoveringActive()) {
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: 'recovering',
+                detail: '看门狗脱困中，暂不执行交易窗口操作',
+              };
+            }
+            const bot = getBot();
+            const a = asRecord(args);
+            const anchor = this.#getAutonomyAnchor();
+            const startEpoch = this.#watchdogRecoveryEpoch;
+            const baseCtx = makePrimCtx(11_000, scopedSignal);
+            const windowCtx: PrimitiveContext = {
+              ...baseCtx,
+              checkAlive: () => {
+                const c = baseCtx.checkAlive();
+                if (!c.ok) return c;
+                if (this.#isWatchdogRecoveringActive() || this.#watchdogRecoveryEpoch !== startEpoch) {
+                  return { ok: false, reason: 'recovering' };
+                }
+                return { ok: true };
+              },
+            };
+            const res = await tradeVillager(bot, {
+              checkWithinRadius: (pos) => this.#supervisor.checkWithinAutonomyRadius(pos, anchor),
+            })(toApiJson(a), windowCtx);
+            if (res.outcome === 'success') {
+              if (!this.#isWatchdogRecoveringActive() && this.#watchdogRecoveryEpoch === startEpoch) {
+                this.#supervisor.noteProgress(this.#selfPosition());
+              }
+              this.#activeBehavior?.handle.touchProgress?.();
+              const outObj = asRecord(res.output);
+              if (outObj['mode'] === 'trade') {
+                const outItem = typeof outObj['outputItem'] === 'string' ? outObj['outputItem'] : 'item';
+                const totalCnt = typeof outObj['totalOutputCount'] === 'number' ? outObj['totalOutputCount'] : 1;
+                const entName = typeof outObj['entityName'] === 'string' ? outObj['entityName'] : 'villager';
+                this.#emitActionRecord({
+                  activityName: this.#activeBehavior?.name ?? 'trade_villager',
+                  kind: 'acquire',
+                  collapseKey: `mc:trade:${entName}:${outItem}`,
+                  summary: `与${formatMcReadableName(entName, 'entity')}交易获得 ${formatMcReadableName(outItem, 'item')} x${totalCnt}`,
+                  count: totalCnt,
+                  outcome: 'completed',
+                  salience: 'normal',
+                });
+              }
+            }
+            return wrapResult(res);
+          }),
+
+        useWorkstation: async (args, callSignal) =>
+          await this.#runSandboxHandAction('useWorkstation', 12_000, callSignal, async (scopedSignal) => {
+            if (this.#isWatchdogRecoveringActive()) {
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: 'recovering',
+                detail: '看门狗脱困中，暂不执行工作站窗口操作',
+              };
+            }
+            const bot = getBot();
+            const a = asRecord(args);
+            const posObj = extractFinitePos(a['position'] ?? a);
+            if (posObj === null) {
+              return { ok: false, outcome: 'failure', reason: 'invalid_position' };
+            }
+            const intPos = {
+              x: Math.floor(posObj.x),
+              y: Math.floor(posObj.y),
+              z: Math.floor(posObj.z),
+            };
+            const radiusBlocked = this.#guardRadiusOrBlock('useWorkstation', intPos);
+            if (radiusBlocked !== null) return radiusBlocked;
+            const blk = bot.blockAt(toVec3(bot, intPos));
+            const bGuard = this.#supervisor.checkBelongingAccessAllowed({
+              position: intPos,
+              blockName: blk?.name ?? null,
+              bot,
+              kind: 'container',
+              ignoreDanger: brainIgnoreDanger,
+            });
+            if (!bGuard.ok) {
+              return this.#recordAndRejectGuard('useWorkstation', bGuard);
+            }
+            const anchor = this.#getAutonomyAnchor();
+            const startEpoch = this.#watchdogRecoveryEpoch;
+            const baseCtx = makePrimCtx(11_000, scopedSignal);
+            const windowCtx: PrimitiveContext = {
+              ...baseCtx,
+              checkAlive: () => {
+                const c = baseCtx.checkAlive();
+                if (!c.ok) return c;
+                if (this.#isWatchdogRecoveringActive() || this.#watchdogRecoveryEpoch !== startEpoch) {
+                  return { ok: false, reason: 'recovering' };
+                }
+                return { ok: true };
+              },
+            };
+            const res = await useWorkstation(bot, {
+              checkWithinRadius: (pos) => this.#supervisor.checkWithinAutonomyRadius(pos, anchor),
+            })(toApiJson(a), windowCtx);
+            if (res.outcome === 'success') {
+              if (!this.#isWatchdogRecoveringActive() && this.#watchdogRecoveryEpoch === startEpoch) {
+                this.#supervisor.noteProgress(this.#selfPosition());
+              }
+              this.#activeBehavior?.handle.touchProgress?.();
+              const outObj = asRecord(res.output);
+              const station = typeof outObj['station'] === 'string' ? outObj['station'] : 'workstation';
+              const resultItem = typeof outObj['resultItem'] === 'string' ? outObj['resultItem'] : '';
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'use_workstation',
+                kind: 'task',
+                collapseKey: `mc:workstation:${station}:${intPos.x},${intPos.y},${intPos.z}`,
+                summary:
+                  resultItem !== ''
+                    ? `在${formatMcReadableName(station, 'block')}处理获得${formatMcReadableName(resultItem, 'item')}`
+                    : `使用了${formatMcReadableName(station, 'block')}`,
+                count: 1,
+                outcome: 'completed',
+                salience: 'normal',
+              });
+            }
+            return wrapResult(res);
+          }),
+
+        writeBook: async (args, callSignal) =>
+          await this.#runSandboxHandAction('writeBook', 10_000, callSignal, async (scopedSignal) => {
+            if (this.#isWatchdogRecoveringActive()) {
+              return {
+                ok: false,
+                outcome: 'interrupted',
+                reason: 'recovering',
+                detail: '看门狗脱困中，暂不执行书籍操作',
+              };
+            }
+            const bot = getBot();
+            const a = asRecord(args);
+            const posObj = a['position'] !== undefined && a['position'] !== null ? extractFinitePos(a['position']) : null;
+            if (posObj !== null) {
+              const radiusBlocked = this.#guardRadiusOrBlock('writeBook', {
+                x: Math.floor(posObj.x),
+                y: Math.floor(posObj.y),
+                z: Math.floor(posObj.z),
+              });
+              if (radiusBlocked !== null) return radiusBlocked;
+            }
+            const anchor = this.#getAutonomyAnchor();
+            const res = await writeBook(bot, {
+              checkWithinRadius: (pos) => this.#supervisor.checkWithinAutonomyRadius(pos, anchor),
+            })(toApiJson(a), makePrimCtx(9_000, scopedSignal));
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+              this.#activeBehavior?.handle.touchProgress?.();
+              const outObj = asRecord(res.output);
+              const opMode = typeof outObj['mode'] === 'string' ? outObj['mode'] : 'write';
+              const title = typeof outObj['title'] === 'string' ? outObj['title'] : '';
+              const summary =
+                opMode === 'sign'
+                  ? `签署成书《${title}》`
+                  : opMode === 'read'
+                    ? `阅读了书籍${title ? `《${title}》` : ''}`
+                    : '在书与笔中写下内容';
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'write_book',
+                kind: 'task',
+                collapseKey: `mc:book:${opMode}`,
+                summary,
+                count: 1,
+                outcome: 'completed',
+                salience: opMode === 'sign' ? 'high' : 'normal',
+              });
+            }
+            return wrapResult(res);
+          }),
+
+        steerMount: async (args, callSignal) =>
+          await this.#trackMoveOp(async () => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const durationMs = clampFinite(a['durationMs'] ?? a['timeoutMs'], 10_000, 300, 30_000);
+            const rawPos = a['position'];
+            if (rawPos !== undefined && rawPos !== null) {
+              const posObj = extractFinitePos(rawPos);
+              if (posObj !== null) {
+                const blocked = this.#guardRadiusOrBlock('steerMount', posObj);
+                if (blocked !== null) return blocked;
+              }
+            }
+            const res = await steerMount(bot)(
+              toApiJson({ ...a, durationMs }),
+              makePrimCtx(durationMs + 1_000, callSignal),
+            );
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+            }
+            return wrapResult(res);
+          }),
+
+        elytraGlide: async (args, callSignal) =>
+          await this.#trackMoveOp(async () => {
+            const bot = getBot();
+            const a = asRecord(args);
+            const durationMs = clampFinite(a['durationMs'] ?? a['timeoutMs'], 5_000, 500, 20_000);
+            const res = await elytraGlide(bot)(
+              toApiJson({ ...a, durationMs }),
+              makePrimCtx(durationMs + 1_500, callSignal),
+            );
+            if (res.outcome === 'success') {
+              this.#supervisor.noteProgress(this.#selfPosition());
+              this.#emitActionRecord({
+                activityName: this.#activeBehavior?.name ?? 'use_item',
+                kind: 'task',
+                collapseKey: 'mc:elytra:glide',
+                summary: '使用鞘翅滑翔移动',
+                count: 1,
+                outcome: 'completed',
+                salience: 'normal',
+              });
+            }
+            return wrapResult(res);
+          }),
+
         castFishing: async (args, callSignal) => {
           const a = asRecord(args);
           const budgetMs = clampFinite(a['timeoutMs'], 46_000, 3_000, 62_000);
@@ -20260,7 +20639,27 @@ export class CharacterRuntime {
   }
 
   #findNearestUtilityBlock(
-    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door' | 'anvil',
+    kind:
+      | 'crafting_table'
+      | 'furnace'
+      | 'chest'
+      | 'bed'
+      | 'door'
+      | 'anvil'
+      | 'ender_chest'
+      | 'shulker_box'
+      | 'cartography_table'
+      | 'enchanting_table'
+      | 'grindstone'
+      | 'brewing_stand'
+      | 'stonecutter'
+      | 'smithing_table'
+      | 'loom'
+      | 'lectern'
+      | 'jukebox'
+      | 'composter'
+      | 'cauldron'
+      | 'bell',
     radius: number,
     options?: {
       readonly onlyClosed?: boolean;
@@ -20300,13 +20699,42 @@ export class CharacterRuntime {
         case 'furnace':
           return n === 'furnace' || n === 'blast_furnace' || n === 'smoker';
         case 'chest':
-          return n === 'chest' || n === 'trapped_chest' || n === 'barrel';
+          return (
+            n === 'chest' ||
+            n === 'trapped_chest' ||
+            n === 'barrel' ||
+            n === 'shulker_box' ||
+            n.endsWith('_shulker_box')
+          );
+        case 'ender_chest':
+          return n === 'ender_chest';
+        case 'shulker_box':
+          return n === 'shulker_box' || n.endsWith('_shulker_box');
         case 'bed':
           return n === 'bed' || n.endsWith('_bed');
         case 'door':
           return isDoorBlockName(n) || isFenceGateBlockName(n);
         case 'anvil':
           return n === 'anvil' || n === 'chipped_anvil' || n === 'damaged_anvil';
+        case 'cauldron':
+          return (
+            n === 'cauldron' ||
+            n === 'water_cauldron' ||
+            n === 'lava_cauldron' ||
+            n === 'powder_snow_cauldron'
+          );
+        case 'cartography_table':
+        case 'enchanting_table':
+        case 'grindstone':
+        case 'brewing_stand':
+        case 'stonecutter':
+        case 'smithing_table':
+        case 'loom':
+        case 'lectern':
+        case 'jukebox':
+        case 'composter':
+        case 'bell':
+          return n === kind;
       }
     };
 
@@ -20411,7 +20839,27 @@ export class CharacterRuntime {
   }
 
   async #findNearestUtilityBlockWithLedger(
-    kind: 'crafting_table' | 'furnace' | 'chest' | 'bed' | 'door' | 'anvil',
+    kind:
+      | 'crafting_table'
+      | 'furnace'
+      | 'chest'
+      | 'bed'
+      | 'door'
+      | 'anvil'
+      | 'ender_chest'
+      | 'shulker_box'
+      | 'cartography_table'
+      | 'enchanting_table'
+      | 'grindstone'
+      | 'brewing_stand'
+      | 'stonecutter'
+      | 'smithing_table'
+      | 'loom'
+      | 'lectern'
+      | 'jukebox'
+      | 'composter'
+      | 'cauldron'
+      | 'bell',
     radius: number,
     options?: {
       readonly includeBaseAnchor?: boolean;
@@ -24930,6 +25378,23 @@ export class CharacterRuntime {
           wakeReason: 'blueprint-ready',
           blueprintId: result.id,
           ok: true,
+        },
+      });
+    } else if (result.reason === 'blueprint_design_declined') {
+      this.#emitObservation({
+        kind: 'narrative',
+        sourceActorId: this.entityId,
+        occurredAtMs: this.#now(),
+        content: [
+          `[蓝图规划未提交 · 设计师判定受限]`,
+          `- 蓝图 ID: ${result.id} (${result.reason})`,
+          `- 设计师说明: ${result.detail}`,
+          `- 下一步: 当前需求无法通过蓝图工具直接完成，请按设计师说明调整需求或告知队友/主人后再重新发起。`,
+        ].join('\n'),
+        meta: {
+          wakeReason: 'blueprint-ready',
+          blueprintId: result.id,
+          ok: false,
         },
       });
     } else {

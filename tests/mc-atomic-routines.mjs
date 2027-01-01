@@ -1971,7 +1971,7 @@ await test('17. CharacterRuntime 行动队列连续执行 + append + stopOnFailu
   assert.equal(MC_TOOL_NAMES.includes('mc_tactic'), true, 'MC_TOOL_NAMES 必须包含 mc_tactic');
   assert.equal(MC_TOOL_NAMES.includes('mc_inspect_blocks'), true, 'MC_TOOL_NAMES 必须包含 mc_inspect_blocks');
   assert.equal(MC_TOOL_NAMES.includes('mc_inventory'), true, 'MC_TOOL_NAMES 必须包含 mc_inventory');
-  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 37, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 37 个');
+  assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 42, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 42 个');
 
   const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-queue-'));
   let nowMs = 1_796_700_000_000;

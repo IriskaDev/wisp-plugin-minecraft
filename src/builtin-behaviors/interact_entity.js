@@ -1,11 +1,11 @@
 export const meta = {
   name: 'interact_entity',
-  description: '走近并用指定物品或空手右键交互生物实体（驯狼/驯猫、切宠物坐下或站起、喂动物繁殖、剪羊毛、挤牛奶、刷犰狳鳞甲、穿狼铠、拴绳、用已刻字命名牌命名）。禁止对真人玩家使用。',
+  description: '走近并用指定物品或空手右键交互生物或展示实体（驯狼/驯猫、切宠物坐立、喂动物繁殖、剪毛、挤奶、刷犰狳、穿狼铠、马鞍/马铠/驴箱、物品展示框放图与旋转、盔甲架穿戴、拴绳、已刻字命名牌命名；村民交易请用 trade_villager）。禁止对真人玩家使用。',
   params: {
     species: {
       type: 'string',
       default: '',
-      description: '目标生物物种名或中文别名（如 wolf/狼、cat/猫、cow/牛、sheep/羊、pig/猪、chicken/鸡、armadillo/犰狳）',
+      description: '目标生物或展示实体名/中文别名（如 wolf/狼、cat/猫、horse/马、donkey/驴、item_frame/展示框、glow_item_frame/荧光展示框、armor_stand/盔甲架）',
     },
     handle: {
       type: 'string',
@@ -15,7 +15,7 @@ export const meta = {
     itemName: {
       type: 'string',
       default: '',
-      description: '手中使用的物品 ID 或中文别名（如 bone/骨头、wheat/小麦、carrot/胡萝卜、cod/生鳕鱼、shears/剪刀、bucket/桶、brush/刷子、wolf_armor/狼铠、name_tag/命名牌）',
+      description: '手中使用的物品 ID 或中文别名（如 bone/骨头、wheat/小麦、cod/生鳕鱼、shears/剪刀、bucket/桶、saddle/鞍、iron_horse_armor/铁马铠、chest/箱子、filled_map/地图、name_tag/命名牌）',
     },
     bareHand: {
       type: 'boolean',
@@ -80,6 +80,14 @@ const SPECIES_ALIASES = {
   村民: 'villager',
   流浪商人: 'wandering_trader',
   美西螈: 'axolotl',
+  物品展示框: 'item_frame',
+  展示框: 'item_frame',
+  荧光物品展示框: 'glow_item_frame',
+  荧光展示框: 'glow_item_frame',
+  盔甲架: 'armor_stand',
+  骷髅马: 'skeleton_horse',
+  僵尸马: 'zombie_horse',
+  炽足兽: 'strider',
 };
 
 const ITEM_ALIASES = {
@@ -118,6 +126,12 @@ const ITEM_ALIASES = {
   生鸡肉: 'chicken',
   腐肉: 'rotten_flesh',
   鞍: 'saddle',
+  地图: 'filled_map',
+  箱子: 'chest',
+  铁马铠: 'iron_horse_armor',
+  金马铠: 'golden_horse_armor',
+  钻石马铠: 'diamond_horse_armor',
+  皮革马铠: 'leather_horse_armor',
 };
 
 const TERMINAL_ERRORS = new Set([

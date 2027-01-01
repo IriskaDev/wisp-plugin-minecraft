@@ -9,6 +9,9 @@
  *   3. ACP error falls back to builtin loop when `blueprintAcpFallbackToBuiltin: true`,
  *      and fails cleanly with `acp_design_failed` when `false`.
  */
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
 import {
@@ -48,7 +51,7 @@ function createFakeBot() {
   };
 }
 
-function createHarness({ acpProfile = '', fallbackToBuiltin = true, acpImpl = null, builtinCommit = true } = {}) {
+function createHarness({ acpProfile = '', fallbackToBuiltin = true, acpImpl = null, builtinCommit = true, architectSkillsDir = undefined } = {}) {
   const events = {
     builtinCalls: 0,
     acpCalls: [],
@@ -120,6 +123,7 @@ function createHarness({ acpProfile = '', fallbackToBuiltin = true, acpImpl = nu
     },
     getBlueprintAcpProfile: () => acpProfile,
     getBlueprintAcpFallbackToBuiltin: () => fallbackToBuiltin,
+    ...(architectSkillsDir ? { getArchitectSkillsDir: () => architectSkillsDir } : {}),
   };
 
   const reg = registerMcBlueprintArchitect(ctx, host);
@@ -169,7 +173,7 @@ await check('unconfigured blueprintAcpProfile uses companion builtin loop only',
   }
 });
 
-await check('configured ACP profile receives all 7 studio tools, PNG camera render, and commits neutrally', async () => {
+await check('configured ACP profile receives all 8 studio tools, PNG camera render, and commits neutrally', async () => {
   let capturedToolNames = [];
   let draftResult = null;
   let cameraResult = null;
@@ -335,6 +339,88 @@ await check('ACP failure reports acp_design_failed when fallbackToBuiltin=false'
     assert.strictEqual(res.reason, 'acp_design_failed');
   } finally {
     reg.dispose();
+  }
+});
+
+await check('mc_blueprint_skill lists 6 builtin skills and supports user override / SKILL.md hot reload', async () => {
+  const userSkillsDir = await mkdtemp(join(tmpdir(), 'wisp-arch-skills-'));
+  try {
+    await writeFile(
+      join(userSkillsDir, 'mc-roof-craft.md'),
+      '---\nname: mc-roof-craft\ndescription: Custom roof override\n---\n# Custom Roof Guide\nUse steep copper roofs.',
+      'utf8',
+    );
+    await mkdir(join(userSkillsDir, 'japanese-garden'), { recursive: true });
+    await writeFile(
+      join(userSkillsDir, 'japanese-garden', 'SKILL.md'),
+      '---\nname: japanese-garden\ndescription: Zen garden rules\n---\n# Zen Garden\nRaked gravel and koi pond.',
+      'utf8',
+    );
+
+    let listOut = null;
+    let readOut = null;
+    const { reg, events, finishedPromise, entityId } = createHarness({
+      acpProfile: 'agy',
+      fallbackToBuiltin: true,
+      architectSkillsDir: userSkillsDir,
+      acpImpl: {
+        listProfiles: () => [],
+        getProfile: () => undefined,
+        isProfileReady: () => true,
+        runTask: async (req) => {
+          const skillTool = (req.tools || []).find((t) => t.name === 'mc_blueprint_skill');
+          assert.ok(skillTool, 'mc_blueprint_skill must be registered');
+          listOut = await skillTool.execute({ op: 'list' }, req.signal);
+          readOut = await skillTool.execute(
+            { op: 'read', names: ['mc-aesthetics-core', 'mc-roof-craft', 'japanese-garden', 'nonexistent'] },
+            req.signal,
+          );
+          req.onProgress?.({ kind: 'thought', detail: 'considering proportions' });
+          const midStatus = reg.controller.getDesignStatus(entityId, 'bp-skill-1');
+          assert.strictEqual(midStatus.length, 1);
+          assert.strictEqual(midStatus[0].backend, 'acp');
+          assert.strictEqual(midStatus[0].phase, 'thinking');
+          assert.ok(midStatus[0].activitySummary.includes('深度思考'));
+          assert.strictEqual(typeof midStatus[0].idleSeconds, 'number');
+          return {
+            ok: true,
+            profileId: 'agy',
+            stopReason: 'end_turn',
+            text: '工具暂不支持单格自定义替代规则，故主动未提交。',
+            toolCallsCount: 2,
+            durationMs: 18,
+          };
+        },
+      },
+    });
+
+    try {
+      reg.controller.dispatchDesign({
+        entityId,
+        id: 'bp-skill-1',
+        mode: 'design',
+        label: '技能与拒提交测试',
+        anchor: { x: 0, y: 64, z: 0 },
+        terrainSummary: '平地',
+        prompt: '测试技能读取和主动拒提交',
+      });
+      const res = await finishedPromise;
+      assert.strictEqual(listOut.content.ok, true);
+      assert.strictEqual(listOut.content.count, 7);
+      assert.strictEqual(readOut.content.skills.length, 3);
+      assert.deepStrictEqual(readOut.content.missing, ['nonexistent']);
+      const overridden = readOut.content.skills.find((s) => s.name === 'mc-roof-craft');
+      assert.strictEqual(overridden.source, 'user');
+      assert.ok(overridden.content.includes('steep copper roofs'));
+      assert.strictEqual(res.ok, false);
+      assert.strictEqual(res.reason, 'blueprint_design_declined');
+      assert.strictEqual(events.builtinCalls, 0, 'declined end_turn must NOT fall back to builtin');
+      assert.ok(res.detail.includes('主动未提交'));
+    } finally {
+      reg.dispose();
+    }
+  } finally {
+    await rm(userSkillsDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 

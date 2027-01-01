@@ -783,6 +783,11 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     return this.#config.blueprintAcpFallbackToBuiltin;
   }
 
+  /** 读取用户可扩展的建筑师 SKILL Markdown 目录（`<dataDir>/plugins-data/minecraft/architect-skills`）。 */
+  getArchitectSkillsDir(): string {
+    return join(this.#dataDir, 'plugins-data', 'minecraft', 'architect-skills');
+  }
+
   /** 读取共享 RGB-D WebGL2 视觉引擎（供建筑师虚拟创造沙盘渲染真贴图多视角与剖面图）。 */
   getVisionService() {
     return this.#visionService;

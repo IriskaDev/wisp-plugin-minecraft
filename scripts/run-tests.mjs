@@ -202,6 +202,7 @@ const SUITES = [
   { id: 'MC36', layer: 'offline', script: 'tests/mc-idle-slot.mjs', title: '空闲小动作插槽（Idle Slot）：默认 null、mc_set_idle 挂载/切换/卸载、严格只读+无害动作沙箱及 0ms 前景/P1 抢占' },
   { id: 'MC37', layer: 'offline', script: 'tests/mc-perception-upgrades.mjs', title: '感知升级与 MC 1.21.1 协议兼容：紧凑地貌轮廓、正前方所见、1.21.1 实体元数据/激怒/白名单、玻璃/开门视线、本体/动态事件与 WorldLedger 回归' },
   { id: 'MC38', layer: 'offline', script: 'tests/mc-vision-rgbd-cv.mjs', title: '双轨 RGB-D 图像视觉与隔离 OpenCV WASM 沙箱：精确景深与3D反投影、4内置模式+自编持久化+安全超时、伴生相机A2适配与按需挂载契约' },
+  { id: 'MC39', layer: 'offline', script: 'tests/mc-survival-capabilities.mjs', title: 'MC 1.21.1 全量补全能力：use_item/鞘翅滑翔、decorate_wall/挂墙实体、村民与流浪商人交易、7种功能工作站、书籍/讲台读写、末影箱/潜影盒/陆地坐骑' },
   { id: 'MC_GOAL_EVAL', layer: 'offline', script: 'tests/mc-goal-eval-harness.mjs', title: 'L5 目标驱动实服评测脚手架：双轨场景、v2 插件装配、旁观者裁判、三重熔断与四源取证脱敏' },
 
   // ---- 实服层（串行直连 127.0.0.1:25565）----

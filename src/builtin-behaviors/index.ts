@@ -49,6 +49,11 @@ export const BUILTIN_TASK_NAMES = [
   'ride_vehicle',
   'fish',
   'snuggle_player',
+  'use_item',
+  'decorate_wall',
+  'trade_villager',
+  'use_workstation',
+  'write_book',
 ] as const;
 
 export type BuiltinTaskName = (typeof BUILTIN_TASK_NAMES)[number];
@@ -93,6 +98,11 @@ export const BUILTIN_BEHAVIOR_NAMES = [
   'ride_vehicle',
   'fish',
   'snuggle_player',
+  'use_item',
+  'decorate_wall',
+  'trade_villager',
+  'use_workstation',
+  'write_book',
 ] as const;
 
 export type BuiltinBehaviorName = (typeof BUILTIN_BEHAVIOR_NAMES)[number];
@@ -760,7 +770,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   store_or_fetch_chest: {
     name: 'store_or_fetch_chest',
-    description: '查看、存入、取出或整理附近/指定箱子与木桶中的物品（store 自动优先存入已有同类或告示牌匹配的箱子并保留随身必需装备与食物；sort 单箱合并排序；organize 扫描附近多箱多趟跨箱归类、合并零散堆叠并逐箱排整齐，绝不动随身背包原有物品）。',
+    description: '查看、存入、取出或整理附近/指定箱子、木桶、潜影盒与末影箱中的物品（store 自动优先存入已有同类或告示牌匹配的箱子并保留随身必需装备与食物；sort 单箱合并排序；organize 扫描附近多箱多趟跨箱归类、合并零散堆叠并逐箱排整齐，绝不动随身背包原有物品）。',
     params: {
       mode: {
         type: 'string',
@@ -792,6 +802,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'boolean',
         default: true,
         description: '批量 store 时是否保留工具、武器、护甲、盾牌、弓箭、少量火把与随身食物（默认 true）',
+      },
+      containerKind: {
+        type: 'string',
+        default: 'any',
+        description: '可选：限定容器类型 any | chest | ender_chest | shulker_box（默认 any；organize 模式不触碰个人末影箱）',
       },
     },
   },
@@ -1028,7 +1043,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   interact_block: {
     name: 'interact_block',
-    description: '开关指定位置的木门/铜门/栅栏门/活板门/按钮/拉杆，或向告示牌（*_sign/*_hanging_sign）写入正面/背面文字；若未指定坐标则自动查找 8 格内最近的门并操作。',
+    description: '开关指定位置的木门/铜门/栅栏门/活板门/按钮/拉杆，交互敲钟/音符盒/唱片机退唱片/堆肥桶/讲台/炼药锅，或向告示牌（*_sign/*_hanging_sign）写入正面/背面文字；未指定坐标则自动查找 8 格内最近的门。',
     params: {
       position: {
         type: 'object',
@@ -1067,12 +1082,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   use_item_on_block: {
     name: 'use_item_on_block',
-    description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒或单格微调，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
+    description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒、拴绳拴栅栏、唱片机插唱片、堆肥桶、炼药锅、或自动路由放置展示框/画/盔甲架/小船，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
     params: {
       itemName: {
         type: 'string',
         default: '',
-        description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lava_bucket）',
+        description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lead / music_disc_cat / item_frame）',
       },
       position: {
         type: 'object',
@@ -1290,12 +1305,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   ride_vehicle: {
     name: 'ride_vehicle',
-    description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾、主驾位划船前进/跟随目标以及安全下船。',
+    description: '操作小船/木筏/矿车及马/驴/骡/骆驼/猪/炽足兽等坐骑：支持放船入水并登船、直接登上附近空船或坐骑、主驾位划船/骑乘前进与跳跃以及安全下船/下马。',
     params: {
       mode: {
         type: 'string',
         default: 'auto',
-        description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ row（划船前往坐标、朝方向行驶或跟随玩家）/ dismount（下船/下马）',
+        description: '操作模式：auto（有载具优先上，无船且包里有船则放船并登船）/ board（登上附近载具）/ place_and_board（放船并坐上去）/ place（仅放船）/ row（划船或骑乘前进）/ ride（骑乘陆地坐骑前进、疾跑与跳跃）/ dismount（下船/下马）',
       },
       itemName: {
         type: 'string',
@@ -1340,6 +1355,16 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'number',
         default: 16,
         description: '搜索附近小船或水面的最大距离（格，3–32，默认 16）',
+      },
+      jump: {
+        type: 'boolean',
+        default: false,
+        description: '陆地坐骑模式（ride）下是否主动起跳一次（默认 false）',
+      },
+      sprint: {
+        type: 'boolean',
+        default: false,
+        description: '陆地坐骑模式（ride）下是否疾跑（默认 false）',
       },
     },
   },
@@ -1402,12 +1427,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   interact_entity: {
     name: 'interact_entity',
-    description: '走近并用指定物品或空手右键交互生物实体（驯狼/驯猫、切宠物坐下或站起、喂动物繁殖、剪羊毛、挤牛奶、刷犰狳鳞甲、穿狼铠、拴绳、用已刻字命名牌命名）。禁止对真人玩家使用。',
+    description: '走近并用指定物品或空手右键交互生物或展示实体（驯狼/驯猫、切宠物坐立、喂动物繁殖、剪毛、挤奶、刷犰狳、穿狼铠、马鞍/马铠/驴箱、物品展示框放图与旋转、盔甲架穿戴、拴绳、已刻字命名牌命名；村民交易请用 trade_villager）。禁止对真人玩家使用。',
     params: {
       species: {
         type: 'string',
         default: '',
-        description: '目标生物物种名或中文别名（如 wolf/狼、cat/猫、cow/牛、sheep/羊、pig/猪、chicken/鸡、armadillo/犰狳）',
+        description: '目标生物或展示实体名/中文别名（如 wolf/狼、cat/猫、horse/马、donkey/驴、item_frame/展示框、glow_item_frame/荧光展示框、armor_stand/盔甲架）',
       },
       handle: {
         type: 'string',
@@ -1417,7 +1442,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       itemName: {
         type: 'string',
         default: '',
-        description: '手中使用的物品 ID 或中文别名（如 bone/骨头、wheat/小麦、carrot/胡萝卜、cod/生鳕鱼、shears/剪刀、bucket/桶、brush/刷子、wolf_armor/狼铠、name_tag/命名牌）',
+        description: '手中使用的物品 ID 或中文别名（如 bone/骨头、wheat/小麦、cod/生鳕鱼、shears/剪刀、bucket/桶、saddle/鞍、iron_horse_armor/铁马铠、chest/箱子、filled_map/地图、name_tag/命名牌）',
       },
       bareHand: {
         type: 'boolean',
@@ -1442,6 +1467,248 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'number',
         default: 16,
         description: '搜索目标生物的最大半径（格，2–32，默认 16）',
+      },
+    },
+  },
+  use_item: {
+    name: 'use_item',
+    description: '在空气中右键使用、饮用、投掷或长按手持物品（打开空地图获得已探索地图、喝药水/牛奶/蜂蜜瓶、扔雪球/鸡蛋/末影珍珠/风弹/喷溅药水、放烟花、吹山羊角、用望远镜），以及 mode: "glide" 展开鞘翅滑翔并用烟花推进。',
+    params: {
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '物品 ID 或中文别名（如 map/空地图、milk_bucket/牛奶、potion/药水、honey_bottle/蜂蜜瓶、ender_pearl/末影珍珠、snowball/雪球、egg/鸡蛋、wind_charge/风弹、firework_rocket/烟花、goat_horn/山羊角、spyglass/望远镜、elytra/鞘翅）',
+      },
+      mode: {
+        type: 'string',
+        default: 'use',
+        description: '操作模式：use（默认使用/自动判定饮用或长按）/ drink（饮用）/ throw（投掷）/ glide（鞘翅滑翔）',
+      },
+      offHand: {
+        type: 'boolean',
+        default: false,
+        description: '是否使用副手物品（默认 false）',
+      },
+      holdMs: {
+        type: 'number',
+        default: 0,
+        description: '可选：长按持续时间（毫秒，0 表示按物品自动决定）',
+      },
+      lookAt: {
+        type: 'object',
+        description: '可选：使用前朝向的目标坐标 { x, y, z }',
+      },
+      direction: {
+        type: 'string',
+        default: '',
+        description: '可选：滑翔或投掷朝向（north/south/east/west 或 北/南/东/西）',
+      },
+      useFirework: {
+        type: 'boolean',
+        default: true,
+        description: '滑翔模式（glide）下是否使用烟花火箭推进（默认 true）',
+      },
+      fireworkCount: {
+        type: 'number',
+        default: 1,
+        description: '滑翔模式（glide）下最多发射烟花数（0–3，默认 1）',
+      },
+      durationMs: {
+        type: 'number',
+        default: 5000,
+        description: '滑翔模式（glide）持续时间（毫秒，500–20000，默认 5000）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '连续使用次数（1–16，默认 1；滑翔模式忽略）',
+      },
+    },
+  },
+  decorate_wall: {
+    name: 'decorate_wall',
+    description: '挂墙装饰与展示：安全放置物品展示框/荧光物品展示框/画/盔甲架，向展示框挂入或旋转地图与物品，给盔甲架穿戴装备，以及向唱片机插入或弹出音乐唱片。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'place',
+        description: '操作模式：place（放置展示框/画/盔甲架，传 displayItem 时顺带挂上/穿戴）/ hang_item（向附近展示框挂物品）/ rotate（旋转展示框内物品）/ armor_stand（给盔甲架穿戴装备）/ jukebox（向唱片机插拔唱片）',
+      },
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '放置或使用的物品 ID 或中文别名（如 item_frame/展示框、glow_item_frame/荧光展示框、painting/画、armor_stand/盔甲架、music_disc_cat/唱片）',
+      },
+      displayItem: {
+        type: 'string',
+        default: '',
+        description: '可选：要挂进展示框或穿在盔甲架上的物品 ID（如 filled_map / diamond_sword / iron_helmet）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：目标支撑墙面方块或唱片机坐标 { x, y, z }',
+      },
+      face: {
+        type: 'string',
+        default: 'north',
+        description: '挂载朝向面：north | south | east | west | top | bottom（默认 north）',
+      },
+      rotations: {
+        type: 'number',
+        default: 1,
+        description: 'rotate 模式下的旋转次数（1–7，默认 1）',
+      },
+      handle: {
+        type: 'string',
+        default: '',
+        description: '可选：指定已有展示框或盔甲架实体句柄 ID',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 12,
+        description: '搜索附近展示框/盔甲架/唱片机的最大半径（格，3–24，默认 12）',
+      },
+    },
+  },
+  trade_villager: {
+    name: 'trade_villager',
+    description: '查看或执行村民与流浪商人的交易（自动走近目标，支持按交易序号 tradeIndex 或目标产出 wantOutput 匹配）。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'inspect',
+        description: '操作模式：inspect（查看全部交易清单）/ trade（执行交易）',
+      },
+      species: {
+        type: 'string',
+        default: '',
+        description: '可选：限定 villager/村民 或 wandering_trader/流浪商人；留空自动找最近的交易对象',
+      },
+      handle: {
+        type: 'string',
+        default: '',
+        description: '可选：指定实体句柄 ID',
+      },
+      tradeIndex: {
+        type: 'number',
+        description: '可选：指定交易项索引（从 0 开始）',
+      },
+      wantOutput: {
+        type: 'string',
+        default: '',
+        description: '可选：按产出物品 ID 匹配交易（如 emerald / bread / enchanted_book）',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '交易次数上限（1–64，默认 1）',
+      },
+      maxDistance: {
+        type: 'number',
+        default: 24,
+        description: '搜索附近村民/流浪商人的最大半径（格，4–32，默认 24）',
+      },
+    },
+  },
+  use_workstation: {
+    name: 'use_workstation',
+    description: '使用七种功能工作站：制图台（扩图/复制/锁图）、附魔台（查看三槽/附魔）、砂轮（去附魔/修复）、酿造台（查看/装填/取出）、切石机（按配方切割）、锻造台（1.21.1 四槽升级/纹饰）、织布机（旗帜图案）。',
+    params: {
+      station: {
+        type: 'string',
+        required: true,
+        description: '工作站名或中文别名：cartography_table/制图台、enchanting_table/附魔台、grindstone/砂轮、brewing_stand/酿造台、stonecutter/切石机、smithing_table/锻造台、loom/织布机',
+      },
+      mode: {
+        type: 'string',
+        default: '',
+        description: '操作模式（制图台 expand/clone/lock；附魔台 inspect/enchant；砂轮 disenchant/repair；酿造台 inspect/load/take；切石机 cut；锻造台 upgrade/trim；织布机 pattern）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：工作站坐标 { x, y, z }；留空自动查找附近对应工作站',
+      },
+      itemName: {
+        type: 'string',
+        default: '',
+        description: '主输入物品 ID（地图/待附魔装备/药水瓶/石材/待升级装备/旗帜等）',
+      },
+      secondItem: {
+        type: 'string',
+        default: '',
+        description: '副输入物品 ID（制图台材料/砂轮第二件/酿造原料/锻造矿锭或晶体/染料等）',
+      },
+      thirdItem: {
+        type: 'string',
+        default: '',
+        description: '第三输入物品 ID（锻造台模板/织布机旗帜图案/酿造燃料烈焰粉）',
+      },
+      wantOutput: {
+        type: 'string',
+        default: '',
+        description: '可选：切石机期望产出物品 ID（如 stone_brick_stairs）',
+      },
+      choice: {
+        type: 'number',
+        description: '可选：附魔槽位（0/1/2）或切石机配方索引',
+      },
+      patternIndex: {
+        type: 'number',
+        description: '可选：织布机图案索引',
+      },
+      count: {
+        type: 'number',
+        default: 1,
+        description: '操作数量或装瓶上限（1–64，默认 1）',
+      },
+      takeAll: {
+        type: 'boolean',
+        default: false,
+        description: '酿造台 take 模式是否一并取回原料槽（默认 false）',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 20,
+        description: '未指定坐标时自动搜索半径（格，4–32，默认 20）',
+      },
+    },
+  },
+  write_book: {
+    name: 'write_book',
+    description: '在书与笔（writable_book）中书写多页内容、签署为成书（written_book），或阅读背包中与讲台（lectern）上的书籍内容。',
+    params: {
+      mode: {
+        type: 'string',
+        default: 'write',
+        description: '操作模式：write（写入草稿）/ sign（签署成书，需 title）/ read（阅读背包书籍或讲台上的书）',
+      },
+      pages: {
+        type: 'array',
+        description: '可选：页面文本数组（最多 100 页）',
+      },
+      text: {
+        type: 'string',
+        default: '',
+        description: '可选：单字符串正文（可用 \\n---\\n 分页）',
+      },
+      title: {
+        type: 'string',
+        default: '',
+        description: '可选：sign 模式成书标题（最多 32 字符）；read 模式可作标题筛选',
+      },
+      author: {
+        type: 'string',
+        default: '',
+        description: '可选：sign 模式作者名（默认角色名）',
+      },
+      position: {
+        type: 'object',
+        description: '可选：read 模式下指定讲台（lectern）坐标 { x, y, z }',
+      },
+      searchRadius: {
+        type: 'number',
+        default: 16,
+        description: 'read 模式未指定讲台坐标且背包无书时的搜索半径（格，4–32，默认 16）',
       },
     },
   },
@@ -1531,6 +1798,13 @@ export async function run(api, params) {
 - \`api.actions.useChest({ position, action?: 'inspect' | 'deposit' | 'withdraw' | 'sort', itemName?, count?, items? })\`: inspects, deposits to, withdraws from, or merges & sorts slots inside reachable chests, trapped chests, or barrels with shared 1.21.1 window lock & ActionLog audit.
 - \`api.actions.useFurnace({ position, action?: 'inspect' | 'load' | 'take_output' | 'take_fuel' | 'take_all', inputItem?, inputCount?, fuelItem?, fuelCount?, collectExistingOutputFirst? })\`: inspects, auto-picks standard fuel (or accepts non-standard \`fuelItem\` only when \`mc_run_behavior\` sets \`ignoreDanger: true\`), or takes output/fuel from reachable furnaces, blast furnaces, or smokers with shared 1.21.1 window lock & ActionLog audit.
 - \`api.actions.useAnvil({ position, mode?: 'rename' | 'combine', itemName, newName?, secondItem?, count?, renameAll? })\`: renames name tags/gear (splitting 1 item by default on stacks) or combines/repairs enchanted gear at a reachable anvil with shared 1.21.1 window lock, XP validation, item-safe cleanup, and ActionLog audit.
+- \`api.actions.useHeldItem({ itemName?, offHand?, holdMs?, lookAt?, yaw?, pitch? })\`: uses/drinks/throws/holds an item in air (empty \`map\` -> \`filled_map\`, potions/milk/honey, snowballs/eggs/ender_pearls/wind_charge, fireworks, goat horn, spyglass).
+- \`api.actions.placeHangingEntity({ itemName: 'item_frame'|'glow_item_frame'|'painting'|'armor_stand', position, face? })\`: safely places hanging display entities via \`activateBlock\` / \`placeEntity\` with entity-spawn or inventory-delta verification.
+- \`api.actions.tradeVillager({ mode?: 'inspect'|'trade', handle?, species?, tradeIndex?, wantOutput?, count? })\`: inspects or executes trades with both \`villager\` and \`wandering_trader\`.
+- \`api.actions.useWorkstation({ station, position, mode?, itemName?, secondItem?, thirdItem?, wantOutput?, choice?, patternIndex?, count?, takeAll? })\`: operates \`cartography_table\`, \`enchanting_table\`, \`grindstone\`, \`brewing_stand\`, \`stonecutter\`, \`smithing_table\`, and \`loom\`.
+- \`api.actions.writeBook({ mode?: 'write'|'sign'|'read', pages?, text?, title?, author?, position? })\`: writes/signs \`writable_book\` and reads inventory books or \`lectern\` blocks.
+- \`api.actions.steerMount({ position?, targetName?, direction?, distance?, durationMs?, sprint?, jump? })\`: steers land mounts (\`horse\`, \`donkey\`, \`mule\`, \`camel\`, \`pig\`, \`strider\`, etc.).
+- \`api.actions.elytraGlide({ yaw?, pitch?, direction?, targetPosition?, useFirework?, fireworkCount?, durationMs? })\`: equips elytra if needed, jumps to take off, glides, and boosts with firework rockets.
 - \`api.actions.stopMove()\` / \`api.actions.stopMovement()\`: clears movement goals and control states.
 - \`api.sleep(ms)\`: sleeps up to \`ms\` ms; resolves early with \`false\` when aborted.
 - \`api.log(msg)\`: appends a diagnostic log line.

@@ -14,9 +14,11 @@ import { compileSchema } from '@wisp/plugin-api';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_BEHAVIORS_DIR = join(REPO_ROOT, 'src', 'builtin-behaviors');
 const SRC_VISION_DIR = join(REPO_ROOT, 'src', 'vision');
+const SRC_ARCHITECT_SKILLS_DIR = join(REPO_ROOT, 'src', 'architect-skills');
 const DIST_DIR = join(REPO_ROOT, 'dist');
 const DIST_BEHAVIORS_DIR = join(DIST_DIR, 'builtin-behaviors');
 const DIST_VISION_DIR = join(DIST_DIR, 'vision');
+const DIST_ARCHITECT_SKILLS_DIR = join(DIST_DIR, 'architect-skills');
 
 async function copyVisionAssets() {
   let entries;
@@ -79,9 +81,30 @@ async function emitConfigSchema() {
   return targetPath;
 }
 
+async function copyArchitectSkills() {
+  let entries;
+  try {
+    entries = await readdir(SRC_ARCHITECT_SKILLS_DIR, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  await mkdir(DIST_ARCHITECT_SKILLS_DIR, { recursive: true });
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+    await copyFile(
+      join(SRC_ARCHITECT_SKILLS_DIR, entry.name),
+      join(DIST_ARCHITECT_SKILLS_DIR, entry.name),
+    );
+    count += 1;
+  }
+  return count;
+}
+
 const copiedCount = await copyBuiltinBehaviors();
 const copiedVisionCount = await copyVisionAssets();
+const copiedSkillsCount = await copyArchitectSkills();
 const schemaPath = await emitConfigSchema();
 console.log(
-  `[copy-plugin-assets] copied ${copiedCount} builtin behavior(s), ${copiedVisionCount} vision asset(s), and wrote ${schemaPath}`,
+  `[copy-plugin-assets] copied ${copiedCount} builtin behavior(s), ${copiedVisionCount} vision asset(s), ${copiedSkillsCount} architect skill doc(s), and wrote ${schemaPath}`,
 );

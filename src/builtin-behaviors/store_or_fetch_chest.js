@@ -1,6 +1,6 @@
 export const meta = {
   name: 'store_or_fetch_chest',
-  description: '查看、存入、取出或整理附近/指定箱子与木桶中的物品（store 自动优先存入已有同类或告示牌匹配的箱子并保留随身必需装备与食物；sort 单箱合并排序；organize 扫描附近多箱多趟跨箱归类、合并零散堆叠并逐箱排整齐，绝不动随身背包原有物品）。',
+  description: '查看、存入、取出或整理附近/指定箱子、木桶、潜影盒与末影箱中的物品（store 自动优先存入已有同类或告示牌匹配的箱子并保留随身必需装备与食物；sort 单箱合并排序；organize 扫描附近多箱多趟跨箱归类、合并零散堆叠并逐箱排整齐，绝不动随身背包原有物品）。',
   params: {
     mode: {
       type: 'string',
@@ -32,6 +32,11 @@ export const meta = {
       type: 'boolean',
       default: true,
       description: '批量 store 时是否保留工具、武器、护甲、盾牌、弓箭、少量火把与随身食物（默认 true）',
+    },
+    containerKind: {
+      type: 'string',
+      default: 'any',
+      description: '可选：限定容器类型 any | chest | ender_chest | shulker_box（默认 any；organize 模式不触碰个人末影箱）',
     },
   },
 };
@@ -1477,11 +1482,27 @@ export async function run(api, params) {
       if (typeof api.sense.findUtilityBlock !== 'function') {
         return { ok: false, outcome: 'failure', reason: 'find_utility_unavailable', ...requestedMeta };
       }
-      const found = await api.sense.findUtilityBlock({
-        kind: 'chest',
+      const rawContainerKind = typeof params?.containerKind === 'string' ? params.containerKind.trim().toLowerCase() : 'any';
+      const preferredKind =
+        rawContainerKind === 'ender_chest' || rawContainerKind === 'shulker_box' || rawContainerKind === 'chest'
+          ? rawContainerKind
+          : 'chest';
+      let found = await api.sense.findUtilityBlock({
+        kind: preferredKind,
         maxDistance: searchRadius,
         excludePositions,
       });
+      if (
+        (!found || !found.found || !found.position) &&
+        rawContainerKind === 'any' &&
+        (action === 'inspect' || action === 'withdraw')
+      ) {
+        found = await api.sense.findUtilityBlock({
+          kind: 'ender_chest',
+          maxDistance: searchRadius,
+          excludePositions,
+        });
+      }
       if (!found || !found.found || !found.position) {
         if (totalCountAll > 0) break;
         if (lastFailure !== null) return lastFailure;

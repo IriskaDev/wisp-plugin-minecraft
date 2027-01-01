@@ -4,12 +4,12 @@
 
 export const meta = {
   name: 'ride_vehicle',
-  description: '操作小船/木筏/矿车等载具：支持放船入水并登船、直接登上附近空船或主人所在的双人船副驾、主驾位划船前进/跟随目标以及安全下船。',
+  description: '操作小船/木筏/矿车及马/驴/骡/骆驼/猪/炽足兽等坐骑：支持放船入水并登船、直接登上附近空船或坐骑、主驾位划船/骑乘前进与跳跃以及安全下船/下马。',
   params: {
     mode: {
       type: 'string',
       default: 'auto',
-      description: '操作模式：auto（有船优先上船，无船且包里有船则放船入水并登船）/ board（仅登上附近小船或载具）/ place_and_board（从背包放船入水并立刻坐上去）/ place（仅放船入水）/ row（划船前往坐标、朝方向行驶或跟随玩家）/ dismount（下船/下马）',
+      description: '操作模式：auto（有载具优先上，无船且包里有船则放船并登船）/ board（登上附近载具）/ place_and_board（放船并坐上去）/ place（仅放船）/ row（划船或骑乘前进）/ ride（骑乘陆地坐骑前进、疾跑与跳跃）/ dismount（下船/下马）',
     },
     itemName: {
       type: 'string',
@@ -54,6 +54,16 @@ export const meta = {
       type: 'number',
       default: 16,
       description: '搜索附近小船或水面的最大距离（格，3–32，默认 16）',
+    },
+    jump: {
+      type: 'boolean',
+      default: false,
+      description: '陆地坐骑模式（ride）下是否主动起跳一次（默认 false）',
+    },
+    sprint: {
+      type: 'boolean',
+      default: false,
+      description: '陆地坐骑模式（ride）下是否疾跑（默认 false）',
     },
   },
 };
@@ -107,6 +117,10 @@ const isVehicleName = (s) => {
     n === 'donkey' ||
     n === 'mule' ||
     n === 'camel' ||
+    n === 'skeleton_horse' ||
+    n === 'zombie_horse' ||
+    n === 'llama' ||
+    n === 'trader_llama' ||
     n === 'strider' ||
     n === 'pig'
   );
@@ -200,11 +214,13 @@ export async function run(api, params) {
           ? 'place'
           : rawMode === 'place_and_board' || rawMode === 'launch' || rawMode === '放船并上船'
             ? 'place_and_board'
-            : rawMode === 'board' || rawMode === 'mount' || rawMode === 'ride' || rawMode === '上船' || rawMode === '坐船'
-              ? 'board'
-              : rawMode === 'auto' || rawMode === ''
-                ? 'auto'
-                : null;
+            : rawMode === 'ride' || rawMode === '骑马' || rawMode === '骑乘'
+              ? 'ride'
+              : rawMode === 'board' || rawMode === 'mount' || rawMode === '上船' || rawMode === '坐船'
+                ? 'board'
+                : rawMode === 'auto' || rawMode === ''
+                  ? 'auto'
+                  : null;
 
   if (mode === null) {
     return {
@@ -243,7 +259,49 @@ export async function run(api, params) {
   const vitals0 = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
   if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
 
-  if (mode === 'row') {
+  if (mode === 'row' || mode === 'ride') {
+    const vNowVeh = vitals0;
+    const ridingNonBoat =
+      vNowVeh?.inVehicle === true &&
+      typeof vNowVeh.vehicleName === 'string' &&
+      !isBoatName(vNowVeh.vehicleName);
+    if ((mode === 'ride' || ridingNonBoat) && typeof api.actions.steerMount === 'function') {
+      if (vNowVeh?.inVehicle !== true) {
+        if (typeof api.actions.mountVehicle === 'function') {
+          const cand = await findNearestVehicleCandidate(api, maxDistance, preferPlayerName);
+          if (cand !== null) {
+            if (cand.dist > 3.5) {
+              await moveCloseToPos(api, {
+                x: Math.floor(cand.entity.position.x),
+                y: Math.floor(cand.entity.position.y),
+                z: Math.floor(cand.entity.position.z),
+              }, 2.5, 10000);
+            }
+            const mRes = await api.actions.mountVehicle({ maxDistance: 5.5 });
+            if (!isOk(mRes)) {
+              return { ok: false, outcome: 'failure', reason: mRes?.reason || 'mount_failed', ...(mRes?.detail ? { detail: mRes.detail } : {}) };
+            }
+          } else {
+            return { ok: false, outcome: 'failure', reason: 'no_mount_nearby', detail: `${maxDistance} 格内未找到可骑乘的坐骑` };
+          }
+        } else {
+          return { ok: false, outcome: 'failure', reason: 'not_in_vehicle' };
+        }
+      }
+      const mountRes = await api.actions.steerMount({
+        ...(pinnedPos ? { position: pinnedPos } : {}),
+        ...(targetName ? { targetName } : {}),
+        ...(rowDir ? { direction: rowDir } : {}),
+        distance: rowDistance,
+        durationMs: rowDurationMs,
+        sprint: p.sprint === true,
+        jump: p.jump === true,
+      });
+      if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
+      return isOk(mountRes)
+        ? { ok: true, outcome: 'success', status: 'steered_mount', ...mountRes }
+        : { ok: false, outcome: 'failure', reason: mountRes?.reason || 'steer_mount_failed', ...(mountRes?.detail ? { detail: mountRes.detail } : {}) };
+    }
     if (typeof api.actions.steerBoat !== 'function') {
       return { ok: false, outcome: 'failure', reason: 'steer_boat_unavailable' };
     }

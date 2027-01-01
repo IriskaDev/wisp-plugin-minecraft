@@ -1173,7 +1173,18 @@ export class McBlockModelResolver {
       const y1 = el.to[1] / 16;
       const z1 = el.to[2] / 16;
 
+      const faces = el.faces;
+      const hasAllSixFaces =
+        faces !== undefined &&
+        faces !== null &&
+        faces['down'] !== undefined &&
+        faces['up'] !== undefined &&
+        faces['north'] !== undefined &&
+        faces['south'] !== undefined &&
+        faces['west'] !== undefined &&
+        faces['east'] !== undefined;
       const isFullUnitBox =
+        hasAllSixFaces &&
         el.rotation === undefined &&
         x0 <= 0.001 &&
         y0 <= 0.001 &&
@@ -1183,7 +1194,6 @@ export class McBlockModelResolver {
         z1 >= 0.999;
       if (isFullUnitBox) hasFullCubeElement = true;
 
-      const faces = el.faces;
       if (faces === undefined || faces === null) continue;
 
       const elRot = el.rotation;

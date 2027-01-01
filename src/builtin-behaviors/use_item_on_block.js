@@ -1,11 +1,11 @@
 export const meta = {
   name: 'use_item_on_block',
-  description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒或单格微调，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
+  description: '持指定物品或工具右键作用于目标方块（播种、骨粉、打火石、取水/倾倒、拴绳拴栅栏、唱片机插唱片、堆肥桶、炼药锅、或自动路由放置展示框/画/盔甲架/小船，最多 24 格）。整片建田也可配合 mc_blueprint 规划施工。',
   params: {
     itemName: {
       type: 'string',
       default: '',
-      description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lava_bucket）',
+      description: '要使用的物品 ID（如 wooden_hoe / wheat_seeds / bone_meal / water_bucket / flint_and_steel / lead / music_disc_cat / item_frame）',
     },
     position: {
       type: 'object',
@@ -35,6 +35,11 @@ export async function run(api, params) {
     .find((v) => typeof v === 'string' && v.trim() !== '')?.trim() ?? '';
   const normItem = itemName.toLowerCase().replace(/^minecraft:/, '');
   const isBoat = normItem === 'boat' || normItem === 'chest_boat' || normItem.endsWith('_boat') || normItem.endsWith('_raft');
+  const isHanging =
+    normItem === 'item_frame' ||
+    normItem === 'glow_item_frame' ||
+    normItem === 'painting' ||
+    normItem === 'armor_stand';
   const face = typeof p.face === 'string' && p.face.trim() !== '' ? p.face.trim().toLowerCase() : 'top';
 
   const targets = [];
@@ -84,6 +89,19 @@ export async function run(api, params) {
       } else {
         lastReason = boatRes?.reason || 'boat_place_failed';
         if (typeof boatRes?.detail === 'string' && boatRes.detail !== '') lastDetail = boatRes.detail;
+        failedPositions.push({ ...pos, reason: lastReason });
+      }
+      continue;
+    }
+
+    if (isHanging && typeof api.actions.placeHangingEntity === 'function') {
+      const hangRes = await api.actions.placeHangingEntity({ itemName: normItem, position: pos, face });
+      if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
+      if (isOk(hangRes)) {
+        results.push({ position: pos, usedItem: normItem, ...(typeof hangRes?.entityId === 'number' ? { entityId: hangRes.entityId } : {}) });
+      } else {
+        lastReason = hangRes?.reason || 'place_hanging_failed';
+        if (typeof hangRes?.detail === 'string' && hangRes.detail !== '') lastDetail = hangRes.detail;
         failedPositions.push({ ...pos, reason: lastReason });
       }
       continue;

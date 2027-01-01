@@ -73,6 +73,11 @@ const REQUIRED_BUILTIN_BEHAVIORS = [
   'fish.js',
   'snuggle_player.js',
   'use_anvil.js',
+  'use_item.js',
+  'decorate_wall.js',
+  'trade_villager.js',
+  'use_workstation.js',
+  'write_book.js',
 ];
 
 let failures = 0;
@@ -577,7 +582,7 @@ async function main() {
     }
   }
 
-  // ---- 检查 6：37 个内置行为脚本存在且通过静态安全校验 ----
+  // ---- 检查 6：42 个内置行为脚本存在且通过静态安全校验 ----
   {
     const behaviorsDir = join(SRC_DIR, 'builtin-behaviors');
     const issues = [];

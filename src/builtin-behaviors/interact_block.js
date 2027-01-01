@@ -1,6 +1,6 @@
 export const meta = {
   name: 'interact_block',
-  description: '开关指定位置的木门/铜门/栅栏门/活板门/按钮/拉杆，或向告示牌（*_sign/*_hanging_sign）写入正面/背面文字；若未指定坐标则自动查找 8 格内最近的门并操作。',
+  description: '开关指定位置的木门/铜门/栅栏门/活板门/按钮/拉杆，交互敲钟/音符盒/唱片机退唱片/堆肥桶/讲台/炼药锅，或向告示牌（*_sign/*_hanging_sign）写入正面/背面文字；未指定坐标则自动查找 8 格内最近的门。',
   params: {
     position: {
       type: 'object',

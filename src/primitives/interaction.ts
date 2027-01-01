@@ -1624,9 +1624,18 @@ export function useItemOnBlock(
       typeof bot.heldItem?.count === 'number' && Number.isFinite(bot.heldItem.count)
         ? bot.heldItem.count
         : 1;
+    const isCauldronTarget =
+      beforeBlock === 'cauldron' ||
+      beforeBlock === 'water_cauldron' ||
+      beforeBlock === 'lava_cauldron' ||
+      beforeBlock === 'powder_snow_cauldron';
+    const isComposterTarget = beforeBlock === 'composter';
+    const isJukeboxTarget = beforeBlock === 'jukebox';
+    const isFenceTarget = beforeBlock.endsWith('_fence') && !beforeBlock.endsWith('_fence_gate');
     const isBucket =
-      usedItem === 'bucket' ||
-      (usedItem.endsWith('_bucket') && usedItem !== 'milk_bucket');
+      !isCauldronTarget &&
+      (usedItem === 'bucket' ||
+        (usedItem.endsWith('_bucket') && usedItem !== 'milk_bucket'));
     const isInPlaceTool =
       usedItem.endsWith('_hoe') ||
       usedItem === 'bone_meal' ||
@@ -1650,7 +1659,11 @@ export function useItemOnBlock(
       usedItem === 'writable_book' ||
       usedItem === 'written_book' ||
       usedItem === 'music_disc' ||
-      usedItem.startsWith('music_disc_');
+      usedItem.startsWith('music_disc_') ||
+      isCauldronTarget ||
+      isComposterTarget ||
+      (isJukeboxTarget && (usedItem === 'hand' || usedItem.startsWith('music_disc_'))) ||
+      (isFenceTarget && usedItem === 'lead');
 
     if (isBucket && typeof bot.activateItem === 'function') {
       const actItemRes = await runWithTimeoutAndAbort(
@@ -4259,6 +4272,8 @@ export function interactEntity(
     const nameChanged =
       afterState.customName !== null && afterState.customName !== beforeState.customName;
 
+    const isTraderHint =
+      (entityName === 'villager' || entityName === 'wandering_trader') && usedItem === 'hand';
     return success({
       handle: String(resolvedId),
       entityName,
@@ -4273,6 +4288,725 @@ export function interactEntity(
       sittingChanged,
       customNameAfter: afterState.customName,
       nameChanged,
+      ...(isTraderHint ? { hint: '如需查看或执行村民/流浪商人交易，请使用 trade_villager 行为。' } : {}),
+    });
+  };
+}
+
+// =========================================================================
+// 5. 手持物品使用、挂墙展示实体放置、陆地坐骑操控与鞘翅滑翔原语
+// =========================================================================
+
+const DRINK_OR_CONSUME_ITEMS: ReadonlySet<string> = new Set([
+  'potion',
+  'milk_bucket',
+  'honey_bottle',
+  'ominous_bottle',
+]);
+
+const HOLD_CHANNEL_ITEMS: ReadonlySet<string> = new Set([
+  'spyglass',
+  'goat_horn',
+]);
+
+const HANGING_ENTITY_ITEMS: ReadonlySet<string> = new Set([
+  'item_frame',
+  'glow_item_frame',
+  'painting',
+  'armor_stand',
+]);
+
+function faceVecToName(v: BlockPos): string {
+  if (v.y > 0) return 'top';
+  if (v.y < 0) return 'bottom';
+  if (v.z < 0) return 'north';
+  if (v.z > 0) return 'south';
+  if (v.x > 0) return 'east';
+  if (v.x < 0) return 'west';
+  return 'top';
+}
+
+function resolveYawFromDelta(dx: number, dz: number): number {
+  return Math.atan2(-dx, -dz);
+}
+
+/**
+ * 原语：`use-held-item`——在空气中右键使用/饮用/投掷/长按手持物品（打开空地图、喝药水/牛奶/蜂蜜瓶、
+ * 扔雪球/鸡蛋/末影珍珠/风弹/喷溅药水、放烟花、吹山羊角、用望远镜）。
+ */
+export function useHeldItem(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const offHand = p['offHand'] === true;
+    const rawItem =
+      typeof p['itemName'] === 'string' && p['itemName'].trim() !== ''
+        ? normalizeName(p['itemName'])
+        : null;
+    const reqHoldMs =
+      typeof p['holdMs'] === 'number' && Number.isFinite(p['holdMs']) && p['holdMs'] > 0
+        ? Math.min(8_000, Math.max(50, Math.floor(p['holdMs'])))
+        : 0;
+
+    if (rawItem !== null) {
+      const dest = offHand ? 'off-hand' : 'hand';
+      const eqRes = await equipItem(bot)({ itemName: rawItem, destination: dest }, ctx);
+      if (eqRes.outcome !== 'success') return eqRes;
+      syncBotQuickBarSlotToServer(bot);
+      const postEqAlive = ctx.checkAlive();
+      if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
+    }
+
+    const activeItem = offHand
+      ? (readEquipmentSlotItem(bot, 'off-hand')?.item ?? null)
+      : bot.heldItem;
+    const itemName = rawItem ?? (activeItem?.name ? normalizeName(activeItem.name) : '');
+    if (itemName === '') {
+      return failure('no_held_item', { detail: '当前手中没有可使用的物品，请传入 itemName 或先装备物品' });
+    }
+
+    const lookTarget = p['lookAt'] !== undefined && p['lookAt'] !== null ? parseBlockPos(p['lookAt'] as Json) : null;
+    if (lookTarget !== null && typeof bot.lookAt === 'function') {
+      const lRes = await lookAtWithTimeoutGuard(bot, new Vec3(lookTarget.x, lookTarget.y, lookTarget.z), ctx, 1_000, { force: false });
+      if (lRes.interruptedReason !== null) return interrupted(lRes.interruptedReason);
+    } else if (
+      typeof p['yaw'] === 'number' &&
+      Number.isFinite(p['yaw']) &&
+      typeof p['pitch'] === 'number' &&
+      Number.isFinite(p['pitch']) &&
+      typeof bot.look === 'function'
+    ) {
+      await runWithTimeoutAndAbort(() => bot.look!(p['yaw'] as number, p['pitch'] as number, false), 1_000, ctx);
+    }
+
+    const countBefore = readTotalInventoryItemCount(bot, itemName);
+    const filledMapBefore = itemName === 'map' ? readTotalInventoryItemCount(bot, 'filled_map') : 0;
+    const isDrink = DRINK_OR_CONSUME_ITEMS.has(itemName);
+    const isHold = HOLD_CHANNEL_ITEMS.has(itemName) || reqHoldMs > 0;
+    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 8_000) : 8_000;
+    let mode: 'drink' | 'hold' | 'activate' = 'activate';
+
+    try {
+      if (isDrink && !offHand && reqHoldMs === 0 && typeof bot.consume === 'function') {
+        mode = 'drink';
+        const cRes = await runWithTimeoutAndAbort(() => bot.consume!(), budgetMs, ctx);
+        if (!cRes.ok) {
+          return cRes.kind === 'interrupted'
+            ? interrupted(cRes.reason)
+            : cRes.kind === 'timeout'
+              ? timedOut('consume_timeout')
+              : failure(cRes.reason);
+        }
+      } else if (typeof bot.activateItem === 'function') {
+        if (isDrink) {
+          mode = 'drink';
+          bot.activateItem(offHand);
+          await waitAbortable(Math.min(1_700, budgetMs), ctx.signal);
+          bot.deactivateItem?.();
+        } else if (isHold) {
+          mode = 'hold';
+          const holdMs = reqHoldMs > 0 ? reqHoldMs : itemName === 'spyglass' ? 600 : 1_200;
+          bot.activateItem(offHand);
+          await waitAbortable(Math.min(holdMs, budgetMs), ctx.signal);
+          bot.deactivateItem?.();
+        } else {
+          mode = 'activate';
+          bot.activateItem(offHand);
+          await waitAbortable(Math.min(160, budgetMs), ctx.signal);
+          bot.deactivateItem?.();
+        }
+      } else {
+        return failure('activate_item_unavailable', { detail: '当前环境不支持 activateItem' });
+      }
+    } finally {
+      if (typeof bot.deactivateItem === 'function') {
+        try {
+          bot.deactivateItem();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const postAlive = ctx.checkAlive();
+    if (!postAlive.ok) return interrupted(postAlive.reason ?? 'interrupted');
+
+    const countAfter = readTotalInventoryItemCount(bot, itemName);
+    const filledMapAfter = itemName === 'map' ? readTotalInventoryItemCount(bot, 'filled_map') : 0;
+    const createdFilledMap = itemName === 'map' && filledMapAfter > filledMapBefore;
+
+    return success({
+      itemName,
+      offHand,
+      mode,
+      countBefore,
+      countAfter,
+      consumed: Math.max(0, countBefore - countAfter),
+      ...(createdFilledMap ? { createdItem: 'filled_map' } : {}),
+    });
+  };
+}
+
+/**
+ * 原语：`place-hanging-entity`——安全放置挂墙展示/装饰实体（item_frame / glow_item_frame / painting / armor_stand）。
+ *
+ * 关键避坑：mineflayer 4.39.0 的 `bot.placeEntity` 断言只接受 boat/armor_stand/end_crystal/spawn_egg，
+ * 对 `item_frame` / `glow_item_frame` / `painting` 会直接报错；而 `bot.placeBlock` 会苦等 blockUpdate 超时。
+ * 因此对三类挂墙实体必须走 `bot.activateBlock` + 实体生成/背包消耗校验。
+ */
+export function placeHangingEntity(
+  bot: McBotLike,
+  opts?: {
+    readonly checkWithinRadius?: (pos: BlockPos) => {
+      readonly ok: boolean;
+      readonly reason?: string;
+      readonly detail?: string;
+    };
+  },
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const itemName = typeof p['itemName'] === 'string' ? normalizeName(p['itemName']) : '';
+    if (!HANGING_ENTITY_ITEMS.has(itemName)) {
+      return failure('unsupported_hanging_item', {
+        itemName,
+        detail: '仅支持 item_frame / glow_item_frame / painting / armor_stand',
+      });
+    }
+
+    const pos = parseBlockPos((p['position'] ?? p['blockPos'] ?? p) as Json);
+    if (pos === null) return failure('invalid_position');
+    const intPos: BlockPos = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+
+    if (opts?.checkWithinRadius) {
+      const rg = opts.checkWithinRadius(intPos);
+      if (!rg.ok) return failure(rg.reason ?? 'out_of_autonomy_radius', { detail: rg.detail ?? '超出活动半径' });
+    }
+
+    const defaultFace: BlockPos = itemName === 'armor_stand' ? { x: 0, y: 1, z: 0 } : { x: 0, y: 0, z: -1 };
+    const faceVec = parseFaceVector(p['face'], p['faceVector']) ?? defaultFace;
+    const faceName = faceVecToName(faceVec);
+    if (itemName === 'painting' && faceVec.y !== 0) {
+      return failure('painting_requires_wall_face', {
+        face: faceName,
+        detail: '画（painting）只能挂在墙面（north/south/east/west）上，不能放在顶面或底面',
+      });
+    }
+
+    const selfPos = bot.entity?.position ?? null;
+    if (selfPos !== null) {
+      const center = { x: intPos.x + 0.5, y: intPos.y + 0.5, z: intPos.z + 0.5 };
+      const minDist = Math.min(
+        distanceTo(selfPos, center),
+        distanceTo({ x: selfPos.x, y: selfPos.y + 1.62, z: selfPos.z }, center),
+      );
+      if (minDist > 4.8) {
+        return failure('block_too_far', { position: jsonPos(intPos), distance: Number(minDist.toFixed(2)) });
+      }
+    }
+
+    const rawTarget = bot.blockAt(toVec3(bot, intPos));
+    if (rawTarget === null) return failure('block_not_loaded', { position: jsonPos(intPos) });
+    if (normalizeName(rawTarget.name) === 'air' || normalizeName(rawTarget.name) === 'cave_air' || normalizeName(rawTarget.name) === 'void_air') {
+      return failure('target_block_is_air', { position: jsonPos(intPos) });
+    }
+
+    const eqRes = await equipItem(bot)({ itemName, destination: 'hand' }, ctx);
+    if (eqRes.outcome !== 'success') return eqRes;
+    syncBotQuickBarSlotToServer(bot);
+    const postEqAlive = ctx.checkAlive();
+    if (!postEqAlive.ok) return interrupted(postEqAlive.reason ?? 'interrupted');
+
+    if (typeof bot.lookAt === 'function') {
+      const aim: BlockPos = {
+        x: intPos.x + 0.5 + faceVec.x * 0.5,
+        y: intPos.y + 0.5 + faceVec.y * 0.5,
+        z: intPos.z + 0.5 + faceVec.z * 0.5,
+      };
+      const lookRes = await lookAtWithTimeoutGuard(bot, new Vec3(aim.x, aim.y, aim.z), ctx, 1_000, { force: false });
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+    }
+
+    const existingIds = new Set<string>(Object.keys(bot.entities ?? {}));
+    const countBefore = readTotalInventoryItemCount(bot, itemName);
+    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 3_500) : 3_500;
+
+    if (itemName === 'armor_stand' && typeof bot.placeEntity === 'function') {
+      const peRes = await runWithTimeoutAndAbort(
+        () => bot.placeEntity!(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
+        budgetMs,
+        ctx,
+      );
+      if (!peRes.ok) {
+        return peRes.kind === 'interrupted'
+          ? interrupted(peRes.reason)
+          : peRes.kind === 'timeout'
+            ? timedOut('place_hanging_timeout')
+            : failure(peRes.reason);
+      }
+    } else if (typeof bot.activateBlock === 'function') {
+      const actRes = await runWithTimeoutAndAbort(
+        () => bot.activateBlock!(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
+        budgetMs,
+        ctx,
+      );
+      if (!actRes.ok) {
+        return actRes.kind === 'interrupted'
+          ? interrupted(actRes.reason)
+          : actRes.kind === 'timeout'
+            ? timedOut('place_hanging_timeout')
+            : failure(actRes.reason);
+      }
+    } else {
+      return failure('activate_block_unavailable', { detail: '当前环境不支持 activateBlock / placeEntity' });
+    }
+
+    // 轮询实体出现或背包消耗
+    let spawnedEntityId: number | null = null;
+    let spawnedEntityName: string | null = null;
+    let consumed = 0;
+    const expectedPos: BlockPos = {
+      x: intPos.x + faceVec.x + 0.5,
+      y: intPos.y + faceVec.y + 0.5,
+      z: intPos.z + faceVec.z + 0.5,
+    };
+    const deadline = Date.now() + 600;
+    while (Date.now() < deadline) {
+      if (!ctx.checkAlive().ok) return interrupted('interrupted');
+      for (const [key, ent] of Object.entries(bot.entities ?? {})) {
+        if (existingIds.has(key) || !ent || typeof ent !== 'object') continue;
+        const rec = ent as Record<string, unknown>;
+        const eName = normalizeName(typeof rec['name'] === 'string' ? rec['name'] : '');
+        const ePos = rec['position'] as BlockPos | undefined;
+        if (!ePos || !Number.isFinite(ePos.x)) continue;
+        if ((eName === itemName || eName.includes(itemName)) && distanceTo(ePos, expectedPos) <= 2.5) {
+          spawnedEntityId = typeof rec['id'] === 'number' ? Math.floor(rec['id']) : Number.isInteger(Number(key)) ? Number(key) : null;
+          spawnedEntityName = eName;
+          break;
+        }
+      }
+      consumed = Math.max(0, countBefore - readTotalInventoryItemCount(bot, itemName));
+      if (spawnedEntityId !== null || consumed > 0) break;
+      await waitAbortable(60, ctx.signal);
+    }
+
+    if (spawnedEntityId === null && consumed === 0) {
+      return failure('hanging_entity_not_placed', {
+        itemName,
+        position: jsonPos(intPos),
+        face: faceName,
+        detail: `尝试在 (${intPos.x}, ${intPos.y}, ${intPos.z}) ${faceName} 面放置 ${itemName}，未检测到实体生成或物品消耗（目标面可能被占用或不支持挂载）`,
+      });
+    }
+
+    return success({
+      itemName,
+      position: jsonPos(intPos),
+      face: faceName,
+      ...(spawnedEntityId !== null ? { entityId: spawnedEntityId, entityName: spawnedEntityName ?? itemName } : {}),
+      consumed,
+    });
+  };
+}
+
+/**
+ * 原语：`steer-mount`——操控陆地坐骑（马/驴/骡/骆驼/猪/炽足兽等）转向、前进、疾跑与跳跃。
+ */
+export function steerMount(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const veh0 = readCurrentVehicleInfo(bot);
+    if (!veh0.inVehicle) {
+      return failure('not_in_vehicle', { detail: '当前未骑乘坐骑' });
+    }
+    if (veh0.isBoat) {
+      return failure('use_steer_boat', {
+        vehicleName: veh0.vehicleName ?? 'boat',
+        detail: '当前乘坐的是小船，请使用 steerBoat / mode: "row" 划船',
+      });
+    }
+    if (!veh0.isDriver) {
+      return failure('not_vehicle_driver', {
+        vehicleName: veh0.vehicleName ?? 'mount',
+        detail: '当前不是坐骑主驾位',
+      });
+    }
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const targetPos = p['position'] !== undefined && p['position'] !== null ? parseBlockPos(p['position'] as Json) : null;
+    const targetName = typeof p['targetName'] === 'string' ? p['targetName'].trim().toLowerCase() : '';
+    const rawDir =
+      p['direction'] !== null && typeof p['direction'] === 'object' && !Array.isArray(p['direction'])
+        ? (p['direction'] as Record<string, Json>)
+        : null;
+    const dirDx = rawDir && typeof rawDir['dx'] === 'number' && Number.isFinite(rawDir['dx']) ? rawDir['dx'] : 0;
+    const dirDz = rawDir && typeof rawDir['dz'] === 'number' && Number.isFinite(rawDir['dz']) ? rawDir['dz'] : 0;
+    const hasDirection = Math.hypot(dirDx, dirDz) > 0.01;
+    const distance =
+      typeof p['distance'] === 'number' && Number.isFinite(p['distance'])
+        ? Math.min(12.0, Math.max(1.0, p['distance']))
+        : 3.0;
+    const reqDuration =
+      typeof p['durationMs'] === 'number' && Number.isFinite(p['durationMs'])
+        ? p['durationMs']
+        : 10_000;
+    const durationMs = Math.min(30_000, Math.max(300, reqDuration));
+    const wantSprint = p['sprint'] === true;
+    const explicitJump = p['jump'] === true;
+
+    const startPos = veh0.position ?? bot.entity?.position ?? null;
+    if (!startPos) return invalidated('self_position_unavailable');
+    const startX = startPos.x;
+    const startZ = startPos.z;
+    let lastCheckX = startX;
+    let lastCheckZ = startZ;
+    let lastCheckMs = Date.now();
+    let jumpedOnce = false;
+    let arrived = false;
+    let ticks = 0;
+
+    const deadline = Date.now() + durationMs;
+    const clearMountControls = (): void => {
+      if (typeof bot.setControlState === 'function') {
+        try {
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+          bot.setControlState('jump', false);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (typeof bot.moveVehicle === 'function') {
+        try {
+          bot.moveVehicle(0, 0);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    try {
+      while (Date.now() < deadline) {
+        const stepAlive = ctx.checkAlive();
+        if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+
+        const vehNow = readCurrentVehicleInfo(bot);
+        if (!vehNow.inVehicle) {
+          return failure('dismounted_unexpectedly', {
+            vehicleName: veh0.vehicleName ?? 'mount',
+            distanceMoved: Number(Math.hypot((bot.entity?.position.x ?? startX) - startX, (bot.entity?.position.z ?? startZ) - startZ).toFixed(2)),
+          });
+        }
+        const curPos = vehNow.position ?? bot.entity?.position ?? startPos;
+
+        let goalDx = dirDx;
+        let goalDz = dirDz;
+        let hasGoal = false;
+        let horizDist = 0;
+
+        if (targetPos !== null) {
+          goalDx = targetPos.x + 0.5 - curPos.x;
+          goalDz = targetPos.z + 0.5 - curPos.z;
+          horizDist = Math.hypot(goalDx, goalDz);
+          hasGoal = true;
+        } else if (targetName !== '' && bot.entities) {
+          for (const ent of Object.values(bot.entities)) {
+            if (!ent || typeof ent !== 'object') continue;
+            const rec = ent as Record<string, unknown>;
+            const nameStr = String(rec['username'] ?? rec['name'] ?? rec['displayName'] ?? '').trim().toLowerCase();
+            if (nameStr !== targetName) continue;
+            const ePos = rec['position'] as BlockPos | undefined;
+            if (!ePos || !Number.isFinite(ePos.x)) continue;
+            goalDx = ePos.x - curPos.x;
+            goalDz = ePos.z - curPos.z;
+            horizDist = Math.hypot(goalDx, goalDz);
+            hasGoal = true;
+            break;
+          }
+        }
+
+        if (hasGoal && horizDist <= distance) {
+          arrived = true;
+          break;
+        }
+        if (!hasGoal && !hasDirection && !explicitJump) {
+          const curYaw = Reflect.get(bot.entity as object, 'yaw');
+          const y = typeof curYaw === 'number' && Number.isFinite(curYaw) ? curYaw : 0;
+          goalDx = -Math.sin(y);
+          goalDz = -Math.cos(y);
+        }
+
+        if (Math.hypot(goalDx, goalDz) > 0.01 && typeof bot.look === 'function') {
+          const yaw = resolveYawFromDelta(goalDx, goalDz);
+          try {
+            await bot.look(yaw, 0, true);
+          } catch {
+            /* ignore */
+          }
+        }
+
+        if (typeof bot.setControlState === 'function') {
+          bot.setControlState('forward', Math.hypot(goalDx, goalDz) > 0.01 || !explicitJump);
+          if (wantSprint) bot.setControlState('sprint', true);
+        }
+        if (typeof bot.moveVehicle === 'function') {
+          bot.moveVehicle(0, 1);
+        }
+
+        // 显式跳跃或前方一格实心台阶自动起跳
+        let shouldJump = explicitJump && !jumpedOnce;
+        if (!shouldJump && Math.hypot(goalDx, goalDz) > 0.01) {
+          const len = Math.hypot(goalDx, goalDz);
+          const fx = Math.floor(curPos.x + (goalDx / len) * 1.1);
+          const fy = Math.floor(curPos.y);
+          const fz = Math.floor(curPos.z + (goalDz / len) * 1.1);
+          const ahead = bot.blockAt(toVec3(bot, { x: fx, y: fy, z: fz }));
+          const aheadUp = bot.blockAt(toVec3(bot, { x: fx, y: fy + 1, z: fz }));
+          if (ahead && ahead.boundingBox === 'block' && (!aheadUp || aheadUp.boundingBox !== 'block')) {
+            shouldJump = true;
+          }
+        }
+        if (shouldJump) {
+          jumpedOnce = true;
+          if (typeof bot.setControlState === 'function') bot.setControlState('jump', true);
+          if (explicitJump && bot._client?.write) {
+            const selfId = Reflect.get(bot.entity as object, 'id');
+            if (typeof selfId === 'number') {
+              bot._client.write('entity_action', { entityId: selfId, actionId: 5, jumpBoost: 100 });
+            }
+          }
+          await waitAbortable(140, ctx.signal);
+          if (typeof bot.setControlState === 'function') bot.setControlState('jump', false);
+          if (explicitJump && bot._client?.write) {
+            const selfId = Reflect.get(bot.entity as object, 'id');
+            if (typeof selfId === 'number') {
+              bot._client.write('entity_action', { entityId: selfId, actionId: 6, jumpBoost: 0 });
+            }
+          }
+        } else {
+          await waitAbortable(100, ctx.signal);
+        }
+        ticks += 1;
+
+        const nowMs = Date.now();
+        if (nowMs - lastCheckMs >= 2_500) {
+          const moved = Math.hypot(curPos.x - lastCheckX, curPos.z - lastCheckZ);
+          if (moved < 0.15 && !explicitJump) {
+            return failure('mount_stalled', {
+              vehicleName: veh0.vehicleName ?? 'mount',
+              distanceMoved: Number(Math.hypot(curPos.x - startX, curPos.z - startZ).toFixed(2)),
+              detail: '坐骑连续 2.5 秒几乎没有移动（可能被地形阻挡或尚未装鞍）',
+            });
+          }
+          lastCheckX = curPos.x;
+          lastCheckZ = curPos.z;
+          lastCheckMs = nowMs;
+        }
+      }
+    } finally {
+      clearMountControls();
+    }
+
+    const endPos = readCurrentVehicleInfo(bot).position ?? bot.entity?.position ?? startPos;
+    return success({
+      vehicleName: veh0.vehicleName ?? 'mount',
+      arrived,
+      jumped: jumpedOnce,
+      ticks,
+      distanceMoved: Number(Math.hypot(endPos.x - startX, endPos.z - startZ).toFixed(2)),
+      finalPosition: jsonPos(endPos),
+    });
+  };
+}
+
+/**
+ * 原语：`elytra-glide`——装备鞘翅起跳滑翔，可选发射烟花火箭推进。
+ */
+export function elytraGlide(
+  bot: McBotLike,
+): (input: Json, ctx: PrimitiveContext) => Promise<PrimitiveResult> {
+  return async (input, ctx) => {
+    const alive = ctx.checkAlive();
+    if (!alive.ok) return invalidated(alive.reason);
+
+    const p =
+      input !== null && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, Json>)
+        : {};
+    const targetPos = p['targetPosition'] !== undefined && p['targetPosition'] !== null ? parseBlockPos(p['targetPosition'] as Json) : null;
+    const rawDir =
+      p['direction'] !== null && typeof p['direction'] === 'object' && !Array.isArray(p['direction'])
+        ? (p['direction'] as Record<string, Json>)
+        : null;
+    const useFirework = p['useFirework'] !== false;
+    const maxFireworks =
+      typeof p['fireworkCount'] === 'number' && Number.isFinite(p['fireworkCount'])
+        ? Math.min(3, Math.max(0, Math.floor(p['fireworkCount'])))
+        : 1;
+    const reqDuration =
+      typeof p['durationMs'] === 'number' && Number.isFinite(p['durationMs'])
+        ? p['durationMs']
+        : 5_000;
+    const durationMs = Math.min(20_000, Math.max(500, reqDuration));
+
+    // 确保胸甲槽穿戴鞘翅
+    let torsoItem = readEquipmentSlotItem(bot, 'torso')?.item ?? null;
+    if (!torsoItem || normalizeName(torsoItem.name) !== 'elytra') {
+      const eqRes = await equipItem(bot)({ itemName: 'elytra', destination: 'torso' }, ctx);
+      if (eqRes.outcome !== 'success') {
+        return failure('elytra_not_equipped', { detail: '胸甲槽与背包中都没有找到鞘翅（elytra）' });
+      }
+      torsoItem = readEquipmentSlotItem(bot, 'torso')?.item ?? null;
+    }
+
+    if (
+      torsoItem &&
+      typeof torsoItem.maxDurability === 'number' &&
+      torsoItem.maxDurability > 0 &&
+      typeof torsoItem.durabilityUsed === 'number' &&
+      torsoItem.maxDurability - torsoItem.durabilityUsed <= 1
+    ) {
+      return failure('elytra_broken', { detail: '鞘翅耐久已耗尽，无法滑翔' });
+    }
+
+    const entObj = bot.entity as Record<string, unknown> | null;
+    const isEntOnGround = (): boolean => entObj !== null && entObj['onGround'] === true;
+    const isEntInWater = (): boolean => entObj !== null && entObj['isInWater'] === true;
+    if (isEntInWater()) {
+      return failure('cannot_elytra_in_water', { detail: '水中无法展开鞘翅滑翔' });
+    }
+
+    const startPos = bot.entity?.position ?? { x: 0, y: 0, z: 0 };
+    const startX = startPos.x;
+    const startZ = startPos.z;
+
+    // 地面起跳进入离地状态
+    if (isEntOnGround()) {
+      if (typeof bot.setControlState === 'function') bot.setControlState('jump', true);
+      const jumpDeadline = Date.now() + 400;
+      while (Date.now() < jumpDeadline) {
+        if (!ctx.checkAlive().ok) {
+          bot.setControlState?.('jump', false);
+          return interrupted('interrupted');
+        }
+        if (!isEntOnGround()) break;
+        await waitAbortable(40, ctx.signal);
+      }
+      if (typeof bot.setControlState === 'function') bot.setControlState('jump', false);
+      if (isEntOnGround()) {
+        return failure('elytra_takeoff_failed', { detail: '起跳未能离地（可能头顶被挡），无法展开鞘翅' });
+      }
+    }
+
+    // 展开鞘翅
+    if (typeof bot.elytraFly === 'function') {
+      const flyRes = await runWithTimeoutAndAbort(() => bot.elytraFly!(), 1_500, ctx);
+      if (!flyRes.ok) {
+        return failure(flyRes.reason || 'elytra_fly_failed');
+      }
+    } else if (bot._client && typeof bot._client.write === 'function') {
+      const selfId = entObj ? entObj['id'] : undefined;
+      if (typeof selfId === 'number') {
+        bot._client.write('entity_action', { entityId: selfId, actionId: 8, jumpBoost: 0 });
+      }
+    } else {
+      return failure('elytra_unavailable', { detail: '当前环境不支持鞘翅滑翔' });
+    }
+
+    let aimYaw = typeof p['yaw'] === 'number' && Number.isFinite(p['yaw']) ? p['yaw'] : (typeof entObj?.['yaw'] === 'number' ? entObj['yaw'] : 0);
+    if (targetPos !== null) {
+      aimYaw = resolveYawFromDelta(targetPos.x + 0.5 - startPos.x, targetPos.z + 0.5 - startPos.z);
+    } else if (rawDir && typeof rawDir['dx'] === 'number' && typeof rawDir['dz'] === 'number' && Math.hypot(rawDir['dx'], rawDir['dz']) > 0.01) {
+      aimYaw = resolveYawFromDelta(rawDir['dx'], rawDir['dz']);
+    }
+    const basePitch =
+      typeof p['pitch'] === 'number' && Number.isFinite(p['pitch'])
+        ? p['pitch']
+        : useFirework && maxFireworks > 0
+          ? 0.2
+          : -0.1;
+
+    if (typeof bot.look === 'function') {
+      try {
+        await bot.look(aimYaw, basePitch, false);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    let fireworksUsed = 0;
+    let lastFireworkMs = 0;
+    let landed = false;
+    const deadline = Date.now() + durationMs;
+
+    try {
+      while (Date.now() < deadline) {
+        const stepAlive = ctx.checkAlive();
+        if (!stepAlive.ok) return interrupted(stepAlive.reason ?? 'interrupted');
+
+        const nowMs = Date.now();
+        if (
+          useFirework &&
+          fireworksUsed < maxFireworks &&
+          (fireworksUsed === 0 || nowMs - lastFireworkMs >= 1_800) &&
+          readTotalInventoryItemCount(bot, 'firework_rocket') > 0
+        ) {
+          const eqFw = await equipItem(bot)({ itemName: 'firework_rocket', destination: 'hand' }, ctx);
+          if (eqFw.outcome === 'success' && typeof bot.activateItem === 'function') {
+            syncBotQuickBarSlotToServer(bot);
+            bot.activateItem(false);
+            bot.deactivateItem?.();
+            fireworksUsed += 1;
+            lastFireworkMs = nowMs;
+          }
+        }
+
+        if (entObj && entObj['onGround'] === true) {
+          landed = true;
+          break;
+        }
+        const curPos = bot.entity?.position ?? startPos;
+        if (targetPos !== null && Math.hypot(targetPos.x + 0.5 - curPos.x, targetPos.z + 0.5 - curPos.z) <= 4.0) {
+          break;
+        }
+        await waitAbortable(150, ctx.signal);
+      }
+    } finally {
+      if (typeof bot.deactivateItem === 'function') {
+        try {
+          bot.deactivateItem();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const finalPos = bot.entity?.position ?? startPos;
+    return success({
+      status: landed ? 'landed' : 'glided',
+      fireworksUsed,
+      distanceMoved: Number(Math.hypot(finalPos.x - startX, finalPos.z - startZ).toFixed(2)),
+      finalPosition: jsonPos(finalPos),
     });
   };
 }

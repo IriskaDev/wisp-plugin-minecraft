@@ -27,7 +27,13 @@ import {
   type BlueprintDesignBrief,
   type BlueprintPlayerTouchRecord,
   type BlueprintSpec,
+  type BlueprintStructureKind,
 } from './blueprint-store.js';
+import {
+  formatArchitectSkillCatalog,
+  listArchitectSkills,
+  readArchitectSkills,
+} from './blueprint-skills.js';
 import type { MinecraftVisionService } from '../vision/vision-service.js';
 import {
   BlueprintSiteSandbox,
@@ -58,7 +64,7 @@ export const MC_BLUEPRINT_ARCHITECT_GUIDELINES = [
   '- **MC 立体建筑构造语法（决定房子好不好看的 5 条铁律）**：\n  1) **立体纵深（告别纸片方盒子）**：四角（及长墙中段）用原木柱 `*_log`（`axis: "y"`）做外框，优先让墙体与柱框有清晰框架层次或门口带 1–2 格小门廊雨棚；屋檐四边外挑 1 格并在山墙挑檐下配倒扣装饰楼梯（`half: "top"`），让建筑轮廓立刻有立体感。\n  2) **真斜坡屋顶数学铁律**：Minecraft 楼梯 `facing` 指向**高背/上坡方向**——西坡必须 `facing: "east"`，东坡必须 `facing: "west"`，北坡必须 `facing: "south"`，南坡必须 `facing: "north"`！从外挑 1 格的檐口楼梯起，**每向屋脊内收 1 格必须同步抬高 1 格（`y + 1`）**，严禁在同一层并排铺两列楼梯（搓衣板）、严禁留 2 格宽平顶平台、严禁用实心木板层层堆成方块蛋糕！顶部屋脊用半砖 `*_slab`（`half: "bottom"`）或脊梁压顶，山墙两端内侧用木板填满完整三角形不漏风。\n  3) **克制三色板与干净立面**：一套建筑最多选 3 种主色调——底座深石（圆石/石砖 1 圈勒脚）+ 墙面浅色单一主木（如白桦/橡木板）+ 屋顶深色对比木楼梯（如云杉/深色橡木，或清晰明暗对比）；**窗洞直接开在木板墙上，可在窗下加倒扣半砖窗台或活板门百叶装饰，严禁在木板墙的窗洞周围乱糊一圈突兀圆石**；红砖仅成组用于修长烟囱或规整门柱。\n  4) **扩建顺接与无污染翻修**：加建厨房/储藏翼时，必须继承主屋三色板并做成低一层的顺接偏坡顶或 L 型十字坡顶，绝不在主屋旁边硬扣一个违和的方盒子；进入 `scope=renovate` 时放手重做整套外墙与屋顶美学，同时务必遍历保留 `input.preserveBlocks` 里的核心家具和主人改动格。\n  5) **严禁缺省 itemName 与显式属性**：每个方块必须显式写明 `itemName`（系统不再静默回退 `oak_planks`）与 `role`（`foundation`/`floor`/`wall`/`roof`/`window`/`door`/`furnishing`/`torch`/`farmland`/`water`/`fence`/`fence_gate`），原木立柱标 `axis: "y"`，门/壁挂火把/工作台/熔炉/箱子标明正面或墙面外法向 `facing`（功能块正面朝向室内通道）。**床（`*_bed`）朝向铁律**：Minecraft 中床的坐标是**床尾（`part=foot`）**，`facing` 指向**床头/枕头方向**（`head = pos + dir(facing)`）！床放房间中央时朝向自由不受限；**靠墙摆床时**必须把床坐标放在离墙 1 格的床尾位，并让 `facing` **指向墙体**（例如靠东墙 `x=867` 时床放 `x=865, facing="east"`，枕头自然落在 `x=866` 紧贴东墙、床尾朝向室内），避免把床尾贴在整面墙上而让枕头悬空朝向屋子中间。',
   `- **物理依附规则**：壁挂火把严禁悬空或贴空气/玻璃格，需贴着**实心墙面/装饰实心柱（含 furnishing 实心块）**或直接插在实心地面上；建筑规模不设硬上限，按实际需求与材料余量自由规划（从小木屋到大型宫殿均可）。`,
   '- **农田与水景规划**：规划封闭蓄水池 `role: "water"` 时，通常需池底（y-1）与四壁实心防漏；若规划瀑布、开放水渠、护城河等开放水景，可传 `allowOpenWater: true`（降级为 warning 提示）。农田 4 格内缺真水源、仅有流动水或未闭合围栏时质检会给 `warning` 提示；耕地正上方留空勿盖方格。',
-  '- **建筑师虚拟创造沙盘工作室（7 工具协同工作流，告别盲算！）**：\n  1) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  2) **对称与柱脚用 `input.kit` 直接算，不再人脑数格**：脚本内自带 `input.kit.mirrorX(blocks, cx)` / `mirrorZ(blocks, cz)`（自动镜像并翻转 `facing`）、`input.kit.columnToGround(x, yTop, z, item)`（桥墩/柱脚自动顺地形插到河床实土）、`input.kit.fillBox(...)` 与 `input.kit.diffAgainstExisting(blocks)`（改建自动生成待拆 `terrain_clear`）。\n  3) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；你还可以随时调 `mc_blueprint_camera(view="six_views"|"top"|"north"|"south"|"east"|"west"|"iso_*"|"free", includeTerrain, showDiff)` 多角度审图，并配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀掉屋顶或剖开外墙透视检查室内家具/楼梯布局，看完一键 `clear` 零损耗还原。\n  4) **确定性计算体检 + 局部微调**：设计对称建筑或跨河/改建结构时，务必调用 `mc_blueprint_analyze` 脚本化核对 `symmetry`（坐标/材质/朝向是否 100% 对称）、`terrain_fit`（柱脚是否落地、门窗是否被土埋、净空是否足够）与 `live_diff`（改建是否残留未清旧块）；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改再重拍，真正达到精装作品水准后再调 `mc_blueprint_commit` 留档。',
+  '- **建筑师虚拟创造沙盘工作室（8 工具协同工作流，告别盲算！）**：\n  1) **动笔前必读建筑工艺 SKILL（按需加载）**：调用 `mc_blueprint_skill(op="list")` 查看全部内置与自定义技能，在全新设计（`design`）或翻修（`renovate`）写代码前先用 `mc_blueprint_skill(op="read", names=["mc-aesthetics-core", "<对应题材技能>"])` 加载方法论（常见：`mc-roof-craft` 屋顶、`mc-cottage-house` 民居/室内、`mc-pavilion-bridge` 凉亭/桥/灯塔、`mc-organic-landmark` 沉船/雕塑/水景、`mc-parametric-js` JS 建模与 `input.kit` 速查）。\n  2) **周边环境与邻近旧建筑已自动重建进你的虚拟沙盘**：需要更大范围地形/河床深度用 `mc_blueprint_probe_terrain(mode="heightmap" | "section" | "inspect")`；脚本里可直接用 `input.terrain.surfaceAt(x,z)`、`input.terrain.riverbedAt(x,z)`、`input.terrain.waterSurfaceAt(x,z)`、`input.terrain.propsAt(x,y,z)` 与 `input.neighborBlueprints`。\n  3) **高频结构与对称用 `input.kit` 直接算，减少返工**：自带 `mirrorX` / `mirrorZ`、`fillBox`、`columnToGround`、`diffAgainstExisting`，并新增 `frameBox`（柱梁框）、`gableRoof`（带托底双坡人字顶）、`pyramidRoof`（带托底四角攒尖凉亭顶）与 `archSpan`（拱桥弧券）。**非房屋题材**（沉船/雕塑/桥梁/功能设施）务必在 `mc_blueprint_draft` 传对应 `structureKind`（`"organic" | "bridge" | "utility" | "pavilion"`），避免触发房屋坡顶校验误杀。\n  4) **真贴图多视角 + 平面切割透视**：`mc_blueprint_draft` 通过后会自动附带**含周边真实地形与旧建筑的 MC 真贴图四宫格预览**；审图优先用一次 `mc_blueprint_camera(view="six_views", includeTerrain=true)` 看全六向以节省往返，有室内时配合 `mc_blueprint_slice(action="add"|"remove"|"clear")` 掀顶查布局。\n  5) **确定性计算体检 + 局部微调**：务必调用 `mc_blueprint_analyze` 核对 `symmetry`、`terrain_fit` 与 `live_diff`；发现小瑕疵直接用 `mc_blueprint_patch` 局部增删改，满意后调 `mc_blueprint_commit` 留档。若需求确实无法通过当前蓝图工具满足，请明确说明阻塞原因且不要勉强提交。',
 ].join('\n');
 
 export const MC_BLUEPRINT_LOOP_KIND = 'mc-blueprint';
@@ -66,6 +72,7 @@ export const MC_BLUEPRINT_SECTION_NAME = 'mc-blueprint-architect-system';
 export const MAX_CONCURRENT_BLUEPRINT_DESIGNS_PER_ENTITY = 4;
 
 export const MC_BLUEPRINT_TOOL_NAMES = [
+  'mc_blueprint_skill',
   'mc_blueprint_probe_terrain',
   'mc_blueprint_draft',
   'mc_blueprint_patch',
@@ -162,15 +169,19 @@ export interface McBlueprintArchitectHost {
   getBlueprintAcpProfile?(): string;
   /** 可选读取外部 ACP 失败时是否自动回退内置循环（缺省 `true`）。 */
   getBlueprintAcpFallbackToBuiltin?(): boolean;
+  /** 可选读取用户自定义建筑师 SKILL Markdown 目录（支持 `.md` 与 `<slug>/SKILL.md`）。 */
+  getArchitectSkillsDir?(): string;
   /** 可选读取共享 RGB-D WebGL2 视觉服务（复用同一套 MC 原版模型/贴图渲染器）。 */
   getVisionService?(): MinecraftVisionService | null;
 }
 
 export type BlueprintDesignPhase =
   | 'queued'
+  | 'thinking'
   | 'probing'
   | 'drafting'
   | 'validating'
+  | 'reviewing'
   | 'committing'
   | 'waiting_retry'
   | 'cancelled'
@@ -181,9 +192,13 @@ export interface BlueprintDesignStatusSnapshot {
   readonly label: string;
   readonly mode: 'design' | 'revise';
   readonly phase: BlueprintDesignPhase;
+  readonly backend: 'acp' | 'builtin';
+  readonly activitySummary: string;
   readonly startedAtMs: number;
   readonly elapsedMs: number;
   readonly lastActivityAtMs: number;
+  readonly idleSeconds: number;
+  readonly statusHint: string;
   readonly probeCount: number;
   readonly draftCount: number;
   readonly retryCount: number;
@@ -229,6 +244,9 @@ interface ActiveDesignSession {
   cancelled: boolean;
   cancelReason: string | null;
   phase: BlueprintDesignPhase;
+  backend: 'acp' | 'builtin';
+  activitySummary: string;
+  thoughtEventsCount: number;
   probeCount: number;
   draftCount: number;
   validDraftCount: number;
@@ -492,6 +510,25 @@ const ANALYZE_BLUEPRINT_PARAMS: JsonSchema = {
   additionalProperties: false,
 };
 
+const SKILL_BLUEPRINT_PARAMS: JsonSchema = {
+  type: 'object',
+  properties: {
+    op: {
+      type: 'string',
+      enum: ['list', 'read'],
+      description: 'list=列出全部内置与用户自定义建筑工艺 SKILL；read=按名称读取 SKILL 完整指南。',
+    },
+    names: {
+      type: 'array',
+      maxItems: 6,
+      description: 'read 模式要读取的技能名列表（如 ["mc-aesthetics-core", "mc-pavilion-bridge"]）。',
+      items: { type: 'string', minLength: 1, maxLength: 64 },
+    },
+  },
+  required: ['op'],
+  additionalProperties: false,
+};
+
 const DRAFT_BLUEPRINT_PARAMS: JsonSchema = {
   type: 'object',
   properties: {
@@ -499,7 +536,13 @@ const DRAFT_BLUEPRINT_PARAMS: JsonSchema = {
       type: 'string',
       minLength: 10,
       description:
-        '同步纯 JS 蓝图生成脚本（推荐写 function generate(input) { ... return { label, blocks, reservedAir }; }；每个 block 推荐显式标明 role: foundation/floor/wall/roof/window/door/furnishing/torch/farmland/water/fence/fence_gate；有向方块务必标全 axis("x"|"y"|"z", 原木立柱/横梁)、facing("north"|"south"|"east"|"west"|"up"|"down", 楼梯/门/床/墙火把/箱/炉/漏斗等)、half("top"|"bottom", 倒置/正放楼梯与半砖/垂悬灯笼) 与 face("floor"|"wall"|"ceiling", 拉杆/按钮/砂轮)；可通过 input.anchor、input.terrain.surfaceAt(x,z)、input.terrain.blockAt(x,y,z)、input.terrain.isProtected(x,y,z)、input.terrain.isWaterSource(x,y,z)、input.inventory、input.existingBlueprint 获取实测上下文）。',
+        '同步纯 JS 蓝图生成脚本（推荐写 function generate(input) { ... return { label, structureKind, blocks, reservedAir }; }；每个 block 须显式标明 role 与 axis/facing/half/face；可直接使用 input.kit.{mirrorX,mirrorZ,fillBox,columnToGround,diffAgainstExisting,frameBox,gableRoof,pyramidRoof,archSpan} 与 input.terrain.{surfaceAt,riverbedAt,waterSurfaceAt,blockAt,propsAt,isProtected,isWaterSource}）。',
+    },
+    structureKind: {
+      type: 'string',
+      enum: ['building', 'pavilion', 'bridge', 'organic', 'utility'],
+      description:
+        '建筑类型：building（默认房屋/工坊）、pavilion（凉亭/观景台）、bridge（桥梁/栈桥）、organic（沉船/雕塑/景观，放宽坡顶楼梯硬校验）、utility（纯功能设施，放宽坡顶楼梯硬校验）。',
     },
     label: {
       type: 'string',
@@ -739,6 +782,7 @@ function buildArchitectTaskPrompt(
   req: BlueprintDesignRequestInput,
   terrain: BlueprintTerrainSnapshot,
   sandbox: BlueprintSiteSandbox,
+  userSkillsDir?: string,
 ): string {
   const isRenovate = req.mode === 'revise' && req.scope === 'renovate';
   const modeDesc =
@@ -796,6 +840,9 @@ function buildArchitectTaskPrompt(
 
   parts.push(
     '',
+    `[可用建筑工艺 SKILL 目录（动笔前请先调 mc_blueprint_skill 按题材 read 加载）]`,
+    formatArchitectSkillCatalog(userSkillsDir),
+    '',
     `[虚拟创造沙盘范围与邻近建筑上下文]`,
     `- 沙盘已自动打包周边实景范围: X=[${sandbox.bounds.minX}..${sandbox.bounds.maxX}], Y=[${sandbox.bounds.minY}..${sandbox.bounds.maxY}], Z=[${sandbox.bounds.minZ}..${sandbox.bounds.maxZ}]（已载入 ${sandbox.loadedColumnCount} 列，实景非空气方块 ${sandbox.liveVoxels.size} 格）`,
     `- ${sandbox.formatNeighborSummary()}`,
@@ -841,6 +888,54 @@ export function registerMcBlueprintArchitect(
     }
     return null;
   };
+
+  const skillBlueprintTool = defineTool<
+    { op: 'list' | 'read'; names?: readonly string[] },
+    Json
+  >({
+    name: 'mc_blueprint_skill',
+    description:
+      '查询和按需读取内置及用户自定义的 Minecraft 建筑工艺 SKILL 指南（op="list" 看目录，op="read" 传 names 数组读全文）。在全新设计（design）或翻修（renovate）动笔前建议先加载 mc-aesthetics-core 与对应题材技能。',
+    mode: 'read',
+    loops: [MC_BLUEPRINT_LOOP_KIND],
+    parameters: SKILL_BLUEPRINT_PARAMS,
+    async execute(args, exec) {
+      const session = resolveSession(exec);
+      if (!session) {
+        return asJsonValue({ ok: false, reason: 'blueprint_session_unavailable' });
+      }
+      if (session.cancelled || session.abortController.signal.aborted) {
+        return asJsonValue({ ok: false, reason: 'design_cancelled', detail: '该蓝图设计已被取消' });
+      }
+      session.phase = 'thinking';
+      session.activitySummary = args.op === 'read' ? '查阅建筑工艺 SKILL' : '浏览建筑 SKILL 目录';
+      session.lastActivityAtMs = Date.now();
+      const userDir = host.getArchitectSkillsDir?.();
+      if (args.op === 'list') {
+        const skills = listArchitectSkills(userDir);
+        return asJsonValue({ ok: true, count: skills.length, skills });
+      }
+      const names = Array.isArray(args.names) ? args.names : [];
+      if (names.length === 0) {
+        return asJsonValue({
+          ok: false,
+          reason: 'missing_skill_names',
+          detail: 'read 模式请提供 names 数组（先用 op="list" 查看可用技能名）',
+        });
+      }
+      const { found, missing } = readArchitectSkills(names, userDir);
+      return asJsonValue({
+        ok: true,
+        skills: found.map((s) => ({
+          name: s.name,
+          source: s.source,
+          description: s.description,
+          content: s.content,
+        })),
+        ...(missing.length > 0 ? { missing } : {}),
+      });
+    },
+  });
 
   const probeTerrainTool = defineTool<
     {
@@ -1361,11 +1456,15 @@ export function registerMcBlueprintArchitect(
       const draftArgs = args as {
         readonly allowOpenWater?: boolean;
         readonly allowAnyWoodTone?: boolean;
+        readonly structureKind?: BlueprintStructureKind;
       };
+      const resolvedStructureKind: BlueprintStructureKind =
+        draftArgs.structureKind ?? jsRes.structureKind ?? 'building';
       const val = validateBlueprintDraft({
         id: session.request.id,
         worldKey: rtCtx.worldKey,
         label: mergedLabel,
+        structureKind: resolvedStructureKind,
         origin: session.request.anchor,
         blocks: jsRes.blocks,
         reservedAir: jsRes.reservedAir,
@@ -1976,7 +2075,8 @@ export function registerMcBlueprintArchitect(
   });
 
   if (typeof (ctx.tools as { register?: unknown } | undefined)?.register === 'function') {
-    disposers.push(ctx.tools.register(probeTerrainTool));
+    disposers.push(ctx.tools.register(skillBlueprintTool));
+  disposers.push(ctx.tools.register(probeTerrainTool));
     disposers.push(ctx.tools.register(draftBlueprintTool));
     disposers.push(ctx.tools.register(patchBlueprintTool));
     disposers.push(ctx.tools.register(cameraBlueprintTool));
@@ -2011,6 +2111,7 @@ export function registerMcBlueprintArchitect(
   }
 
   const allStudioTools: readonly ToolDefinition<any, Json>[] = [
+    skillBlueprintTool,
     probeTerrainTool,
     draftBlueprintTool,
     patchBlueprintTool,
@@ -2122,6 +2223,9 @@ export function registerMcBlueprintArchitect(
       cancelled: false,
       cancelReason: null,
       phase: 'queued',
+      backend: 'builtin',
+      activitySummary: '排队启动中',
+      thoughtEventsCount: 0,
       probeCount: 0,
       draftCount: 0,
       validDraftCount: 0,
@@ -2183,7 +2287,12 @@ export function registerMcBlueprintArchitect(
 
     const task = (async () => {
       try {
-        const promptContent = buildArchitectTaskPrompt(req, initialTerrain, sandbox);
+        const promptContent = buildArchitectTaskPrompt(
+          req,
+          initialTerrain,
+          sandbox,
+          host.getArchitectSkillsDir?.(),
+        );
 
         // 若插件已配置外部 CLI / ACP 代理（例如 AGY），优先外包给 ACP；
         // 未配置时完全保持既有伙伴自身 API 循环。
@@ -2192,22 +2301,77 @@ export function registerMcBlueprintArchitect(
         if (acpProfileId !== '') {
           const acpService = ctx.acp;
           if (acpService && acpService.isProfileReady(acpProfileId)) {
-            session.phase = 'drafting';
+            session.backend = 'acp';
+            session.phase = 'thinking';
+            session.activitySummary = `外部设计师 ${acpProfileId} 启动中`;
             session.lastActivityAtMs = Date.now();
+            const skillCatalogText = formatArchitectSkillCatalog(host.getArchitectSkillsDir?.());
             const acpRes = await acpService.runTask({
               profileId: acpProfileId,
               prompt: promptContent,
-              systemPromptAppend: MC_BLUEPRINT_ARCHITECT_GUIDELINES,
+              systemPromptAppend: `${MC_BLUEPRINT_ARCHITECT_GUIDELINES}\n\n[当前可用 SKILL 目录]\n${skillCatalogText}`,
               mcpServerName: 'wisp_mc_blueprint',
               tools: createSessionAcpTools(session),
+              idleTimeoutMs: 300_000,
               signal: session.abortController.signal,
-              onProgress: () => {
+              onProgress: (ev) => {
                 session.lastActivityAtMs = Date.now();
+                if (ev.kind === 'thought') {
+                  session.thoughtEventsCount += 1;
+                  if (session.phase === 'queued' || session.phase === 'drafting' || session.phase === 'thinking') {
+                    session.phase = 'thinking';
+                  }
+                  session.activitySummary =
+                    session.validDraftCount > 0
+                      ? `深度思考精修中（已出第 ${session.validDraftCount} 稿）`
+                      : `深度思考构思中（思考脉冲 ${session.thoughtEventsCount}）`;
+                } else if (ev.kind === 'tool_call' && ev.toolName) {
+                  if (ev.toolName.includes('skill')) {
+                    session.phase = 'thinking';
+                    session.activitySummary = '查阅建筑工艺 SKILL';
+                  } else if (ev.toolName.includes('probe_terrain')) {
+                    session.phase = 'probing';
+                    session.activitySummary = `勘测地形中（第 ${session.probeCount + 1} 次）`;
+                  } else if (ev.toolName.includes('draft')) {
+                    session.phase = 'drafting';
+                    session.activitySummary = `编写并体检蓝图脚本（第 ${session.draftCount + 1} 稿）`;
+                  } else if (ev.toolName.includes('patch')) {
+                    session.phase = 'drafting';
+                    session.activitySummary = '局部精修蓝图细节';
+                  } else if (ev.toolName.includes('camera') || ev.toolName.includes('slice')) {
+                    session.phase = 'reviewing';
+                    session.activitySummary = '多视角看图自审中';
+                  } else if (ev.toolName.includes('analyze')) {
+                    session.phase = 'reviewing';
+                    session.activitySummary = '对称/地形贴合确定性体检中';
+                  } else if (ev.toolName.includes('commit')) {
+                    session.phase = 'committing';
+                    session.activitySummary = '正在提交蓝图留档';
+                  }
+                }
               },
             });
             if (isCancelledOrStopping()) return;
+            process.stderr.write(
+              `[mc-blueprint] ACP(${acpProfileId}) id=${req.id} ok=${String(acpRes.ok)} stop=${String(acpRes.stopReason)} committed=${String(session.committedResult !== null)} tools=${acpRes.toolCallsCount} ms=${acpRes.durationMs} err=${acpRes.errorCode ?? 'none'}\n`,
+            );
             if (session.committedResult !== null) {
               host.notifyBlueprintDesignFinished(entityId, session.committedResult);
+              return;
+            }
+            if (
+              acpRes.ok &&
+              acpRes.stopReason === 'end_turn' &&
+              acpRes.text.trim() !== '' &&
+              session.lastDraftErrors.length === 0
+            ) {
+              host.notifyBlueprintDesignFinished(entityId, {
+                ok: false,
+                mode: req.mode,
+                id: req.id,
+                reason: 'blueprint_design_declined',
+                detail: acpRes.text.trim().slice(0, 800),
+              });
               return;
             }
             const failDetail =
@@ -2224,8 +2388,11 @@ export function registerMcBlueprintArchitect(
               });
               return;
             }
+            session.backend = 'builtin';
+            session.phase = 'drafting';
+            session.activitySummary = '外部 ACP 异常，已回退内置设计师继续';
             process.stderr.write(
-              `[mc-blueprint] 外部 ACP(${acpProfileId}) 未完成提交，自动回退伙伴自身 API：${failDetail}\n`,
+              `[mc-blueprint] 外部 ACP(${acpProfileId}) 异常未完成提交，自动回退伙伴自身 API：${failDetail}\n`,
             );
           } else if (!fallbackToBuiltin) {
             host.notifyBlueprintDesignFinished(entityId, {
@@ -2338,21 +2505,32 @@ export function registerMcBlueprintArchitect(
     });
   };
 
-  const toStatusSnapshot = (session: ActiveDesignSession, nowMs: number): BlueprintDesignStatusSnapshot => ({
-    id: session.request.id,
-    label: session.request.label || session.request.id,
-    mode: session.request.mode,
-    phase: session.phase,
-    startedAtMs: session.startedAtMs,
-    elapsedMs: Math.max(0, nowMs - session.startedAtMs),
-    lastActivityAtMs: session.lastActivityAtMs,
-    probeCount: session.probeCount,
-    draftCount: session.draftCount,
-    retryCount: session.retryCount,
-    hasValidDraft: session.candidateSpec !== null,
-    lastDraftErrorCount: session.lastDraftErrors.length,
-    lastDraftErrors: [...session.lastDraftErrors],
-  });
+  const toStatusSnapshot = (session: ActiveDesignSession, nowMs: number): BlueprintDesignStatusSnapshot => {
+    const idleSeconds = Math.max(0, Math.round((nowMs - session.lastActivityAtMs) / 1000));
+    const statusHint =
+      idleSeconds <= 180
+        ? '设计师正在后台正常推进（高思考强度下精装设计常需数分钟），请先备料或忙别的，切勿轻易 cancel；画好后会自动提醒。'
+        : '已超过 3 分钟无新心跳，可继续观察或视情况 cancel 重试。';
+    return {
+      id: session.request.id,
+      label: session.request.label || session.request.id,
+      mode: session.request.mode,
+      phase: session.phase,
+      backend: session.backend,
+      activitySummary: session.activitySummary,
+      startedAtMs: session.startedAtMs,
+      elapsedMs: Math.max(0, nowMs - session.startedAtMs),
+      lastActivityAtMs: session.lastActivityAtMs,
+      idleSeconds,
+      statusHint,
+      probeCount: session.probeCount,
+      draftCount: session.draftCount,
+      retryCount: session.retryCount,
+      hasValidDraft: session.candidateSpec !== null,
+      lastDraftErrorCount: session.lastDraftErrors.length,
+      lastDraftErrors: [...session.lastDraftErrors],
+    };
+  };
 
   const controller: BlueprintArchitectController = {
     dispatchDesign(req: BlueprintDesignRequestInput): BlueprintDispatchAck {

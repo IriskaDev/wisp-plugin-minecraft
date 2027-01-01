@@ -750,5 +750,130 @@ await test('7. Dense 60k-voxel hillside stays under worker JSON budget & cross-e
   }
 });
 
+// ---------------------------------------------------------------------------
+// Test: New input.kit primitives (frameBox, gableRoof, pyramidRoof, archSpan) & structureKind relaxation
+// ---------------------------------------------------------------------------
+await test('New input.kit roof/frame/arch primitives validate with zero floating errors and organic relaxes stair check', async () => {
+  // 1) Cottage using frameBox + gableRoof
+  const cottageRes = await runBlueprintDraftJs({
+    code: `
+      function generate(input) {
+        const map = new Map();
+        const put = (b) => map.set(b.x + ',' + b.y + ',' + b.z, b);
+        for (const b of input.kit.fillBox(0, 63, 0, 6, 63, 6, 'stone_bricks', { role: 'foundation' })) put(b);
+        for (const b of input.kit.fillBox(1, 64, 1, 5, 64, 5, 'oak_planks', { role: 'floor' })) put(b);
+        for (const b of input.kit.fillBox(0, 64, 0, 6, 67, 6, 'birch_planks', { role: 'wall', hollow: true })) put(b);
+        for (const b of input.kit.frameBox(0, 64, 0, 6, 67, 6, 'oak_log', { role: 'wall' })) put(b);
+        for (const b of input.kit.gableRoof({
+          x0: 0, x1: 6, z0: 0, z1: 6, yBase: 67,
+          ridgeAxis: 'z', stairItem: 'spruce_stairs', slabItem: 'spruce_slab',
+          gableItem: 'birch_planks', backingItem: 'spruce_planks', overhang: 1, cornice: true,
+        })) put(b);
+        return { label: 'Kit小屋', structureKind: 'building', blocks: [...map.values()], reservedAir: [] };
+      }
+    `,
+    input: { anchor: { x: 3, y: 64, z: 3 }, terrain: { surfaceYMap: {}, voxelMap: {}, protectedKeys: [], waterSourceKeys: [] } },
+    timeoutMs: 2500,
+  });
+  assert.equal(cottageRes.ok, true, cottageRes.error);
+  const cottageVal = validateBlueprintDraft({
+    id: 'kit_cottage',
+    worldKey: 'w1',
+    label: cottageRes.label,
+    structureKind: cottageRes.structureKind,
+    origin: { x: 3, y: 64, z: 3 },
+    blocks: cottageRes.blocks,
+    reservedAir: cottageRes.reservedAir,
+  });
+  assert.equal(cottageVal.ok, true, `cottage validation failed: ${cottageVal.errors?.join('; ')}`);
+
+  // 2) Pavilion using frameBox + pyramidRoof
+  const pavRes = await runBlueprintDraftJs({
+    code: `
+      function generate(input) {
+        const map = new Map();
+        const put = (b) => map.set(b.x + ',' + b.y + ',' + b.z, b);
+        for (const b of input.kit.fillBox(10, 63, 10, 14, 63, 14, 'stone_bricks', { role: 'foundation' })) put(b);
+        for (const b of input.kit.frameBox(10, 64, 10, 14, 67, 14, 'oak_log', { role: 'wall' })) put(b);
+        for (const b of input.kit.pyramidRoof({
+          x0: 10, x1: 14, z0: 10, z1: 14, yBase: 67,
+          stairItem: 'birch_stairs', slabItem: 'birch_slab', backingItem: 'birch_planks', overhang: 1,
+        })) put(b);
+        return { label: 'Kit凉亭', structureKind: 'pavilion', blocks: [...map.values()], reservedAir: [] };
+      }
+    `,
+    input: { anchor: { x: 12, y: 64, z: 12 }, terrain: { surfaceYMap: {}, voxelMap: {}, protectedKeys: [], waterSourceKeys: [] } },
+    timeoutMs: 2500,
+  });
+  assert.equal(pavRes.ok, true, pavRes.error);
+  const pavVal = validateBlueprintDraft({
+    id: 'kit_pavilion',
+    worldKey: 'w1',
+    label: pavRes.label,
+    structureKind: pavRes.structureKind,
+    origin: { x: 12, y: 64, z: 12 },
+    blocks: pavRes.blocks,
+    reservedAir: pavRes.reservedAir,
+  });
+  assert.equal(pavVal.ok, true, `pavilion validation failed: ${pavVal.errors?.join('; ')}`);
+
+  // 3) Arch span bridge
+  const archRes = await runBlueprintDraftJs({
+    code: `
+      function generate(input) {
+        const blocks = input.kit.archSpan({
+          x0: 20, x1: 30, z0: 0, z1: 2, yBase: 63, rise: 2,
+          spanAxis: 'x', deckItem: 'stone_bricks', archItem: 'cobblestone',
+        });
+        return { label: 'Kit拱桥', structureKind: 'bridge', blocks, reservedAir: [] };
+      }
+    `,
+    input: { anchor: { x: 25, y: 65, z: 1 }, terrain: { surfaceYMap: {}, voxelMap: {}, protectedKeys: [], waterSourceKeys: [] } },
+    timeoutMs: 2500,
+  });
+  assert.equal(archRes.ok, true, archRes.error);
+  const archVal = validateBlueprintDraft({
+    id: 'kit_arch',
+    worldKey: 'w1',
+    label: archRes.label,
+    structureKind: archRes.structureKind,
+    origin: { x: 25, y: 65, z: 1 },
+    blocks: archRes.blocks,
+    reservedAir: archRes.reservedAir,
+  });
+  assert.equal(archVal.ok, true, `arch validation failed: ${archVal.errors?.join('; ')}`);
+
+  // 4) Outward-facing stairs labeled role=roof: building rejects, organic downgrades to warning
+  const outwardHullBlocks = [
+    { x: 0, y: 63, z: 0, role: 'foundation', itemName: 'spruce_planks' },
+    { x: 4, y: 63, z: 0, role: 'foundation', itemName: 'spruce_planks' },
+    { x: 0, y: 63, z: 1, role: 'foundation', itemName: 'spruce_planks' },
+    { x: 4, y: 63, z: 1, role: 'foundation', itemName: 'spruce_planks' },
+    { x: 0, y: 64, z: 0, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+    { x: 0, y: 64, z: 1, role: 'roof', itemName: 'spruce_stairs', facing: 'west', half: 'bottom' },
+    { x: 4, y: 64, z: 0, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+    { x: 4, y: 64, z: 1, role: 'roof', itemName: 'spruce_stairs', facing: 'east', half: 'bottom' },
+  ];
+  const asBuilding = validateBlueprintDraft({
+    id: 'hull_as_bldg',
+    worldKey: 'w1',
+    origin: { x: 2, y: 64, z: 0 },
+    structureKind: 'building',
+    blocks: outwardHullBlocks,
+    reservedAir: [],
+  });
+  assert.equal(asBuilding.ok, false, 'building should still reject outward roof stairs');
+  const asOrganic = validateBlueprintDraft({
+    id: 'hull_as_organic',
+    worldKey: 'w1',
+    origin: { x: 2, y: 64, z: 0 },
+    structureKind: 'organic',
+    blocks: outwardHullBlocks,
+    reservedAir: [],
+  });
+  assert.equal(asOrganic.ok, true, `organic should warn instead of reject: ${asOrganic.errors?.join('; ')}`);
+  assert.ok(asOrganic.warnings.some((w) => w.includes('structureKind=organic')));
+});
+
 console.log(`\n[MC Blueprint Studio] 总结: ${passed}/${passed + failed} 通过`);
 if (failed > 0) process.exit(1);

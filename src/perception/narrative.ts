@@ -956,6 +956,11 @@ const BEHAVIOR_LABEL_CN: Readonly<Record<string, string>> = {
   ride_vehicle: '乘船/骑乘载具',
   fish: '河边钓鱼',
   snuggle_player: '低头贴贴',
+  use_item: '使用手持物品',
+  decorate_wall: '挂墙装饰与展示',
+  trade_villager: '与村民交易',
+  use_workstation: '使用功能工作站',
+  write_book: '书写与阅读书籍',
   idle: '原地停驻',
 };
 

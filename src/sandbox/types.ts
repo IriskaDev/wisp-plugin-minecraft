@@ -95,6 +95,13 @@ export const ACTION_METHODS = [
   'dismountVehicle',
   'steerBoat',
   'castFishing',
+  'useHeldItem',
+  'placeHangingEntity',
+  'tradeVillager',
+  'useWorkstation',
+  'writeBook',
+  'steerMount',
+  'elytraGlide',
 ] as const;
 
 export type SenseMethodName = (typeof SENSE_METHODS)[number];
@@ -229,6 +236,13 @@ export interface SandboxActionsBridge {
   readonly dismountVehicle?: SandboxBridgeMethod;
   readonly steerBoat?: SandboxBridgeMethod;
   readonly castFishing?: SandboxBridgeMethod;
+  readonly useHeldItem?: SandboxBridgeMethod;
+  readonly placeHangingEntity?: SandboxBridgeMethod;
+  readonly tradeVillager?: SandboxBridgeMethod;
+  readonly useWorkstation?: SandboxBridgeMethod;
+  readonly writeBook?: SandboxBridgeMethod;
+  readonly steerMount?: SandboxBridgeMethod;
+  readonly elytraGlide?: SandboxBridgeMethod;
 }
 
 /** 主线程注入给 Worker 沙箱的受控原语桥接口。 */

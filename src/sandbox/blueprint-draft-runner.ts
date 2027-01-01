@@ -24,6 +24,7 @@ export interface RunBlueprintDraftJsResult {
   readonly blocks: readonly unknown[];
   readonly reservedAir: readonly unknown[];
   readonly label?: string;
+  readonly structureKind?: 'building' | 'pavilion' | 'bridge' | 'organic' | 'utility';
   readonly logs: readonly string[];
   readonly logsTruncated: boolean;
   readonly elapsedMs: number;
@@ -186,11 +187,18 @@ export async function runBlueprintDraftJs(
         typeof resObj['label'] === 'string' && resObj['label'].trim() !== ''
           ? resObj['label'].trim()
           : undefined;
+      const validKinds = new Set(['building', 'pavilion', 'bridge', 'organic', 'utility']);
+      const rawKind =
+        typeof resObj['structureKind'] === 'string' ? resObj['structureKind'].trim().toLowerCase() : '';
+      const structureKind = validKinds.has(rawKind)
+        ? (rawKind as 'building' | 'pavilion' | 'bridge' | 'organic' | 'utility')
+        : undefined;
       finish({
         ok: true,
         blocks,
         reservedAir,
         ...(label !== undefined ? { label } : {}),
+        ...(structureKind !== undefined ? { structureKind } : {}),
         logs,
         logsTruncated: msg.logsTruncated === true,
         elapsedMs,

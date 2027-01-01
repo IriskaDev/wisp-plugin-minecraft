@@ -189,6 +189,50 @@ export interface McFurnaceWindowLike extends McWindowLike {
   putFuel?(itemType: number, metadata: number | null, count: number): Promise<void>;
 }
 
+/** 村民 / 流浪商人单条交易项视图。 */
+export interface McVillagerTradeView {
+  readonly inputItem1?: McInventoryItemView | null;
+  readonly inputItem2?: McInventoryItemView | null;
+  readonly outputItem?: McInventoryItemView | null;
+  readonly hasItem2?: boolean;
+  readonly tradeDisabled?: boolean;
+  readonly nbTradeUses?: number;
+  readonly maximumNbTradeUses?: number;
+  readonly xp?: number;
+  readonly specialPrice?: number;
+  readonly priceMultiplier?: number;
+  readonly demand?: number;
+  readonly realPrice?: number;
+}
+
+/** mineflayer 村民交易窗口接口。 */
+export interface McVillagerWindowLike extends McWindowLike {
+  readonly trades?: readonly McVillagerTradeView[];
+  close?(): void | Promise<void>;
+}
+
+/** 附魔台单个槽位附魔选项视图。 */
+export interface McEnchantmentOptionView {
+  readonly level?: number;
+  readonly expected?: {
+    readonly enchant?: number;
+    readonly level?: number;
+  };
+}
+
+/** mineflayer 附魔台窗口接口。 */
+export interface McEnchantmentTableWindowLike extends McWindowLike {
+  readonly enchantments?: readonly McEnchantmentOptionView[];
+  readonly xpseed?: number;
+  readonly ready?: boolean;
+  targetItem?(): McInventoryItemView | null | undefined;
+  putTargetItem?(item: unknown): Promise<void>;
+  putLapis?(item: unknown): Promise<void>;
+  takeTargetItem?(): Promise<McInventoryItemView | null | undefined>;
+  enchant?(choice: number | string): Promise<McInventoryItemView | null | undefined>;
+  close?(): void | Promise<void>;
+}
+
 /** prismarine-recipe 配方摘要。 */
 export interface McRecipeDelta {
   readonly id: number;
@@ -410,6 +454,39 @@ export interface McBotLike {
 
   /** 打开铁砧窗口（mineflayer 4.x 原生方法）。 */
   openAnvil?(anvilBlock: unknown): Promise<McWindowLike>;
+
+  /** 打开村民交易窗口（注意：mineflayer 原生实现仅支持 villager，不支持 wandering_trader）。 */
+  openVillager?(villagerEntity: unknown): Promise<McVillagerWindowLike>;
+
+  /** 打开任意实体窗口（流浪商人等）。 */
+  openEntity?(entity: unknown): Promise<McWindowLike>;
+
+  /** 打开附魔台窗口（mineflayer 4.x 原生方法）。 */
+  openEnchantmentTable?(block: unknown): Promise<McEnchantmentTableWindowLike>;
+
+  /** 执行村民交易。 */
+  trade?(villagerWindow: unknown, tradeIndex: number, times?: number): Promise<void>;
+
+  /** 写入书与笔页面（`slot` 为完整背包槽位 0..44）。 */
+  writeBook?(slot: number, pages: string[]): Promise<void>;
+
+  /** 签署书与笔为成书（`slot` 为完整背包槽位 0..44）。 */
+  signBook?(slot: number, pages: string[], author: string, title: string): Promise<void>;
+
+  /** 激活鞘翅滑翔（要求离地、非水中且胸甲槽装备鞘翅）。 */
+  elytraFly?(): Promise<void>;
+
+  /** 在指定参照方块面上放置实体（boat / armor_stand / end_crystal / spawn_egg）。 */
+  placeEntity?(referenceBlock: unknown, faceVector: Vec3Like): Promise<unknown>;
+
+  /** 当前角色名。 */
+  readonly username?: string;
+
+  /** 当前快捷栏选中索引（0..8）。 */
+  readonly quickBarSlot?: number;
+
+  /** 切换快捷栏选中索引（0..8）。 */
+  setQuickBarSlot?(slot: number): void;
 
   /** 打开任意可开窗方块。 */
   openBlock?(block: unknown, direction?: Vec3Like, cursorPos?: Vec3Like): Promise<McWindowLike>;

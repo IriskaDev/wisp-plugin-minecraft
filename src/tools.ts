@@ -1364,7 +1364,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcBlueprint = defineTool<Json, Json>({
     name: 'mc_blueprint',
     description:
-      '共享无模板蓝图规划与体检工具（同伴可共享协同）：先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）；支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。施工、续建或拆脚手架调 build_blueprint。',
+      '共享无模板蓝图规划与体检工具（同伴可共享协同）：搭建多格结构化建筑（房屋/凉亭/桥梁/沉船/塔楼等）优先走蓝图而非纯 place_blocks 手堆！先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）；支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。op="cancel" 仅在放弃计划或 status 确认长时间无活跃时使用。施工、续建或拆脚手架调 build_blueprint。',
     mode: 'write',
     loops: ['main'],
     parameters: {

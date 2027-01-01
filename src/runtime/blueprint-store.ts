@@ -327,10 +327,14 @@ export interface BlueprintInteriorInspectReport {
   readonly summaryCn: string;
 }
 
+export type BlueprintStructureKind = 'building' | 'pavilion' | 'bridge' | 'organic' | 'utility';
+
 export interface ValidateBlueprintDraftInput {
   readonly id: string;
   readonly worldKey: string;
   readonly label?: string;
+  /** 结构类型：非房屋类型（organic/bridge/utility）将屋顶楼梯朝向与并排检查降级为 warning，避免误杀沉船/雕塑/拱桥等。 */
+  readonly structureKind?: BlueprintStructureKind;
   readonly origin?: unknown;
   readonly blocks: readonly unknown[];
   readonly reservedAir?: readonly unknown[];
@@ -1936,6 +1940,9 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
       b.half !== 'top' &&
       (b.facing === 'north' || b.facing === 'south' || b.facing === 'east' || b.facing === 'west'),
   );
+  const structureKind = input.structureKind ?? 'building';
+  const relaxRoofStairChecks =
+    structureKind === 'organic' || structureKind === 'bridge' || structureKind === 'utility';
   if (roofStairs.length >= 4) {
     let rMinX = Infinity;
     let rMaxX = -Infinity;
@@ -1971,9 +1978,13 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
       }
     }
     if (outwardHits.length >= 4 && outwardHits.length >= inwardCount * 2) {
-      errors.push(
-        `屋顶斜坡楼梯朝向装反了（有 ${outwardHits.length} 格楼梯 facing 朝向屋外，如 ${outwardHits.slice(0, 4).join(', ')}）：Minecraft 中楼梯 facing 指向高背/上坡方向！西坡必须 facing="east" 朝向屋脊，东坡必须 facing="west"，北檐必须 facing="south"，南檐必须 facing="north"，否则从屋外看到的是平直背板。请反转屋顶楼梯 facing 后重测`,
-      );
+      const msg =
+        `屋顶斜坡楼梯朝向装反了（有 ${outwardHits.length} 格楼梯 facing 朝向屋外，如 ${outwardHits.slice(0, 4).join(', ')}）：Minecraft 中楼梯 facing 指向高背/上坡方向！西坡必须 facing="east" 朝向屋脊，东坡必须 facing="west"，北檐必须 facing="south"，南檐必须 facing="north"，否则从屋外看到的是平直背板。请反转屋顶楼梯 facing 后重测`;
+      if (relaxRoofStairChecks) {
+        warnings.push(`[structureKind=${structureKind}] ${msg}`);
+      } else {
+        errors.push(msg);
+      }
     }
 
     // 3c. Corrugated / same-Y double-row roof stairs check: two adjacent stairs on the SAME y along the slope axis
@@ -2003,9 +2014,13 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
       }
     }
     if (hardCorrugatedHits.length >= 4) {
-      errors.push(
-        `屋顶坡面同一高度出现并排双列同向楼梯（共 ${hardCorrugatedHits.length} 处，如 ${hardCorrugatedHits.slice(0, 3).join(', ')}），在 3D 下会形成锯齿搓衣板沟槽！真坡屋顶每向屋脊内收 1 格必须同步抬高 1 格（y+1），绝不可在同一层平铺两列楼梯`,
-      );
+      const msg =
+        `屋顶坡面同一高度出现并排双列同向楼梯（共 ${hardCorrugatedHits.length} 处，如 ${hardCorrugatedHits.slice(0, 3).join(', ')}），在 3D 下会形成锯齿搓衣板沟槽！真坡屋顶每向屋脊内收 1 格必须同步抬高 1 格（y+1），绝不可在同一层平铺两列楼梯`;
+      if (relaxRoofStairChecks) {
+        warnings.push(`[structureKind=${structureKind}] ${msg}`);
+      } else {
+        errors.push(msg);
+      }
     } else if (eaveCorrugatedHits.length >= 4) {
       warnings.push(
         `屋檐底层同一高度存在并排两列同向楼梯（共 ${eaveCorrugatedHits.length} 处），建议将挑檐外侧降低 1 格或用倒扣楼梯(half="top")收口以获得更顺滑的斜坡`,
@@ -2296,8 +2311,13 @@ export function validateBlueprintDraft(input: ValidateBlueprintDraftInput): Vali
 
   if (remaining.length > 0) {
     const floatingHits = remaining.slice(0, 5).map((b) => `(${b.x},${b.y},${b.z}:${b.role}/${b.itemName})`);
+    const roofFloatingCount = remaining.filter((b) => b.role === 'roof').length;
+    const roofHint =
+      roofFloatingCount > 0 && roofFloatingCount >= Math.ceil(remaining.length * 0.5)
+        ? '（提示：斜坡/攒尖屋顶每内收抬高 1 格需在下一层内侧补正交托底块，或直接使用 input.kit.gableRoof / input.kit.pyramidRoof 自动生成带托底屋顶）'
+        : '';
     errors.push(
-      `发现 ${remaining.length} 个悬空孤立块无法在实景依次施工：${floatingHits.join(', ')}`,
+      `发现 ${remaining.length} 个悬空孤立块无法在实景依次施工：${floatingHits.join(', ')}${roofHint}`,
     );
     sortedBlocks.push(...remaining);
   }

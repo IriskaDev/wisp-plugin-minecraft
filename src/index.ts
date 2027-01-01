@@ -336,14 +336,27 @@ export {
 } from './primitives/combat-readiness.js';
 
 export {
+  elytraGlide,
   hasItemCustomName,
   interactEntity,
   isSignBlockName,
+  placeHangingEntity,
   readEntityTameSitState,
   readItemCustomName,
+  steerMount,
   updateSignBlock,
+  useHeldItem,
   useItemOnBlock,
 } from './primitives/interaction.js';
+
+export {
+  WORKSTATION_BLOCK_NAMES,
+  normalizeStationName,
+  tradeVillager,
+  useWorkstation,
+  writeBook,
+  type WorkstationName,
+} from './primitives/workstations.js';
 
 export {
   MilestoneTracker,
