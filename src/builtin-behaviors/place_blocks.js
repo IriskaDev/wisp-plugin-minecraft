@@ -1,10 +1,10 @@
 export const meta = {
   name: 'place_blocks',
-  description: '零星方块放置与局部修补工具：仅限单格/零星修补（单次 ≤8 块建筑方块）、放告示牌/床/箱/炉/台等功能方块、种花种苗、插火把/灯笼，或应急短距 pillar/stairs/bridge/line（≤8 格）。严禁用于手拼建筑——所有新建或改建建筑/构筑物（无论大小：房、亭、猫窝、哨屋、桥、围栏圈、步道、船等）必须统一先调用 mc_blueprint(op="design"|"revise") 规划蓝图再用 build_blueprint 施工。',
+  description: '零星方块放置与局部修补工具：仅限单格/零星修补（单次 ≤8 块建筑方块）、放告示牌/床/箱/炉/台等功能方块、种花种苗、插火把/灯笼，或应急短距 pillar/stairs/bridge/line（≤8 格；临时登高若背包有脚手架或竹子+线，强烈优先用 itemName:"scaffolding"，不受 8 块上限且底拆整柱回收）。严禁用于手拼建筑——所有新建或改建建筑/构筑物（无论大小：房、亭、猫窝、哨屋、桥、围栏圈、步道、船等）必须统一先调用 mc_blueprint(op="design"|"revise") 规划蓝图再用 build_blueprint 施工。',
   params: {
     blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?,half?,facing?,axis?,face?,supportSide?}] 或 {dx,dy,dz}；支持单格精确放置上半块/下半块(half:"top"|"bottom")、朝向与依附面；兼容 blocks="dirt"+positions' },
     positions: { type: 'array', description: '坐标列表（blocks 别名）' },
-    pattern: { type: 'string', default: '', description: '仅限应急短距原语: pillar/stairs/bridge/line（总数 ≤8 格）；wall/floor/roof 及一切建筑/围栏/步道请改用 mc_blueprint + build_blueprint' },
+    pattern: { type: 'string', default: '', description: '仅限应急短距原语: pillar/stairs/bridge/line（总数 ≤8 格；临时垂直登高有脚手架或竹子+线时优先传 itemName:"scaffolding"，免受 8 块上限）；wall/floor/roof 及一切建筑/围栏/步道请改用 mc_blueprint + build_blueprint' },
     origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
     size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
     itemName: { type: 'string', default: '', description: '方块 ID' },
@@ -353,7 +353,7 @@ export async function run(api, params) {
   if (typeof api.actions.place !== 'function') return { ok: false, outcome: 'failure', reason: 'place_primitive_unavailable' };
   const vitals = await getV(api); if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
   const selfPos = vitals?.position ?? null;
-  const defItem = [p.itemName, p.blockName, p.block, p.blockType, p.item, p.material, typeof p.blocks === 'string' ? p.blocks : ''].map(cleanItem).find(Boolean) ?? '';
+  let defItem = [p.itemName, p.blockName, p.block, p.blockType, p.item, p.material, typeof p.blocks === 'string' ? p.blocks : ''].map(cleanItem).find(Boolean) ?? '';
   const reachMax = Math.max(2.5, Math.min(4.8, Number(p.maxDistance ?? 4.2) || 4.2));
   const inv = await readInv(api); if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted' };
 
@@ -361,6 +361,10 @@ export async function run(api, params) {
   let plan = { pat: '', targets: [], skippedOptional: [], metaOut: null };
   const rawList = Array.isArray(p.blocks) && p.blocks.length ? p.blocks : Array.isArray(p.placements) && p.placements.length ? p.placements : Array.isArray(p.positions) && p.positions.length ? p.positions : Array.isArray(p.targets) && p.targets.length ? p.targets : null;
   const hasPat = Boolean((typeof p.pattern === 'string' && p.pattern.trim()) || (typeof p.mode === 'string' && p.mode.trim()) || (typeof p.shape === 'string' && p.shape.trim()) || (typeof p.type === 'string' && p.type.trim()) || p.line);
+  if (hasPat && !rawList && defItem === '' && inv.readable && (inv.counts.get('scaffolding') || 0) > 0) {
+    const rawPatPeek = [p.pattern, p.mode, p.shape, p.type].map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : '')).find(Boolean) || '';
+    if (rawPatPeek === 'pillar') defItem = 'scaffolding';
+  }
 
   if (rawList) {
     const defFacing = parseOptFacing(p.facing), defHalf = parseOptHalf(p.half), defAxis = parseOptAxis(p.axis), defFace = parseOptFace(p.face), defSupportSide = parseOptSupportSide(p.supportSide ?? p.against);
@@ -631,6 +635,17 @@ export async function run(api, params) {
   const placedCount = placedPositions.length, skippedExistingCount = skippedExisting.length;
   const allOk = (placedCount + skippedExistingCount) > 0 && failedPositions.length === 0 && signWriteErrors.length === 0;
   const primaryBlock = placedPositions[0]?.block || defItem || '';
+  let scaffoldingTip = '';
+  if (hasPat && (plan.pat === 'pillar' || plan.pat === 'stairs' || plan.pat === 'bridge') && primaryBlock !== 'scaffolding' && primaryBlock !== 'ladder' && inv.readable) {
+    const scafCnt = inv.counts.get('scaffolding') || 0;
+    const bamCnt = inv.counts.get('bamboo') || 0;
+    const strCnt = inv.counts.get('string') || 0;
+    if (scafCnt > 0) {
+      scaffoldingTip = `背包里已有竹脚手架(scaffolding ×${scafCnt})，临时登高建议优先使用脚手架（不受 8 块上限、上下零摔伤且底拆整柱回收），尽量别用圆石/泥土搭残柱或楼梯。`;
+    } else if (bamCnt >= 6 && strCnt >= 1) {
+      scaffoldingTip = `背包里已有竹子(×${bamCnt})与线(×${strCnt})，临时登高建议优先在工作台合成竹脚手架(scaffolding，6竹+1线=6脚手架)替代圆石/泥土楼梯。`;
+    }
+  }
   return {
     ok: allOk, outcome: allOk ? 'success' : 'failure', status: allOk ? 'placed' : (placedCount + skippedExistingCount) > 0 ? 'partial' : 'place_failed',
     placedCount, ...(skippedExistingCount > 0 ? { skippedExistingCount, skippedExisting } : {}), ...(primaryBlock ? { blockName: primaryBlock } : {}),
@@ -638,6 +653,7 @@ export async function run(api, params) {
     ...(placedTorches.length ? { placedTorches } : {}), ...(placedFurnishings.length ? { placedFurnishings } : {}),
     ...(signedPositions.length ? { signedPositions } : {}), ...(signWriteErrors.length ? { signWriteErrors } : {}),
     ...(plan.skippedOptional.length ? { skippedMissingOptional: plan.skippedOptional } : {}),
+    ...(scaffoldingTip ? { scaffoldingTip } : {}),
     totalRequested: capped.length,
     ...(droppedCount > 0 ? { truncated: true, droppedCount } : {}),
     placedPositions, failedPositions, ...(allOk ? {} : { reason: lastReason || 'place_failed', ...(lastDetail !== '' ? { detail: lastDetail } : {}) }),

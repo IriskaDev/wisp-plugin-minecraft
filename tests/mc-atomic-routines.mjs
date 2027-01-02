@@ -14371,6 +14371,302 @@ await test('69. build_blueprint 高塔悬挑：诚实原因与高程指引、中
 });
 
 // -------------------------------------------------------------------------
+// 70. 竹脚手架 (scaffolding) 优先策略：高处清障前预合成/补足、20格连搭攀爬、箱存提示、place_blocks 默认脚手架与提示、verify 提示及 playbook 护栏
+// -------------------------------------------------------------------------
+await test('70. 脚手架优先策略：build_blueprint 预合成与连搭攀爬、worldLedger 箱存提示、place_blocks 默认脚手架/提示、verify 提示及 playbook 护栏', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const bbCode = builtins.get('build_blueprint').code;
+  const pbCode = builtins.get('place_blocks').code;
+
+  // 70a. 背包仅有 3 个 scaffolding 但有 bamboo=24, string=4：清障前先补合成脚手架，并连搭 20 格清错块 + 放目标块
+  {
+    let cur = { x: 0.5, y: 72, z: 1.5 };
+    let scafCount = 3;
+    let bambooCount = 24;
+    let stringCount = 4;
+    let wrongCleared = false;
+    let targetPlaced = false;
+    const events = [];
+    const deck = [];
+    for (let x = 1; x <= 3; x += 1) {
+      for (let z = 0; z <= 2; z += 1) {
+        deck.push({ x, y: 91, z, role: 'floor', itemName: 'stone' });
+      }
+    }
+    const target = { x: 2, y: 93, z: 1, role: 'wall', itemName: 'stone' };
+    const bpObj = {
+      id: 'scaf_topup_tower',
+      label: '竹脚手架高塔补合测试',
+      bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 4, y: 95, z: 4 } },
+      doorOutside: { x: 0, y: 72, z: 1 },
+      blocks: [...deck, target],
+    };
+    const makeRep = () => ({
+      summary: {
+        state: !wrongCleared || !targetPlaced ? 'in_progress' : 'intact',
+        intactCount: deck.length + (targetPlaced ? 1 : 0),
+        checkedBlocks: bpObj.blocks.length,
+        missingCount: targetPlaced ? 0 : 1,
+        wrongCount: wrongCleared ? 0 : 1,
+      },
+      missing: targetPlaced ? [] : [target],
+      wrongBlocks: wrongCleared ? [] : [{ x: 2, y: 92, z: 1, expected: 'stone', actual: 'dirt', clearable: true }],
+      blockedAir: [],
+      materialShortfall: {},
+    });
+    const craftCalls = [];
+    const res = await runner.start(
+      bbCode,
+      { id: 'scaf_topup_tower', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...cur } }),
+          inventory: async () => ({
+            readable: true,
+            items: [
+              ...(scafCount > 0 ? [{ name: 'scaffolding', count: scafCount }] : []),
+              ...(bambooCount > 0 ? [{ name: 'bamboo', count: bambooCount }] : []),
+              ...(stringCount > 0 ? [{ name: 'string', count: stringCount }] : []),
+              { name: 'stone', count: 16 },
+            ],
+          }),
+          findUtilityBlock: async ({ kind }) =>
+            kind === 'crafting_table' ? { found: true, position: { x: 0, y: 72, z: 0 } } : { found: false },
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          craft: async (args) => {
+            craftCalls.push({ ...args });
+            if (args.itemName === 'scaffolding' && !args.tablePos) {
+              return { ok: false, outcome: 'failure', reason: 'needs_crafting_table' };
+            }
+            if (args.itemName === 'scaffolding' && args.tablePos) {
+              const sets = Math.ceil(args.count / 6);
+              bambooCount -= sets * 6;
+              stringCount -= sets;
+              scafCount += sets * 6;
+              events.push('craft:scaffolding');
+              return { ok: true, outcome: 'success', itemName: 'scaffolding', craftedCount: sets * 6 };
+            }
+            return { ok: false, outcome: 'failure', reason: 'unexpected_craft' };
+          },
+          moveNear: async ({ position, allowPlace }) => {
+            if (allowPlace === false && position.y >= 90) {
+              return { ok: false, outcome: 'failure', reason: 'no_path' };
+            }
+            cur = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async ({ count }) => {
+            const take = Math.min(count, scafCount);
+            const ps = [];
+            for (let i = 0; i < take; i += 1) {
+              ps.push({ x: Math.floor(cur.x), y: Math.floor(cur.y) + i, z: Math.floor(cur.z) });
+            }
+            scafCount -= ps.length;
+            cur = { ...cur, y: Math.floor(cur.y) + ps.length };
+            return { ok: ps.length > 0, outcome: ps.length > 0 ? 'success' : 'failure', placedPositions: ps, heightGained: ps.length, itemName: 'scaffolding' };
+          },
+          dig: async ({ position }) => {
+            events.push('dig');
+            if (position.x === 2 && position.y === 92 && position.z === 1) {
+              wrongCleared = true;
+              return { ok: true, outcome: 'success' };
+            }
+            return { ok: false, outcome: 'failure', reason: 'unexpected_dig' };
+          },
+          place: async ({ position }) => {
+            if (position.x === 2 && position.y === 93 && position.z === 1) {
+              targetPlaced = true;
+              return { ok: true, outcome: 'success' };
+            }
+            return { ok: false, outcome: 'failure', reason: 'unexpected_place' };
+          },
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, `补合竹脚手架后应连搭 20 格完成高处清障和放置: ${JSON.stringify(res.output)}`);
+    assert.ok(craftCalls.some((c) => c.itemName === 'scaffolding' && c.tablePos && c.count >= 18), `应补合至少 18 个脚手架: ${JSON.stringify(craftCalls)}`);
+    assert.ok(events.indexOf('craft:scaffolding') >= 0 && events.indexOf('dig') > events.indexOf('craft:scaffolding'), `应在清障 dig 前就先补合脚手架: ${JSON.stringify(events)}`);
+    assert.equal(wrongCleared, true);
+    assert.equal(targetPlaced, true);
+  }
+
+  // 70b. 背包无脚手架与材料时，高空不可达回报自动查询 worldLedger 附近箱存并提示优先取用
+  {
+    const missHigh = [{ x: 865, y: 96, z: -130, role: 'wall', itemName: 'stone' }];
+    const bpObj = {
+      id: 'chest_scaf_hint',
+      label: '箱存脚手架提示测试',
+      bounds: { min: { x: 859, y: 70, z: -137 }, max: { x: 871, y: 100, z: -125 } },
+      origin: { x: 865, y: 72, z: -127 },
+      doorOutside: { x: 865, y: 72, z: -127 },
+      blocks: missHigh,
+    };
+    const makeRep = () => ({
+      summary: { state: 'in_progress', intactCount: 0, checkedBlocks: 1, missingCount: 1 },
+      missing: missHigh,
+      wrongBlocks: [],
+      blockedAir: [],
+      materialShortfall: {},
+    });
+    const res = await runner.start(
+      bbCode,
+      { id: 'chest_scaf_hint', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 865.5, y: 72, z: -127.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'stone', count: 16 }] }),
+          worldLedger: async ({ action }) =>
+            action === 'list_containers'
+              ? {
+                  ok: true,
+                  containers: [
+                    { pos: { x: 860, y: 72, z: -126 }, stale: false, items: [{ itemName: 'scaffolding', count: 18 }] },
+                    { pos: { x: 1000, y: 72, z: 1000 }, stale: false, items: [{ itemName: 'scaffolding', count: 64 }] },
+                  ],
+                }
+              : { ok: false },
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          moveNear: async () => ({ ok: false, outcome: 'failure', reason: 'no_path' }),
+          pillarScaffold: async () => ({ ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }),
+          place: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.reason, 'out_of_reach');
+    assert.ok(Array.isArray(res.output?.scaffoldingSources) && res.output.scaffoldingSources.length === 1, `应只回报 64 格内的箱存: ${JSON.stringify(res.output)}`);
+    assert.deepEqual(res.output.scaffoldingSources[0], { pos: { x: 860, y: 72, z: -126 }, scaffolding: 18 });
+    assert.ok(String(res.output?.detail || '').includes('(860,72,-126)') && String(res.output?.detail || '').includes('scaffolding'));
+  }
+
+  // 70c. place_blocks: pillar 省略材料时有脚手架默认用 scaffolding；用圆石搭楼梯但包里有竹子+线时返回 scaffoldingTip
+  {
+    const placedItems = [];
+    const pillarRes = await runner.start(
+      pbCode,
+      { pattern: 'pillar', height: 3, origin: { x: 0, y: 64, z: 0 } },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 2.5, y: 64, z: 0.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'scaffolding', count: 12 }, { name: 'cobblestone', count: 32 }] }),
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          place: async ({ itemName }) => { placedItems.push(itemName); return { ok: true, outcome: 'success', placed: itemName }; },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(pillarRes.output?.ok, true, `pillar 默认使用 scaffolding 应成功: ${JSON.stringify(pillarRes.output)}`);
+    assert.deepEqual(placedItems, ['scaffolding', 'scaffolding', 'scaffolding']);
+
+    const stairsRes = await runner.start(
+      pbCode,
+      { pattern: 'stairs', itemName: 'cobblestone', length: 3, direction: 'east', origin: { x: 0, y: 64, z: 0 } },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 1.5, y: 64, z: 2.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 32 }, { name: 'bamboo', count: 12 }, { name: 'string', count: 2 }] }),
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+          place: async ({ itemName }) => ({ ok: true, outcome: 'success', placed: itemName }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(stairsRes.output?.ok, true);
+    assert.ok(String(stairsRes.output?.scaffoldingTip || '').includes('scaffolding') && String(stairsRes.output?.scaffoldingTip || '').includes('竹脚手架'), `应提示优先合成使用竹脚手架: ${JSON.stringify(stairsRes.output)}`);
+  }
+
+  // 70d. mc_blueprint(op="verify") 高层未完工蓝图返回 scaffoldingTip + Playbook guardrails 校验
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'wisp-t70-verify-scaf-'));
+    const blocks = new Map();
+    for (let x = -2; x <= 6; x += 1) {
+      for (let z = -2; z <= 6; z += 1) blocks.set(`${x},70,${z}`, makeBlock('stone', x, 70, z));
+    }
+    const fakeBot = makeFakeBot({
+      position: { x: 0.5, y: 71, z: 0.5 },
+      blocks,
+      items: [{ name: 'bamboo', count: 12, type: 1 }, { name: 'string', count: 2, type: 2 }],
+    });
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'ScafTipBot', offlineMode: true, viewDistance: 32 },
+      async () => fakeBot,
+    );
+    await conn.connect();
+    const haltBarrier = new PerEntityHaltBarrier('ent-t70');
+    const bpStore = new BlueprintStore({ dataDir: dir });
+    const rt = new CharacterRuntime({
+      entityId: 'ent-t70',
+      username: 'ScafTipBot',
+      connection: conn,
+      haltBarrier,
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner,
+      scriptStore: new BehaviorScriptStore({ dataDir: dir, builtins: loadBuiltinBehaviors(), validator: runner, apiReference: BEHAVIOR_API_REFERENCE }),
+      blueprintStore: bpStore,
+      cerebellumBackend: createDefaultCerebellumMovementBackend(),
+      autonomyRadiusBlocks: 24,
+      defaultViewDistance: 32,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 12_000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      now: () => Date.now(),
+    });
+    try {
+      const mcBlueprint = createMcTools(rt).find((t) => t.name === 'mc_blueprint');
+      const list0 = await mcBlueprint.execute({ op: 'list' }, {});
+      const nowIso = new Date().toISOString();
+      await rt.commitDesignedBlueprint({
+        id: 'tall_bp_tip',
+        worldKey: list0.worldKey,
+        label: '高塔提示测试',
+        pattern: 'architect',
+        origin: { x: 0, y: 70, z: 0 },
+        bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 2, y: 78, z: 2 } },
+        blocks: [
+          { x: 0, y: 70, z: 0, role: 'foundation', itemName: 'stone' },
+          { x: 0, y: 78, z: 0, role: 'wall', itemName: 'stone' },
+        ],
+        reservedAir: [],
+        status: 'in_progress',
+        everCompleted: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const verRes = await mcBlueprint.execute({ op: 'verify', id: 'tall_bp_tip' }, {});
+      assert.equal(verRes?.ok, true);
+      assert.ok(String(verRes?.scaffoldingTip || '').includes('scaffolding'), `高层未完工且有竹子+线时 verify 应返回 scaffoldingTip: ${JSON.stringify(verRes)}`);
+    } finally {
+      await rt.dispose();
+      await conn.disconnect().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    const idx = createMcPlaybookProvider().getIndex('ent-t70');
+    assert.ok(idx.guardrails.some((g) => g.includes('scaffolding') && g.includes('脚手架')));
+    for (const g of idx.guardrails) {
+      assert.ok([...g].length <= 200, `guardrail 超出 200 码点限制 (${[...g].length}): ${g}`);
+    }
+  }
+});
+
+// -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------
 const failed = results.filter((r) => !r.ok);

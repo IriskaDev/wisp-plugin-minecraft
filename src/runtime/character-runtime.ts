@@ -8033,11 +8033,65 @@ export class CharacterRuntime {
           unloaded: 10,
         });
         const scaffoldInfo = bot !== null ? await this.#inspectScaffolds(bot, worldKey, id, 6) : null;
+        let scaffoldingTip: string | undefined;
+        if (report.summary.state !== 'intact') {
+          const selfPosNow = this.#selfPosition();
+          const refY = selfPosNow !== null ? Math.floor(selfPosNow.y) : spec.bounds.min.y;
+          const isTallIncomplete =
+            spec.bounds.max.y - spec.bounds.min.y >= 5 ||
+            report.missing.some((m) => m.y >= refY + 4);
+          if (isTallIncomplete) {
+            const invScaf = invCounts.get('scaffolding') ?? 0;
+            const invBam = invCounts.get('bamboo') ?? 0;
+            const invStr = invCounts.get('string') ?? 0;
+            if (invScaf > 0) {
+              scaffoldingTip = `本蓝图存在高处待建格，背包已有竹脚手架(scaffolding ×${invScaf})，build_blueprint 将优先使用脚手架攀爬施工。`;
+            } else if (invBam >= 6 && invStr >= 1) {
+              scaffoldingTip = `本蓝图存在高处待建格，背包已有竹子(×${invBam})与线(×${invStr})，建议优先合成/使用竹脚手架(scaffolding，6竹+1线=6脚手架；build_blueprint 也会自动合成)。`;
+            } else {
+              const ledger = await this.#ensureWorldLedgerLoaded().catch(() => null);
+              const containers = ledger !== null ? await ledger.listContainerSnapshots(20).catch(() => []) : [];
+              const refPos = selfPosNow ?? spec.origin;
+              let totalBam = invBam;
+              let totalStr = invStr;
+              const hits: Array<{ pos: BlockPos; dist: number; scaf: number; bam: number; str: number }> = [];
+              for (const c of containers) {
+                if (!c || c.stale === true) continue;
+                const dist = Math.hypot(c.pos.x - refPos.x, c.pos.y - refPos.y, c.pos.z - refPos.z);
+                if (dist > 64) continue;
+                let cScaf = 0;
+                let cBam = 0;
+                let cStr = 0;
+                for (const it of c.items) {
+                  const nm = normalizeMcBlockName(it.itemName);
+                  if (nm === 'scaffolding') cScaf += it.count;
+                  else if (nm === 'bamboo') cBam += it.count;
+                  else if (nm === 'string') cStr += it.count;
+                }
+                if (cScaf > 0 || cBam > 0 || cStr > 0) {
+                  totalBam += cBam;
+                  totalStr += cStr;
+                  hits.push({ pos: c.pos, dist, scaf: cScaf, bam: cBam, str: cStr });
+                }
+              }
+              hits.sort((a, b) => (b.scaf > 0 ? 1 : 0) - (a.scaf > 0 ? 1 : 0) || a.dist - b.dist);
+              const best = hits.find((h) => h.scaf > 0 || (totalBam >= 6 && totalStr >= 1));
+              if (best !== undefined) {
+                const parts: string[] = [];
+                if (best.scaf > 0) parts.push(`scaffolding×${best.scaf}`);
+                if (best.bam > 0) parts.push(`bamboo×${best.bam}`);
+                if (best.str > 0) parts.push(`string×${best.str}`);
+                scaffoldingTip = `本蓝图存在高处待建格，附近箱子 (${best.pos.x},${best.pos.y},${best.pos.z}) 存有 ${parts.join('、')}，鼓励优先取用/合成竹脚手架(scaffolding)再施工。`;
+              }
+            }
+          }
+        }
         return toApiJson({
           ok: true,
           ...formatted,
           status: updated?.status ?? spec.status,
           ...(report.enclosure ? { enclosure: report.enclosure } : {}),
+          ...(scaffoldingTip !== undefined ? { scaffoldingTip } : {}),
           ...(scaffoldInfo !== null && scaffoldInfo.totalCount > 0
             ? {
                 scaffolds: {

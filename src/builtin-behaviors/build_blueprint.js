@@ -1,10 +1,11 @@
 export const meta = {
   name: 'build_blueprint',
-  description: '按持久化蓝图 ID 执行实景 Diff 建造/续建/受损修补：支持房屋与农田基建（自动跳过完好格、清理杂草与阻挡物、按地基→地板/水源→补土开垦耕地→墙/围栏→外到内屋顶→家具火把→门/栅栏门施工，不碰已种作物），并在多轮回填后重新体检完整率。',
+  description: '按持久化蓝图 ID 执行实景 Diff 建造/续建/受损修补：支持房屋与农田基建（自动跳过完好格、清理杂草与阻挡物、按地基→地板/水源→补土开垦耕地→墙/围栏→外到内屋顶→家具火把→门/栅栏门施工，不碰已种作物），高处施工优先使用并自动合成竹脚手架(scaffolding)，并在多轮回填后重新体检完整率。',
   params: {
     id: { type: 'string', required: true, description: '蓝图 ID（通过 mc_blueprint design/list 规划或查询）' },
     maxPasses: { type: 'number', default: 3, description: '缺格多轮回填最大轮数（1–5，默认 3）' },
     autoCraftDoor: { type: 'boolean', default: true, description: '缺木门且背包有足够木板时是否自动合成木门（默认 true）' },
+    autoCraftScaffolding: { type: 'boolean', default: true, description: '高处施工时若背包有竹子(>=6)与线(>=1)且竹脚手架不足，是否自动在工作台优先合成竹脚手架(scaffolding)（默认 true）' },
     allowSubstituteMaterials: { type: 'boolean', default: false, description: '主材不足时是否允许同系同类建材替代（默认 false，严格按蓝图精准用料；仅显式传 true 时允许同色系/同石系替代）' },
     allowAnyWoodTone: { type: 'boolean', default: false, description: '是否允许跨木料色系自由混拼替代（默认 false）' },
     allowPartial: { type: 'boolean', default: true, description: '材料不足以一次完工时是否先尽量建造并保存进度（默认 true）' },
@@ -775,7 +776,7 @@ integrity: report.summary,
     const cy = Math.floor(cur.y);
     const nearGround = isNearGroundFloor(cur);
     const min = bp.bounds.min, max = bp.bounds.max;
-    const maxClimbDy = knownScaffoldingCount >= 4 ? Math.min(16, knownScaffoldingCount + 1) : 6;
+    const maxClimbDy = knownScaffoldingCount >= 4 ? Math.min(32, knownScaffoldingCount + 1) : 6;
     const deckCands = [];
     const unsupportedElevatedCands = [];
     for (const k of presentSet) {
@@ -849,7 +850,8 @@ integrity: report.summary,
       cur = mv.cur;
       if (api.aborted || !cur) break;
       if (Math.hypot(cur.x - (cand.px + 0.5), cur.z - (cand.pz + 0.5)) > 1.3) continue;
-      for (let chain = 0; chain < 3 && Math.floor(cur.y) < cand.b.y && !api.aborted && !scaffoldExhausted && totalScaffoldsUsed < maxTotalScaffolds; chain++) {
+      const maxClimbChain = knownScaffoldingCount > 0 ? Math.min(6, Math.ceil(cand.dy / 6) + 1) : 3;
+      for (let chain = 0; chain < maxClimbChain && Math.floor(cur.y) < cand.b.y && !api.aborted && !scaffoldExhausted && totalScaffoldsUsed < maxTotalScaffolds; chain++) {
         const remH = cand.b.y - Math.floor(cur.y);
         const perCallMax = knownScaffoldingCount > 0 ? Math.min(8, knownScaffoldingCount) : 5;
         const wantH = Math.max(1, Math.min(perCallMax, remH, maxTotalScaffolds - totalScaffoldsUsed));
@@ -954,7 +956,7 @@ integrity: report.summary,
         }
       }
     }
-    const sc = await api.actions.pillarScaffold({ count: wantH, maxHeightDelta: wantH, allowCheapFromInventory: true, checkFullHeadroom: true });
+    let sc = await api.actions.pillarScaffold({ count: wantH, maxHeightDelta: wantH, allowCheapFromInventory: true, checkFullHeadroom: true });
     if (sc?.reason === 'no_scaffold_blocks' || sc?.reason === 'partial_no_scaffold_blocks') {
       scaffoldExhausted = true;
       setFail('no_scaffold_blocks', sc?.detail);
@@ -966,6 +968,29 @@ integrity: report.summary,
       totalScaffoldsUsed += sc.placedPositions.length;
       await tickProgress(true);
       nextCur = await refreshCur(cur);
+    }
+    if (!api.aborted && sc?.itemName === 'scaffolding' && Array.isArray(sc?.placedPositions) && sc.placedPositions.length > 0) {
+      const maxChain = Math.min(5, Math.ceil(dy / 8));
+      for (let chain = 1; chain < maxChain && !api.aborted && !isStalled() && !scaffoldExhausted && totalScaffoldsUsed < maxTotalScaffolds && knownScaffoldingCount > 0; chain++) {
+        const remDy = t.y - Math.floor(nextCur.y);
+        if (remDy <= 3) break;
+        const wantStep = Math.max(1, Math.min(8, knownScaffoldingCount, remDy - 1, maxTotalScaffolds - totalScaffoldsUsed));
+        const sc2 = await api.actions.pillarScaffold({ count: wantStep, maxHeightDelta: wantStep, allowCheapFromInventory: true, checkFullHeadroom: true });
+        if (sc2?.reason === 'no_scaffold_blocks' || sc2?.reason === 'partial_no_scaffold_blocks') {
+          scaffoldExhausted = true;
+          setFail('no_scaffold_blocks', sc2?.detail);
+        }
+        const gained2 = Array.isArray(sc2?.placedPositions) ? sc2.placedPositions.length : 0;
+        if (gained2 > 0) {
+          if (sc2?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - gained2);
+          scaffoldsPlaced.push(...sc2.placedPositions);
+          totalScaffoldsUsed += gained2;
+          await tickProgress(true);
+          nextCur = await refreshCur(nextCur);
+          sc = sc2;
+        }
+        if (gained2 === 0 || sc2?.itemName !== 'scaffolding' || !nextCur) break;
+      }
     }
     return { sc, cur: nextCur };
   };
@@ -1334,20 +1359,74 @@ integrity: report.summary,
   let initCur = null;
   let passesExecuted = 0, doorCraftTried = false, hoeCraftTried = false, scaffoldCraftTried = false, stairsCraftAttempts = 0, scaffoldsCleaned = false, scaffoldsReclaimedTotal = 0, scaffoldsRemainingTotal = 0;
   const triedStairs = new Set();
+  const ensureScaffoldingCrafted = async (invState, curPos, targetList) => {
+    if (!autoCraftScaffolding || scaffoldCraftTried || !invState?.readable || typeof api.actions.craft !== 'function') {
+      return { inv: invState, cur: curPos };
+    }
+    const scafOwned = invState.counts.get('scaffolding') || 0;
+    const bambooCnt = invState.counts.get('bamboo') || 0;
+    const stringCnt = invState.counts.get('string') || 0;
+    const refY = curPos ? Math.floor(curPos.y) : (bp?.bounds?.min?.y ?? 0);
+    let maxHighY = -Infinity;
+    for (const m of (Array.isArray(targetList) ? targetList : [])) {
+      if (m && Number.isFinite(m.y) && m.y >= refY + 3 && m.y > maxHighY) maxHighY = Math.floor(m.y);
+    }
+    if (!Number.isFinite(maxHighY)) return { inv: invState, cur: curPos };
+    const desiredScaf = Math.min(36, Math.max(12, Math.ceil((maxHighY - refY + 2) / 6) * 6));
+    if (scafOwned >= desiredScaf || bambooCnt < 6 || stringCnt < 1) return { inv: invState, cur: curPos };
+    scaffoldCraftTried = true;
+    const deficitSets = Math.ceil((desiredScaf - scafOwned) / 6);
+    const sets = Math.min(6, deficitSets, Math.floor(bambooCnt / 6), stringCnt);
+    if (sets <= 0) return { inv: invState, cur: curPos };
+    const wantScaf = sets * 6;
+    let nextCur = curPos;
+    let crSc = await api.actions.craft({ itemName: 'scaffolding', count: wantScaf, autoExpandBase: false });
+    if (api.aborted) return { inv: invState, cur: nextCur };
+    if (!isOk(crSc) && crSc?.reason === 'needs_crafting_table' && typeof api.sense.findUtilityBlock === 'function') {
+      const tbl = await api.sense.findUtilityBlock({ kind: 'crafting_table', maxDistance: 24 });
+      if (api.aborted) return { inv: invState, cur: nextCur };
+      if (tbl?.found && tbl.position) {
+        nextCur = (await mvNear(tbl.position, 3.0, 5000, nextCur)).cur;
+        if (api.aborted) return { inv: invState, cur: nextCur };
+        crSc = await api.actions.craft({ itemName: 'scaffolding', count: wantScaf, autoExpandBase: false, tablePos: tbl.position });
+        if (api.aborted) return { inv: invState, cur: nextCur };
+      }
+    }
+    if (isOk(crSc)) {
+      markProgress();
+      const freshInv = await readInvCounts(api);
+      if (freshInv.readable) knownScaffoldingCount = freshInv.counts.get('scaffolding') || 0;
+      initCur = nextCur;
+      return { inv: freshInv, cur: nextCur };
+    }
+    return { inv: invState, cur: nextCur };
+  };
   await enterCoBuild();
   try {
-  const preInv = await readInvCounts(api);
+  let preInv = await readInvCounts(api);
   if (preInv.readable) knownScaffoldingCount = preInv.counts.get('scaffolding') || 0;
   if (api.aborted) {
     return { ok: false, outcome: 'aborted', reason: 'aborted', placedCount, clearedCount };
   }
-  if (clearObstacles && typeof api.actions.dig === 'function') {
+  const clearTargets = clearObstacles && typeof api.actions.dig === 'function'
+    ? [
+        ...((report.blockedAir || []).filter((b) => b.clearable !== false).map((b) => ({ x: b.x, y: b.y, z: b.z, isOrient: false }))),
+        ...((report.wrongBlocks || []).filter((w) => w.clearable !== false && (w.mismatchKind !== 'orientation' || !orientationRepairTried.has(posKey(w)))).map((w) => ({ x: w.x, y: w.y, z: w.z, isOrient: w.mismatchKind === 'orientation' }))),
+      ]
+    : [];
+  if (preInv.readable && (clearTargets.length > 0 || (Array.isArray(report.missing) && report.missing.length > 0))) {
+    initCur = await refreshCur(initCur);
+    if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', placedCount, clearedCount };
+    const preCraft = await ensureScaffoldingCrafted(preInv, initCur, [...clearTargets, ...(Array.isArray(report.missing) ? report.missing : [])]);
+    preInv = preCraft.inv;
+    initCur = preCraft.cur;
+  }
+  if (api.aborted) {
+    return { ok: false, outcome: 'aborted', reason: 'aborted', placedCount, clearedCount };
+  }
+  if (clearTargets.length > 0) {
     const initState = buildPresentState(bp, report);
-    const clearTargets = [
-      ...((report.blockedAir || []).filter((b) => b.clearable !== false).map((b) => ({ x: b.x, y: b.y, z: b.z, isOrient: false }))),
-      ...((report.wrongBlocks || []).filter((w) => w.clearable !== false && (w.mismatchKind !== 'orientation' || !orientationRepairTried.has(posKey(w)))).map((w) => ({ x: w.x, y: w.y, z: w.z, isOrient: w.mismatchKind === 'orientation' }))),
-    ];
-    const clearRes0 = await runClearTargets(clearTargets, null, initState.presentSet, initState.bpMap);
+    const clearRes0 = await runClearTargets(clearTargets, initCur, initState.presentSet, initState.bpMap);
     initCur = clearRes0.cur;
   }
   if (api.aborted) {
@@ -1388,37 +1467,11 @@ if (inv.readable) knownScaffoldingCount = inv.counts.get('scaffolding') || 0;
 if (api.aborted) break;
 let passPlaced = 0, cur = initCur ?? (await refreshCur(null));
 if (api.aborted) break;
-if (autoCraftScaffolding && !scaffoldCraftTried && inv.readable && typeof api.actions.craft === 'function') {
-  const scafOwned = inv.counts.get('scaffolding') || 0;
-  const bambooCnt = inv.counts.get('bamboo') || 0;
-  const stringCnt = inv.counts.get('string') || 0;
-  const refY = cur ? Math.floor(cur.y) : (bp?.bounds?.min?.y ?? 0);
-  const hasHighTargets = missing.some((m) => m.y >= refY + 3);
-  if (scafOwned <= 0 && bambooCnt >= 6 && stringCnt >= 1 && hasHighTargets) {
-    scaffoldCraftTried = true;
-    const maxScafSets = Math.min(6, Math.max(2, Math.ceil(bpHeight / 5)));
-    const sets = Math.min(maxScafSets, Math.floor(bambooCnt / 6), stringCnt);
-    const wantScaf = sets * 6;
-    let crSc = await api.actions.craft({ itemName: 'scaffolding', count: wantScaf, autoExpandBase: false });
-    if (api.aborted) break;
-    if (!isOk(crSc) && crSc?.reason === 'needs_crafting_table' && typeof api.sense.findUtilityBlock === 'function') {
-      const tbl = await api.sense.findUtilityBlock({ kind: 'crafting_table', maxDistance: 24 });
-      if (api.aborted) break;
-      if (tbl?.found && tbl.position) {
-        cur = (await mvNear(tbl.position, 3.0, 5000, cur)).cur;
-        if (api.aborted) break;
-        crSc = await api.actions.craft({ itemName: 'scaffolding', count: wantScaf, autoExpandBase: false, tablePos: tbl.position });
-        if (api.aborted) break;
-      }
-    }
-    if (isOk(crSc)) {
-      markProgress();
-      inv = await readInvCounts(api);
-      if (inv.readable) knownScaffoldingCount = inv.counts.get('scaffolding') || 0;
-      if (api.aborted) break;
-      initCur = cur;
-    }
-  }
+if (!scaffoldCraftTried) {
+  const passCraft = await ensureScaffoldingCrafted(inv, cur, missing);
+  inv = passCraft.inv;
+  cur = passCraft.cur;
+  if (api.aborted) break;
 }
 const tryStepNear = async (pos, d, cur) => (cur && eyeDist(cur, pos) > reachMax ? (await mvNear({ x: pos.x + 0.5, y: Math.min(pos.y + 1, Math.floor(cur.y) + 1), z: pos.z + 0.5 }, d, 5500, cur)).cur : cur);
 if (misSup.length > 0) {
@@ -1821,6 +1874,7 @@ const preservedBlockReasons = new Set(['other_player_in_way', 'protected_by_othe
 const selfY = initCur && Number.isFinite(initCur.y) ? Math.floor(initCur.y) : null;
 let finalReason = '';
 let finalDetail = '';
+let scaffoldingSources = [];
 if (!isComplete) {
   if (preservedBlockReasons.has(lastReason)) {
     finalReason = lastReason;
@@ -1836,11 +1890,56 @@ if (!isComplete) {
   }
   if ((finalReason === 'out_of_reach' || finalReason === 'no_scaffold_blocks' || finalReason === 'ceiling_blocked') && Number.isFinite(minUnreachableY)) {
     const targetSpan = minUnreachableY === maxUnreachableY ? `y=${minUnreachableY}` : `y=${minUnreachableY}..${maxUnreachableY}`;
+    let scafHint = '';
+    const endInv = await readInvCounts(api);
+    const invScaf = endInv.readable ? (endInv.counts.get('scaffolding') || 0) : 0;
+    const invBamboo = endInv.readable ? (endInv.counts.get('bamboo') || 0) : 0;
+    const invString = endInv.readable ? (endInv.counts.get('string') || 0) : 0;
+    if (invBamboo >= 6 && invString >= 1) {
+      scafHint = `背包已有竹子×${invBamboo} 与线×${invString}，请先在工作台合成竹脚手架(scaffolding)再高空施工`;
+    } else if (typeof api.sense.worldLedger === 'function') {
+      const refPos = initCur ?? bp?.origin ?? null;
+      const wl = await api.sense.worldLedger({ action: 'list_containers', limit: 20 }).catch(() => null);
+      const rawContainers = Array.isArray(wl?.containers) ? wl.containers : [];
+      let totalBamboo = invBamboo, totalString = invString;
+      const found = [];
+      for (const c of rawContainers) {
+        if (!c || c.stale === true || !c.pos || !Array.isArray(c.items)) continue;
+        const dist = refPos ? Math.hypot(c.pos.x - refPos.x, c.pos.y - refPos.y, c.pos.z - refPos.z) : 0;
+        if (refPos && dist > 64) continue;
+        let cScaf = 0, cBam = 0, cStr = 0;
+        for (const it of c.items) {
+          const nm = cleanName(it?.itemName ?? it?.name);
+          const cnt = finiteNonNeg(it?.count ?? 0);
+          if (nm === 'scaffolding') cScaf += cnt;
+          else if (nm === 'bamboo') cBam += cnt;
+          else if (nm === 'string') cStr += cnt;
+        }
+        if (cScaf > 0 || cBam > 0 || cStr > 0) {
+          totalBamboo += cBam;
+          totalString += cStr;
+          found.push({ pos: { x: Math.floor(c.pos.x), y: Math.floor(c.pos.y), z: Math.floor(c.pos.z) }, dist, ...(cScaf > 0 ? { scaffolding: cScaf } : {}), ...(cBam > 0 ? { bamboo: cBam } : {}), ...(cStr > 0 ? { string: cStr } : {}) });
+        }
+      }
+      found.sort((a, b) => ((b.scaffolding || 0) > 0 ? 1 : 0) - ((a.scaffolding || 0) > 0 ? 1 : 0) || a.dist - b.dist);
+      const usable = found.filter((f) => (f.scaffolding || 0) > 0 || (totalBamboo >= 6 && totalString >= 1));
+      scaffoldingSources = usable.slice(0, 3).map(({ dist: _d, ...rest }) => rest);
+      if (scaffoldingSources.length > 0) {
+        const best = scaffoldingSources[0];
+        const parts = [];
+        if (best.scaffolding) parts.push(`scaffolding×${best.scaffolding}`);
+        if (best.bamboo) parts.push(`bamboo×${best.bamboo}`);
+        if (best.string) parts.push(`string×${best.string}`);
+        scafHint = `附近箱子 (${best.pos.x},${best.pos.y},${best.pos.z}) 存有 ${parts.join('、')}，建议优先取用/合成竹脚手架(scaffolding)再高空施工`;
+      }
+    }
     if ((selfY !== null && minUnreachableY >= selfY + 4) || stalledNoProgress) {
       const gapText = selfY !== null ? `高出约 ${Math.max(1, minUnreachableY - selfY)} 格` : '';
       const reachTargetY = selfY !== null ? Math.max(selfY + 1, minUnreachableY - 2) : Math.max(1, minUnreachableY - 2);
       const stallPrefix = stalledNoProgress ? '长时间无进展已提前中止，' : '';
-      finalDetail = `${stallPrefix}当前位于 ${selfY !== null ? `y=${selfY}` : '较低位置'}，待施工目标在 ${targetSpan}${gapText ? `（${gapText}）` : ''}，无法直接触及或搭柱到达；请先沿楼梯/梯子或携带竹脚手架（scaffolding）升至 y>=${reachTargetY} 后再续建。`;
+      finalDetail = `${stallPrefix}当前位于 ${selfY !== null ? `y=${selfY}` : '较低位置'}，待施工目标在 ${targetSpan}${gapText ? `（${gapText}）` : ''}，无法直接触及或搭柱到达；请先沿楼梯/梯子或携带竹脚手架（scaffolding）升至 y>=${reachTargetY} 后再续建${scafHint ? `。${scafHint}。` : '。'}`;
+    } else if (scafHint && invScaf <= 0) {
+      finalDetail = `${finalDetail ? `${finalDetail}；` : ''}${scafHint}。`;
     }
   }
 }
@@ -1870,6 +1969,7 @@ id, label: bp.label || id, placedCount, clearedCount,
 passes: passesExecuted, integrity: report.summary,
 missingByRole: report.missingByRole || {}, materialShortfall: report.materialShortfall || {},
 ...(reachFailureSkips > 0 && Number.isFinite(minUnreachableY) ? { unreachableHeight: { ...(selfY !== null ? { selfY } : {}), minY: minUnreachableY, maxY: maxUnreachableY } } : {}),
+...(scaffoldingSources.length > 0 ? { scaffoldingSources } : {}),
 ...(report.enclosure ? { enclosure: report.enclosure } : {}),
 ...(Array.isArray(report.materialSubstitutions) && report.materialSubstitutions.length > 0 ? { materialSubstitutions: report.materialSubstitutions } : {}),
 ...(!isComplete && failedDetails.length > 0 ? { failedDetails } : {}),

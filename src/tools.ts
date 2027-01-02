@@ -1365,7 +1365,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
   const mcBlueprint = defineTool<Json, Json>({
     name: 'mc_blueprint',
     description:
-      '共享无模板蓝图规划与体检工具（同伴可共享协同）：所有新建或改建的建筑、设施与景观构筑物（无论大小：房屋、凉亭、猫窝、哨屋、桥梁、围栏圈、步道、船等）都必须走蓝图，禁止用 place_blocks 手拼！先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）。原地翻修已有蓝图请直接用 op="revise", scope="renovate", id="<原ID>"（勿另起新 ID）；原地改造非蓝图旧建筑可传 renovateZones。支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。施工、续建或拆脚手架调 build_blueprint。',
+      '共享无模板蓝图规划与体检工具（同伴可共享协同）：所有新建或改建的建筑、设施与景观构筑物（无论大小：房屋、凉亭、猫窝、哨屋、桥梁、围栏圈、步道、船等）都必须走蓝图，禁止用 place_blocks 手拼！先 mc_observe 再 op="design"|"revise"（异步演算留档；玩家站在蓝图内不构成冲突）。原地翻修已有蓝图请直接用 op="revise", scope="renovate", id="<原ID>"（勿另起新 ID）；原地改造非蓝图旧建筑可传 renovateZones。高层施工前若有脚手架(scaffolding)或竹子+线，鼓励优先合成并携带脚手架。支持 status/cancel/list/get/verify/scaffolds/inspect_interior/adopt_live/delete。施工、续建或拆脚手架调 build_blueprint。',
     mode: 'write',
     loops: ['main'],
     parameters: {
