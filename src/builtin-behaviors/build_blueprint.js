@@ -317,30 +317,39 @@ integrity: report.summary,
 };
 }
   const scaffoldsPlaced = [];
+  let cachedScafSnap = null;
+  const invalidateScafCache = () => { cachedScafSnap = null; };
+  const climbTimeoutMs = (dy, baseMs = 6500) => Math.min(24000, Math.max(baseMs, Math.round(Math.abs(dy) * 750 + 5000)));
   const refreshCur = async (prev) => (!api.aborted ? ((await api.sense.vitals?.())?.position ?? prev) : prev);
   const queryLiveScaffolds = async () => {
     if (!api.aborted && typeof api.sense.blueprintStore === 'function') {
       const sRes = await api.sense.blueprintStore({ action: 'scaffolds', id }).catch(() => null);
       if (sRes && sRes.ok === true && typeof sRes.totalCount === 'number' && Array.isArray(sRes.columns)) {
+        cachedScafSnap = sRes;
         return sRes;
       }
     }
     const dedup = new Map();
     for (const q of scaffoldsPlaced) {
       if (!q || !Number.isFinite(q.x) || !Number.isFinite(q.y) || !Number.isFinite(q.z)) continue;
-      const ip = { x: Math.floor(q.x), y: Math.floor(q.y), z: Math.floor(q.z) };
+      const ip = { x: Math.floor(q.x), y: Math.floor(q.y), z: Math.floor(q.z), ...(q.itemName ? { itemName: cleanName(q.itemName) } : {}) };
       dedup.set(posKey(ip), ip);
     }
     const colMap = new Map();
     for (const ip of dedup.values()) {
       const ck = `${ip.x},${ip.z}`;
       const c = colMap.get(ck);
-      if (!c) colMap.set(ck, { x: ip.x, z: ip.z, minY: ip.y, maxY: ip.y, height: 1, blockNames: [], inReservedAir: false, distance: 0 });
-      else { c.minY = Math.min(c.minY, ip.y); c.maxY = Math.max(c.maxY, ip.y); c.height += 1; }
+      if (!c) colMap.set(ck, { x: ip.x, z: ip.z, minY: ip.y, maxY: ip.y, height: 1, blockNames: ip.itemName ? [ip.itemName] : [], inReservedAir: false, distance: 0 });
+      else {
+        c.minY = Math.min(c.minY, ip.y);
+        c.maxY = Math.max(c.maxY, ip.y);
+        c.height += 1;
+        if (ip.itemName && !c.blockNames.includes(ip.itemName)) c.blockNames.push(ip.itemName);
+      }
     }
     const positions = [...dedup.values()];
     const columns = [...colMap.values()];
-    return {
+    const fallbackRes = {
       ok: true,
       totalCount: positions.length,
       columnCount: columns.length,
@@ -348,6 +357,22 @@ integrity: report.summary,
       positions,
       summaryCn: positions.length === 0 ? '当前未发现自搭残留脚手架方块。' : `当前共有 ${positions.length} 格自搭脚手架（共 ${columns.length} 处柱位）。`,
     };
+    cachedScafSnap = fallbackRes;
+    return fallbackRes;
+  };
+  const listLiveScaffoldingColumns = async () => {
+    const snap = cachedScafSnap ?? (await queryLiveScaffolds());
+    if (!snap || !Array.isArray(snap.columns)) return [];
+    return snap.columns.filter((c) => c && Number.isFinite(c.x) && Number.isFinite(c.z) && Number.isFinite(c.minY) && Number.isFinite(c.maxY) && Array.isArray(c.blockNames) && c.blockNames.includes('scaffolding'));
+  };
+  const recordPlacedScaffolds = (positions, itemName) => {
+    if (!Array.isArray(positions) || positions.length === 0) return;
+    const cleanItem = itemName ? cleanName(itemName) : '';
+    for (const p of positions) {
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) continue;
+      scaffoldsPlaced.push(cleanItem ? { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z), itemName: cleanItem } : { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+    }
+    invalidateScafCache();
   };
   const mvNear = async (pos, distance, timeoutMs = 5500, prevCur = null, extra = null) => {
     if (typeof api.actions.moveNear !== 'function' || api.aborted) return { res: null, cur: prevCur };
@@ -402,10 +427,10 @@ integrity: report.summary,
       const groundTarget = bp.doorOutside
         ? { x: bp.doorOutside.x + 0.5, y: bp.doorOutside.y, z: bp.doorOutside.z + 0.5 }
         : { x: knownScaffolds[0].x + 0.5, y: bp.bounds.min.y + 1, z: knownScaffolds[0].z + 0.5 };
-      const downRes = await mvNear(groundTarget, 2.5, 5500, cur, { maxDropDown: 3 });
+      const downRes = await mvNear(groundTarget, 2.5, climbTimeoutMs(Math.floor(cur.y) - groundTarget.y, 5500), cur, { maxDropDown: 3 });
       cur = downRes.cur;
       if (!api.aborted && cur && Math.floor(cur.y) >= bp.bounds.min.y + 4 && Math.floor(cur.y) - groundTarget.y <= 10 && !isOk(downRes.res)) {
-        const downFallback = await mvNear(groundTarget, 2.5, 5500, cur, { maxDropDown: 5 });
+        const downFallback = await mvNear(groundTarget, 2.5, climbTimeoutMs(Math.floor(cur.y) - groundTarget.y, 5500), cur, { maxDropDown: 5 });
         cur = downFallback.cur;
       }
     }
@@ -761,6 +786,183 @@ integrity: report.summary,
     const bn = cleanName(blk.name);
     return Boolean(bn && !EMPTY_LIQ.has(bn) && !isFoliage(bn));
   };
+  const tryHorizontalCantilever = async (t, cur, anchorCol, presentSet = null, bpMap = null) => {
+    if (!cur || !anchorCol || api.aborted || isStalled() || scaffoldExhausted || knownScaffoldingCount <= 0 || totalScaffoldsUsed >= maxTotalScaffolds || typeof api.actions.place !== 'function') {
+      return { extended: false, cur };
+    }
+    const standY = Math.floor(cur.y);
+    if (standY < t.y - 3) return { extended: false, cur };
+    if (hDist(cur, t) <= reachMax - 0.1 || hDist(cur, t) > reachMax + 4.5) return { extended: false, cur };
+    let curX = Math.floor(cur.x), curZ = Math.floor(cur.z);
+    let placedAny = false;
+    for (let step = 0; step < 4 && !api.aborted && !isStalled() && !scaffoldExhausted && knownScaffoldingCount > 0 && totalScaffoldsUsed < maxTotalScaffolds; step++) {
+      if (eyeDist(cur, t) <= reachMax) return { extended: placedAny, cur };
+      const curD = Math.hypot(curX + 0.5 - (t.x + 0.5), curZ + 0.5 - (t.z + 0.5));
+      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+        .map(([sx, sz]) => {
+          const nx = curX + sx, nz = curZ + sz;
+          const mDist = Math.abs(nx - anchorCol.x) + Math.abs(nz - anchorCol.z);
+          const nextD = Math.hypot(nx + 0.5 - (t.x + 0.5), nz + 0.5 - (t.z + 0.5));
+          return { sx, sz, nx, nz, mDist, nextD };
+        })
+        .filter((d) => d.mDist <= 4 && d.nextD < curD - 0.05)
+        .sort((a, b) => a.nextD - b.nextD);
+      if (dirs.length === 0) break;
+      let stepped = false;
+      for (const d of dirs) {
+        if (api.aborted || isStalled()) break;
+        const cPos = { x: d.nx, y: standY - 1, z: d.nz };
+        const ck = posKey(cPos);
+        if ((presentSet && presentSet.has(ck)) || (bpMap && bpMap.has(ck))) continue;
+        let alreadyScaf = false;
+        if (typeof api.sense.inspectBlock === 'function') {
+          const [blkFloor, blkFeet, blkHead] = await Promise.all([
+            api.sense.inspectBlock({ position: cPos }).catch(() => null),
+            api.sense.inspectBlock({ position: { x: d.nx, y: standY, z: d.nz } }).catch(() => null),
+            api.sense.inspectBlock({ position: { x: d.nx, y: standY + 1, z: d.nz } }).catch(() => null),
+          ]);
+          const fName = blkFloor?.found ? cleanName(blkFloor.name) : '';
+          if (fName === 'scaffolding') {
+            alreadyScaf = true;
+          } else if (blkFloor?.found && fName && !EMPTY_LIQ.has(fName) && !isFoliage(fName)) {
+            continue;
+          }
+          const ftName = blkFeet?.found ? cleanName(blkFeet.name) : '';
+          if (blkFeet?.found && ftName && !EMPTY_LIQ.has(ftName) && !isFoliage(ftName) && ftName !== 'scaffolding') continue;
+          const hdName = blkHead?.found ? cleanName(blkHead.name) : '';
+          if (blkHead?.found && hdName && !EMPTY_LIQ.has(hdName) && !isFoliage(hdName) && hdName !== 'scaffolding') continue;
+        }
+        if (!alreadyScaf) {
+          const supportSide = d.sx === 1 ? 'west' : d.sx === -1 ? 'east' : d.sz === 1 ? 'north' : 'south';
+          const pRes = await api.actions.place({ position: cPos, itemName: 'scaffolding', supportSide });
+          if (api.aborted) return { extended: placedAny, cur };
+          if (!isOk(pRes)) continue;
+          knownScaffoldingCount = Math.max(0, knownScaffoldingCount - 1);
+          recordPlacedScaffolds([cPos], 'scaffolding');
+          totalScaffoldsUsed += 1;
+          placedAny = true;
+          markProgress();
+        }
+        const mv = await mvNear({ x: d.nx + 0.5, y: standY, z: d.nz + 0.5 }, 0.45, 3500, cur, { verticalTolerance: 1, allowPlace: false, allowDig: false });
+        cur = await refreshCur(mv.cur ?? cur);
+        if (api.aborted || !cur) return { extended: placedAny, cur };
+        if (Math.floor(cur.y) < standY - 1) return { extended: placedAny, cur };
+        if (Math.floor(cur.x) === d.nx && Math.floor(cur.z) === d.nz) {
+          curX = d.nx;
+          curZ = d.nz;
+          stepped = true;
+          break;
+        }
+      }
+      if (!stepped) break;
+    }
+    return { extended: placedAny || eyeDist(cur, t) <= reachMax, cur };
+  };
+  const tryReuseOrExtendScaffolding = async (t, cur, presentSet = null, bpMap = null) => {
+    if (!cur || api.aborted || isStalled() || typeof api.actions.moveNear !== 'function') return { reused: false, cur };
+    const cols = await listLiveScaffoldingColumns();
+    if (cols.length === 0 || api.aborted) return { reused: false, cur };
+    const cy = Math.floor(cur.y);
+    const cands = [];
+    for (const col of cols) {
+      if (col.maxY < col.minY) continue;
+      const dColT = Math.hypot(col.x + 0.5 - (t.x + 0.5), col.z + 0.5 - (t.z + 0.5));
+      const directReach = dColT <= reachMax - 0.1;
+      const cantileverReach = !directReach && dColT <= reachMax + 4.5 && knownScaffoldingCount > 0;
+      const deckAdjacent = !directReach && !cantileverReach && presentSet && [[-1, 0], [1, 0], [0, -1], [0, 1]].some(([ox, oz]) =>
+        presentSet.has(`${col.x + ox},${col.maxY},${col.z + oz}`) || presentSet.has(`${col.x + ox},${col.maxY - 1},${col.z + oz}`),
+      ) && dColT <= 10;
+      if (!directReach && !cantileverReach && !deckAdjacent) continue;
+      const tallEnough = col.maxY + 1 >= Math.max(t.y - 2, cy + 2);
+      const needsExtend = !tallEnough;
+      if (needsExtend) {
+        if (knownScaffoldingCount <= 0 || scaffoldExhausted || totalScaffoldsUsed >= maxTotalScaffolds || typeof api.actions.pillarScaffold !== 'function') continue;
+        if (hasBlueprintBlockAbove(col.x, col.z, col.maxY + 1, t.y + 1, presentSet)) continue;
+      }
+      const deficit = Math.max(0, (t.y - 1) - (col.maxY + 1));
+      const kindScore = directReach ? 0 : cantileverReach ? 10 : 15;
+      const heightScore = tallEnough ? 0 : 6 + deficit * 0.5;
+      const dCur = Math.hypot(col.x + 0.5 - cur.x, col.z + 0.5 - cur.z);
+      cands.push({ col, directReach, cantileverReach, deckAdjacent, tallEnough, score: kindScore + heightScore + dCur * 0.2 });
+    }
+    if (cands.length === 0) return { reused: false, cur };
+    cands.sort((a, b) => a.score - b.score);
+    for (const cand of cands.slice(0, 2)) {
+      if (api.aborted || isStalled()) break;
+      const { col, cantileverReach, deckAdjacent, tallEnough } = cand;
+      if (tallEnough) {
+        const climbY = Math.min(col.maxY + 1, Math.max(col.minY + 1, t.y - 1));
+        const mv = await mvNear(
+          { x: col.x + 0.5, y: climbY, z: col.z + 0.5 },
+          0.75,
+          climbTimeoutMs(climbY - cy),
+          cur,
+          { verticalTolerance: 1, allowPlace: false, allowDig: false },
+        );
+        cur = mv.cur ?? cur;
+        if (api.aborted || !cur) break;
+        if (eyeDist(cur, t) <= reachMax) {
+          await tickProgress(true);
+          return { reused: true, cur };
+        }
+        if (Math.floor(cur.y) >= Math.min(climbY - 1, cy + 2)) {
+          if (cantileverReach && Math.floor(cur.y) >= col.maxY && knownScaffoldingCount > 0) {
+            const cantRes = await tryHorizontalCantilever(t, cur, col, presentSet, bpMap);
+            cur = cantRes.cur ?? cur;
+            if (api.aborted || !cur) break;
+          }
+          if (eyeDist(cur, t) <= reachMax || deckAdjacent) {
+            await tickProgress(true);
+            return { reused: true, cur };
+          }
+        }
+      } else {
+        const topY = col.maxY + 1;
+        const mv = await mvNear(
+          { x: col.x + 0.5, y: topY, z: col.z + 0.5 },
+          0.65,
+          climbTimeoutMs(topY - cy),
+          cur,
+          { verticalTolerance: 1, allowPlace: false, allowDig: false },
+        );
+        cur = mv.cur ?? cur;
+        if (api.aborted || !cur) break;
+        if (Math.hypot(cur.x - (col.x + 0.5), cur.z - (col.z + 0.5)) > 0.95 || Math.floor(cur.y) < col.maxY) continue;
+        let gainedTotal = 0;
+        const maxChain = Math.min(6, Math.ceil(Math.max(1, (t.y - Math.floor(cur.y)) / 8)) + 1);
+        for (let chain = 0; chain < maxChain && Math.floor(cur.y) < t.y - 1 && !api.aborted && !isStalled() && !scaffoldExhausted && knownScaffoldingCount > 0 && totalScaffoldsUsed < maxTotalScaffolds; chain++) {
+          const remDy = t.y - Math.floor(cur.y);
+          const wantStep = Math.max(1, Math.min(8, knownScaffoldingCount, remDy - 1, maxTotalScaffolds - totalScaffoldsUsed));
+          if (wantStep <= 0) break;
+          const sc = await api.actions.pillarScaffold({ count: wantStep, maxHeightDelta: wantStep, allowCheapFromInventory: true, checkFullHeadroom: true });
+          if (sc?.reason === 'no_scaffold_blocks' || sc?.reason === 'partial_no_scaffold_blocks') {
+            scaffoldExhausted = true;
+            setFail('no_scaffold_blocks', sc?.detail);
+          }
+          const gained = Array.isArray(sc?.placedPositions) ? sc.placedPositions.length : 0;
+          if (!api.aborted && gained > 0) {
+            if (sc?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - gained);
+            recordPlacedScaffolds(sc.placedPositions, sc?.itemName);
+            totalScaffoldsUsed += gained;
+            gainedTotal += gained;
+            markProgress();
+            cur = await refreshCur(cur);
+          }
+          if (gained === 0 || api.aborted || !cur) break;
+        }
+        if (eyeDist(cur, t) > reachMax && cantileverReach && knownScaffoldingCount > 0 && Math.floor(cur.y) >= col.maxY) {
+          const cantRes = await tryHorizontalCantilever(t, cur, { ...col, maxY: Math.floor(cur.y) - 1 }, presentSet, bpMap);
+          cur = cantRes.cur ?? cur;
+          if (api.aborted || !cur) break;
+        }
+        if (gainedTotal > 0 || eyeDist(cur, t) <= reachMax) {
+          await tickProgress(true);
+          return { reused: true, cur };
+        }
+      }
+    }
+    return { reused: false, cur };
+  };
   const tryClimbOntoRoofDeck = async (t, cur, presentSet, bpMap) => {
     if (!cur || !presentSet || presentSet.size === 0 || !bpMap || !bp?.bounds?.min || !bp?.bounds?.max) return cur;
     if (scaffoldExhausted || totalScaffoldsUsed >= maxTotalScaffolds || typeof api.actions.pillarScaffold !== 'function') return cur;
@@ -773,6 +975,8 @@ integrity: report.summary,
     // 若人在有顶的底层室内，先从门口走到屋外空地，再沿屋外檐边上顶，绝不在室内原地搭柱
     cur = await exitHouseIfInside(cur);
     if (api.aborted || !cur) return cur;
+    const liveScafCols = await listLiveScaffoldingColumns();
+    if (api.aborted) return cur;
     const cy = Math.floor(cur.y);
     const nearGround = isNearGroundFloor(cur);
     const min = bp.bounds.min, max = bp.bounds.max;
@@ -795,12 +999,18 @@ integrity: report.summary,
         const px = b.x + ox, pz = b.z + oz;
         // 严禁在屋檐投影下方或任何已有屋顶方块正下方搭上顶柱
         if (hasBlueprintBlockAbove(px, pz, cy + 2, b.y + 3, presentSet)) continue;
+        // 反并排重复柱：2.5 格内已有竹脚手架柱时，严禁再在旁边 1–2 格立新柱
+        const existingCol = liveScafCols.find((sc) => sc.x === px && sc.z === pz) || null;
+        if (!existingCol && liveScafCols.some((sc) => {
+          const d = Math.hypot(sc.x - px, sc.z - pz);
+          return d > 0 && d <= 2.5;
+        })) continue;
         const outsideBounds = px < min.x || px > max.x || pz < min.z || pz > max.z;
         const pollutesBp = knownScaffoldingCount <= 0 && hasUnbuiltBlueprintCellInCol(px, pz, cy, b.y - 1, bpMap, presentSet);
         const dToTarget = Math.hypot(b.x - t.x, b.z - t.z);
         const dFromCur = Math.hypot(px + 0.5 - cur.x, pz + 0.5 - cur.z);
-        const cand = { b, px, pz, ox, oz, dy, score: (outsideBounds ? 0 : 8) + (pollutesBp ? 30 : 0) + dToTarget + dFromCur * 0.5 };
-        if (!nearGround && !presentSet.has(`${px},${cy - 1},${pz}`)) {
+        const cand = { b, px, pz, ox, oz, dy, existingCol, score: (existingCol ? -6 : 0) + (outsideBounds ? 0 : 8) + (pollutesBp ? 30 : 0) + dToTarget + dFromCur * 0.5 };
+        if (!nearGround && !existingCol && !presentSet.has(`${px},${cy - 1},${pz}`)) {
           unsupportedElevatedCands.push(cand);
         } else {
           deckCands.push(cand);
@@ -822,7 +1032,7 @@ integrity: report.summary,
     for (const cand of deckCands.slice(0, 2)) {
       if (api.aborted || isStalled() || scaffoldExhausted || totalScaffoldsUsed >= maxTotalScaffolds) break;
       // 若需 4–5 格高柱（如地面 y=70 上 y=75 阁楼屋檐），在非竹脚手架时先在柱外侧放 2 格缓冲台阶保证下楼 maxDropDown<=3 零摔伤
-      if (cand.dy >= 5 && knownScaffoldingCount < cand.dy && totalScaffoldsUsed + 2 < maxTotalScaffolds) {
+      if (!cand.existingCol && cand.dy >= 5 && knownScaffoldingCount < cand.dy && totalScaffoldsUsed + 2 < maxTotalScaffolds) {
         const stepX = cand.px + cand.ox, stepZ = cand.pz + cand.oz;
         const stepSupported = nearGround || (await isSolidTerrainSupportAt(stepX, cy - 1, stepZ, presentSet));
         if (stepSupported && !hasBlueprintBlockAbove(stepX, stepZ, cy + 2, cy + 4, presentSet)) {
@@ -837,7 +1047,7 @@ integrity: report.summary,
             }
             if (!api.aborted && Array.isArray(stepSc?.placedPositions) && stepSc.placedPositions.length > 0) {
               if (stepSc?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - stepSc.placedPositions.length);
-              scaffoldsPlaced.push(...stepSc.placedPositions);
+              recordPlacedScaffolds(stepSc.placedPositions, stepSc?.itemName);
               totalScaffoldsUsed += stepSc.placedPositions.length;
               markProgress();
               cur = await refreshCur(cur);
@@ -846,10 +1056,18 @@ integrity: report.summary,
           }
         }
       }
-      const mv = await mvNear({ x: cand.px + 0.5, y: cy, z: cand.pz + 0.5 }, 0.7, 5500, cur);
+      const targetStartY = cand.existingCol ? cand.existingCol.maxY + 1 : cy;
+      const mv = await mvNear(
+        { x: cand.px + 0.5, y: targetStartY, z: cand.pz + 0.5 },
+        0.7,
+        cand.existingCol ? climbTimeoutMs(targetStartY - cy, 5500) : 5500,
+        cur,
+        cand.existingCol ? { verticalTolerance: 1, allowPlace: false, allowDig: false } : null,
+      );
       cur = mv.cur;
       if (api.aborted || !cur) break;
       if (Math.hypot(cur.x - (cand.px + 0.5), cur.z - (cand.pz + 0.5)) > 1.3) continue;
+      if (cand.existingCol && Math.floor(cur.y) < cand.existingCol.maxY) continue;
       const maxClimbChain = knownScaffoldingCount > 0 ? Math.min(6, Math.ceil(cand.dy / 6) + 1) : 3;
       for (let chain = 0; chain < maxClimbChain && Math.floor(cur.y) < cand.b.y && !api.aborted && !scaffoldExhausted && totalScaffoldsUsed < maxTotalScaffolds; chain++) {
         const remH = cand.b.y - Math.floor(cur.y);
@@ -864,7 +1082,7 @@ integrity: report.summary,
         const gained = Array.isArray(sc?.placedPositions) ? sc.placedPositions.length : 0;
         if (!api.aborted && gained > 0) {
           if (sc?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - gained);
-          scaffoldsPlaced.push(...sc.placedPositions);
+          recordPlacedScaffolds(sc.placedPositions, sc?.itemName);
           totalScaffoldsUsed += gained;
           markProgress();
           cur = await refreshCur(cur);
@@ -920,6 +1138,18 @@ integrity: report.summary,
     if (hasOverheadRoofLayer(cur, t.y, presentSet, bpMap)) {
       return { sc: { ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }, cur };
     }
+    // 反并排重复柱：脚下不在现有竹脚手架柱上但 2.5 格内已有可复用柱子时，优先爬/接长现有柱子
+    const liveColsPre = await listLiveScaffoldingColumns();
+    if (api.aborted) return { sc: null, cur };
+    const selfFx = Math.floor(cur.x), selfFz = Math.floor(cur.z);
+    const onScafCol = liveColsPre.some((c) => c.x === selfFx && c.z === selfFz);
+    if (!onScafCol && liveColsPre.some((c) => Math.hypot(c.x - selfFx, c.z - selfFz) <= 2.5 && Math.hypot(c.x + 0.5 - (t.x + 0.5), c.z + 0.5 - (t.z + 0.5)) <= reachMax + 4.5 && !hasBlueprintBlockAbove(c.x, c.z, c.maxY + 1, t.y + 1, presentSet))) {
+      const reusedRes = await tryReuseOrExtendScaffolding(t, cur, presentSet, bpMap);
+      if (reusedRes.reused) {
+        return { sc: { ok: true, outcome: 'success', reusedExisting: true, placedPositions: [], heightGained: 0 }, cur: reusedRes.cur };
+      }
+      cur = reusedRes.cur ?? cur;
+    }
     // 水平距离超过手长时，原地向上垫脚也绝不可能够到目标格，严禁在屋外反复乱叠无用圆石柱
     if (hDist(cur, t) > 4.4) return { sc: null, cur };
     const cy = Math.floor(cur.y), dy = t.y - cy;
@@ -964,7 +1194,7 @@ integrity: report.summary,
     let nextCur = cur;
     if (!api.aborted && Array.isArray(sc?.placedPositions) && sc.placedPositions.length > 0) {
       if (sc?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - sc.placedPositions.length);
-      scaffoldsPlaced.push(...sc.placedPositions);
+      recordPlacedScaffolds(sc.placedPositions, sc?.itemName);
       totalScaffoldsUsed += sc.placedPositions.length;
       await tickProgress(true);
       nextCur = await refreshCur(cur);
@@ -983,7 +1213,7 @@ integrity: report.summary,
         const gained2 = Array.isArray(sc2?.placedPositions) ? sc2.placedPositions.length : 0;
         if (gained2 > 0) {
           if (sc2?.itemName === 'scaffolding') knownScaffoldingCount = Math.max(0, knownScaffoldingCount - gained2);
-          scaffoldsPlaced.push(...sc2.placedPositions);
+          recordPlacedScaffolds(sc2.placedPositions, sc2?.itemName);
           totalScaffoldsUsed += gained2;
           await tickProgress(true);
           nextCur = await refreshCur(nextCur);
@@ -1086,7 +1316,7 @@ integrity: report.summary,
     for (let ci = 0; ci < Math.min(2, candidates.length); ci++) {
       if (api.aborted) break;
       const cand = candidates[ci];
-      const mv = await mvNear(cand.pos, cand.distance, ci === 0 ? 6500 : 5000, cur, {
+      const mv = await mvNear(cand.pos, cand.distance, climbTimeoutMs(cand.pos.y - startY, ci === 0 ? 6500 : 5000), cur, {
         verticalTolerance: cand.verticalTolerance,
         allowPlace: false,
         allowDig: false,
@@ -1141,7 +1371,19 @@ integrity: report.summary,
       return cur;
     }
     if (!forceOutside && eyeDist(cur, t) <= reachMax) return cur;
-    // 1. 先尝试无垫脚寻路走现有楼梯/台阶/梯子上高层（哪怕背包零脚手架材料也能直接走上去）
+    // 1. 优先复用附近现有竹脚手架柱（直爬 / 顶上接高 / 水平悬挑），避免另立并排重复柱
+    const reuseRes = await tryReuseOrExtendScaffolding(t, cur, presentSet, bpMap);
+    cur = reuseRes.cur ?? cur;
+    if (api.aborted || !cur) return cur;
+    if (reuseRes.reused) {
+      if (eyeDist(cur, t) <= reachMax || t.y < Math.floor(cur.y) + 2) return cur;
+      const rStep = findBuiltRoofStep(t, cur, presentSet, bpMap);
+      if (rStep) {
+        cur = (await mvNear(rStep, 0.8, 4500, cur, { verticalTolerance: 2, allowPlace: false })).cur;
+        if (api.aborted || !cur || eyeDist(cur, t) <= reachMax || t.y < Math.floor(cur.y) + 2) return cur;
+      }
+    }
+    // 2. 再尝试无垫脚寻路走现有楼梯/台阶/梯子上高层（哪怕背包零脚手架材料也能直接走上去）
     const walkUp = await tryReachUpperFloorWithoutScaffold(t, cur, presentSet, bpMap);
     cur = walkUp.cur;
     if (api.aborted || !cur) return cur;
@@ -1434,6 +1676,7 @@ integrity: report.summary,
   }
 for (let pass = 0; pass < (sawCoBuilders ? Math.min(8, maxPasses + 3) : maxPasses); pass++) {
 if (isStalled()) break;
+invalidateScafCache();
 if (pass > 0 || clearedCount > 0) {
 if (api.aborted) break;
 vRes = await api.sense.blueprintStore({ action: 'verify', id });

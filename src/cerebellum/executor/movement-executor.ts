@@ -692,6 +692,9 @@ function isStepSatisfied(input: {
         const exitingScaffoldingTop =
           isScaffoldingBlockAt(bot, step.from, adapter) && !isScaffoldingBlockAt(bot, step.to, adapter);
         const minY = exitingScaffoldingTop ? step.to.y - 1e-5 : step.to.y - 0.08;
+        if (exitingScaffoldingTop && isFinalStep) {
+          return pos.y >= minY && pos.y <= step.to.y + 0.85 && (onGround || vel.y <= 0.05);
+        }
         return pos.y >= minY && pos.y <= step.to.y + 0.85;
       }
       if (isVerticalClimbDownStep(step)) {
@@ -1274,13 +1277,32 @@ function computeStepControls(input: {
       : resolveLadderSafeCenterXZ(bot, ladderTargetPos, adapter);
     const dx = centerXZ.x - pos.x;
     const dz = centerXZ.z - pos.z;
-    const centerTol = isScaffoldingClimb ? 0.15 : 0.24;
-    const colTol = isScaffoldingClimb ? 0.35 : 0.42;
-    const needsCentering = Math.abs(dx) > centerTol || Math.abs(dz) > centerTol;
+    const centerTol = isScaffoldingClimb ? 0.2 : 0.24;
+    const colTol = isScaffoldingClimb ? 0.44 : 0.42;
+    const dampCentered =
+      isScaffoldingClimb &&
+      Math.abs(dx) <= 0.28 &&
+      Math.abs(dz) <= 0.28 &&
+      dx * vel.x + dz * vel.z > 0.015;
+    const needsCentering =
+      !dampCentered && (Math.abs(dx) > centerTol || Math.abs(dz) > centerTol);
     const insideColumn = Math.abs(dx) <= colTol && Math.abs(dz) <= colTol;
     const exitingScaffoldingTop =
       isScaffoldingBlockAt(bot, step.from, adapter) &&
       !isScaffoldingBlockAt(bot, step.to, adapter);
+    const curYaw = isScaffoldingClimb ? readEntityNumber(bot.entity, 'yaw') : undefined;
+    const horizErr = Math.hypot(dx, dz);
+    if (isScaffoldingClimb && needsCentering && curYaw !== undefined && horizErr <= 0.45) {
+      const mapped = projectWorldVectorToControls(dx, dz, curYaw, false, 0.25);
+      controls.forward = mapped.forward;
+      controls.back = mapped.back;
+      controls.left = mapped.left;
+      controls.right = mapped.right;
+      controls.jump = insideColumn && pos.y < step.to.y + (exitingScaffoldingTop ? 0.02 : 0.05);
+      controls.sneak = false;
+      controls.sprint = false;
+      return { controls, lookTarget: null };
+    }
     controls.forward = needsCentering;
     controls.jump = insideColumn && pos.y < step.to.y + (exitingScaffoldingTop ? 0.02 : 0.05);
     controls.sneak = false;
@@ -1319,21 +1341,46 @@ function computeStepControls(input: {
     const centerZ = step.to.z + 0.5;
     const dx = centerX - pos.x;
     const dz = centerZ - pos.z;
-    const needsCentering = Math.abs(dx) > 0.18 || Math.abs(dz) > 0.18;
-    const insideColumn = Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35;
+    const dampCentered =
+      Math.abs(dx) <= 0.28 &&
+      Math.abs(dz) <= 0.28 &&
+      dx * vel.x + dz * vel.z > 0.015;
+    const needsCentering = !dampCentered && (Math.abs(dx) > 0.2 || Math.abs(dz) > 0.2);
+    const insideColumn = Math.abs(dx) <= 0.44 && Math.abs(dz) <= 0.44;
+    const enteringTopFromAbove =
+      !isScaffoldingBlockAt(bot, step.from, adapter) &&
+      isScaffoldingBlockAt(bot, step.to, adapter) &&
+      pos.y >= step.from.y - 0.02;
+    const readyToSneak = enteringTopFromAbove
+      ? Math.abs(dx) <= 0.26 && Math.abs(dz) <= 0.26
+      : insideColumn;
     const nextIsVerticalClimbDown = nextStep !== undefined && isVerticalClimbDownStep(nextStep);
     const floorBelowIsScaffolding = isScaffoldingBlockAt(
       bot,
       { x: step.to.x, y: step.to.y - 1, z: step.to.z },
       adapter,
     );
-    controls.forward = needsCentering;
-    controls.jump = false;
-    controls.sneak = insideColumn
+    const curYaw = readEntityNumber(bot.entity, 'yaw');
+    const horizErr = Math.hypot(dx, dz);
+    const wantSneak = readyToSneak
       ? nextIsVerticalClimbDown
         ? true
         : pos.y > step.to.y + (floorBelowIsScaffolding ? 0.08 : 0.05)
       : false;
+    if (needsCentering && curYaw !== undefined && horizErr <= 0.45) {
+      const mapped = projectWorldVectorToControls(dx, dz, curYaw, false, 0.25);
+      controls.forward = mapped.forward;
+      controls.back = mapped.back;
+      controls.left = mapped.left;
+      controls.right = mapped.right;
+      controls.jump = false;
+      controls.sneak = wantSneak;
+      controls.sprint = false;
+      return { controls, lookTarget: null };
+    }
+    controls.forward = needsCentering;
+    controls.jump = false;
+    controls.sneak = wantSneak;
     controls.sprint = false;
     return {
       controls,

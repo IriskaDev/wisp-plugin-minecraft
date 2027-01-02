@@ -1267,6 +1267,8 @@ async function navigateByCerebellum(
       const dynamicMaxIterations =
         basePlannerOpts.maxIterations ??
         Math.min(14_000, Math.max(minVertIterFloor, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 180)));
+      // 同步 A* 规划前清零控制状态，防止规划耗时期间仍保持 forward/sprint 盲目冲刺或冲出脚手架边缘
+      bot.clearControlStates?.();
       let plan: MovePlan = planner.plan(mcBot, curPos, goal, {
         ...basePlannerOpts,
         maxIterations: dynamicMaxIterations,
@@ -2468,7 +2470,7 @@ async function followEntityByCerebellum(
             const nextPlan = planner.plan(mcBot, curPos, nextGoal, {
               ...basePlannerOpts,
               ...(navBlockedEdges.size > 0 ? { blockedEdges: navBlockedEdges } : {}),
-              timeoutMs: Math.min(600, Math.max(120, Math.floor(left * 0.3))),
+              timeoutMs: Math.min(250, Math.max(100, Math.floor(left * 0.25))),
             });
             if (nextPlan.moves.length > 0 || nextPlan.status === 'success') {
               activeGoalPos = { ...curTarget.position };

@@ -2622,6 +2622,80 @@ await test('25. Weighted A* (heuristicWeight=1.5) 在开阔多障碍场景显著
   assert.ok(weighted.nodesVisited < tightOptimal.nodesVisited || tightOptimal.status !== 'success');
 });
 
+await test('26. 竹脚手架(scaffolding)规划不变量：高台下柱走 traverse+downward、悬挑平走无假上下、地面入柱无侧跳', () => {
+  const planner = new AStarPlanner();
+  const { bot, setBlock } = createRealBlockWorldBot(new Vec3(8.5, 70, 10.5), {
+    defaultFloorY: 69,
+    defaultFloorName: 'stone',
+  });
+  // 10 格竹脚手架柱 (10,70..79,10) + 邻接石台 (11,79,10)
+  for (let y = 70; y <= 79; y += 1) {
+    setBlock(10, y, 10, 'scaffolding', { waterlogged: false, distance: 0, bottom: false });
+  }
+  setBlock(11, 79, 10, 'stone');
+  setBlock(11, 79, 11, 'stone');
+
+  // 26a. 地面 (8,70,10) -> 高台 (11,80,10)：必须平步 traverse 进入底座 (10,70,10)，绝不斜跳 ascend(9,70,10 -> 10,71,10)
+  const upPlan = planner.plan(
+    bot,
+    { x: 8.5, y: 70, z: 10.5 },
+    { kind: 'exact', x: 11.5, y: 80, z: 10.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1500 },
+  );
+  assert.equal(upPlan.status, 'success', `地面爬竹脚手架上高台应成功: ${upPlan.failureReason ?? ''}`);
+  assert.equal(
+    upPlan.moves.some((m) => m.kind === 'ascend' && m.from.x === 9 && m.from.y === 70 && m.to.x === 10 && m.to.y === 71),
+    false,
+    `严禁向多格脚手架柱侧跳 ascend: ${JSON.stringify(upPlan.moves.map((m) => `${m.kind}@${m.from.x},${m.from.y},${m.from.z}->${m.to.x},${m.to.y},${m.to.z}`))}`,
+  );
+  assert.equal(
+    upPlan.moves.some((m) => m.kind === 'traverse' && m.to.x === 10 && m.to.y === 70 && m.to.z === 10),
+    true,
+    '应先 traverse 步入底部脚手架格 (10,70,10)',
+  );
+
+  // 26b. 高台 (11,80,10) -> 地面 (8,70,10)：必须先 traverse 踏上脚手架顶面 (10,80,10)，再垂直 downward 下柱
+  const downPlan = planner.plan(
+    bot,
+    { x: 11.5, y: 80, z: 10.5 },
+    { kind: 'exact', x: 8.5, y: 70, z: 10.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1500 },
+  );
+  assert.equal(downPlan.status, 'success', `高台沿竹脚手架下回地面应成功: ${downPlan.failureReason ?? ''}`);
+  assert.equal(
+    downPlan.moves.some((m) => m.kind === 'descend' && m.from.x === 11 && m.from.y === 80 && m.to.x === 10 && m.to.y === 79),
+    false,
+    `竹脚手架顶面为可站立面，严禁生成 descend(11,80,10->10,79,10): ${JSON.stringify(downPlan.moves.map((m) => `${m.kind}@${m.from.x},${m.from.y},${m.from.z}->${m.to.x},${m.to.y},${m.to.z}`))}`,
+  );
+  assert.equal(downPlan.moves[0]?.kind, 'traverse');
+  assert.deepEqual(downPlan.moves[0]?.to, { x: 10, y: 80, z: 10 });
+  assert.equal(downPlan.moves[1]?.kind, 'downward');
+  assert.deepEqual(downPlan.moves[1]?.to, { x: 10, y: 79, z: 10 });
+
+  // 26c. 水平悬挑竹脚手架 (10,75,10) -> (11,75,10) -> (12,75,10)：全程使用 traverse，无假 descend->ascend
+  const { bot: cantBot, setBlock: setC } = createRealBlockWorldBot(new Vec3(10.5, 76, 10.5), {
+    defaultFloorY: 69,
+    defaultFloorName: 'stone',
+  });
+  for (let y = 70; y <= 75; y += 1) {
+    setC(10, y, 10, 'scaffolding', { waterlogged: false, distance: 0, bottom: false });
+  }
+  setC(11, 75, 10, 'scaffolding', { waterlogged: false, distance: 1, bottom: true });
+  setC(12, 75, 10, 'scaffolding', { waterlogged: false, distance: 2, bottom: true });
+  const cantPlan = planner.plan(
+    cantBot,
+    { x: 10.5, y: 76, z: 10.5 },
+    { kind: 'exact', x: 12.5, y: 76, z: 10.5 },
+    { allowDig: false, allowPlace: false, timeoutMs: 1000 },
+  );
+  assert.equal(cantPlan.status, 'success', `悬挑竹脚手架平走应成功: ${cantPlan.failureReason ?? ''}`);
+  assert.deepEqual(
+    cantPlan.moves.map((m) => `${m.kind}:${m.to.x},${m.to.y},${m.to.z}`),
+    ['traverse:11,76,10', 'traverse:12,76,10'],
+    '水平悬挑竹脚手架必须全程使用 traverse，禁止生成虚假的 descend->ascend 锯齿边',
+  );
+});
+
 console.log('');
 if (failed > 0) {
   console.error(`FAIL ${failed} / ${passed + failed}`);

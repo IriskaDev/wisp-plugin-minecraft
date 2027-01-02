@@ -23,6 +23,7 @@ const {
   MovementExecutor,
   computeIceBrakeState,
 } = await importDist('cerebellum/executor/index.js');
+const { AStarPlanner } = await importDist('cerebellum/planner/index.js');
 const { DigSafetyEvaluator, ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
 const { buildDefaultExecutorActions } = await importDist('primitives/movement.js');
 const { installScaffoldingPhysicsPatch } = await importDist('index.js');
@@ -3066,6 +3067,93 @@ await test('24. 真实 prismarine-physics 1.21.1 封闭 1x1 梯子井：下滑�
   assert.equal(exitRep.outcome, 'success', `井底平走退出梯子格应成功: ${JSON.stringify(exitRep)}`);
   assert.ok(maxYDuringExit <= 71.25, `井底平走离开梯子不得误按 jump 往上飙升，maxY=${maxYDuringExit}`);
   assert.ok(shaftBot.entity.position.z >= 1.8 && shaftBot.entity.position.y <= 71.2, `应走出南门洞至地面，实际=${JSON.stringify(shaftBot.entity.position)}`);
+});
+
+await test('25. 真实 prismarine-physics 1.21.1 竹脚手架(scaffolding)：攀爬登高台、高台顶垂直下降、悬挑平走与偏心横移居中', async () => {
+  const planner = new AStarPlanner();
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+
+  // 25a. 地面 -> 10格竹脚手架 -> 踏上高台 (11,80,10)
+  {
+    const towerBot = createPhysicsBot({
+      position: { x: 8.5, y: 70, z: 10.5 },
+      blockResolver: (x, y, z) => {
+        if (y <= 69) return makeBlock121('stone', { x, y, z });
+        if (x === 10 && z === 10 && y >= 70 && y <= 79) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 0, bottom: false });
+        }
+        if (x === 11 && (z === 10 || z === 11) && y === 79) return makeBlock121('stone', { x, y, z });
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+    installScaffoldingPhysicsPatch(towerBot);
+    const goalUp = { kind: 'exact', x: 11.5, y: 80, z: 10.5 };
+    const planUp = planner.plan(towerBot, towerBot.entity.position, goalUp, { allowDig: false, allowPlace: false });
+    assert.equal(planUp.status, 'success', `攀爬规划失败: ${planUp.failureReason ?? ''}`);
+    const repUp = await executor.execute(towerBot, planUp, goalUp, defaultActions(), { maxReplans: 0, timeoutMs: 12000 });
+    assert.equal(repUp.outcome, 'success', `攀爬10格脚手架登高台失败: ${JSON.stringify(repUp)}`);
+    assert.ok(towerBot.entity.position.y >= 79.95 && Math.floor(towerBot.entity.position.x) === 11);
+
+    // 25b. 高台 (11,80,10) -> 踏上脚手架顶 -> 潜行垂直下降回地面 (8,70,10)
+    towerBot.entity.position = new Vec3(11.5, 80, 10.5);
+    towerBot.entity.velocity = new Vec3(0, 0, 0);
+    towerBot.entity.onGround = true;
+    const goalDown = { kind: 'exact', x: 8.5, y: 70, z: 10.5 };
+    const planDown = planner.plan(towerBot, towerBot.entity.position, goalDown, { allowDig: false, allowPlace: false });
+    assert.equal(planDown.status, 'success', `下降规划失败: ${planDown.failureReason ?? ''}`);
+    const repDown = await executor.execute(towerBot, planDown, goalDown, defaultActions(), { maxReplans: 0, timeoutMs: 12000 });
+    assert.equal(repDown.outcome, 'success', `高台沿脚手架顶垂直下降失败: ${JSON.stringify(repDown)}`);
+    assert.ok(towerBot.entity.position.y <= 70.1 && Math.floor(towerBot.entity.position.x) === 8);
+  }
+
+  // 25c. 水平悬挑竹脚手架 (10,76,10) -> (12,76,10) 平走零掉落
+  {
+    const cantBot = createPhysicsBot({
+      position: { x: 10.5, y: 76, z: 10.5 },
+      blockResolver: (x, y, z) => {
+        if (y <= 69) return makeBlock121('stone', { x, y, z });
+        if (x === 10 && z === 10 && y >= 70 && y <= 75) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 0, bottom: false });
+        }
+        if (x === 11 && z === 10 && y === 75) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 1, bottom: true });
+        }
+        if (x === 12 && z === 10 && y === 75) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 2, bottom: true });
+        }
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+    installScaffoldingPhysicsPatch(cantBot);
+    const goalCant = { kind: 'exact', x: 12.5, y: 76, z: 10.5 };
+    const planCant = planner.plan(cantBot, cantBot.entity.position, goalCant, { allowDig: false, allowPlace: false });
+    assert.equal(planCant.status, 'success');
+    const repCant = await executor.execute(cantBot, planCant, goalCant, defaultActions(), { maxReplans: 0, timeoutMs: 8000 });
+    assert.equal(repCant.outcome, 'success', `悬挑竹脚手架平走失败: ${JSON.stringify(repCant)}`);
+    assert.ok(cantBot.entity.position.y >= 75.95 && Math.floor(cantBot.entity.position.x) === 12);
+  }
+
+  // 25d. 偏心位置 (10.16, 70, 10.82) 垂直爬高脚手架：侧移居中且不掉出柱体
+  {
+    const offBot = createPhysicsBot({
+      position: { x: 10.16, y: 70, z: 10.82 },
+      yaw: 0,
+      blockResolver: (x, y, z) => {
+        if (y <= 69) return makeBlock121('stone', { x, y, z });
+        if (x === 10 && z === 10 && y >= 70 && y <= 77) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 0, bottom: false });
+        }
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+    installScaffoldingPhysicsPatch(offBot);
+    const goalTop = { kind: 'exact', x: 10.5, y: 78, z: 10.5 };
+    const planTop = planner.plan(offBot, offBot.entity.position, goalTop, { allowDig: false, allowPlace: false });
+    assert.equal(planTop.status, 'success');
+    const repTop = await executor.execute(offBot, planTop, goalTop, defaultActions(), { maxReplans: 0, timeoutMs: 12000 });
+    assert.equal(repTop.outcome, 'success', `偏心爬竹脚手架登顶失败: ${JSON.stringify(repTop)}`);
+    assert.ok(offBot.entity.position.y >= 77.95 && Math.floor(offBot.entity.position.x) === 10 && Math.floor(offBot.entity.position.z) === 10);
+  }
 });
 
 console.log(`\n汇总：${totalChecks} 项，失败 ${failedChecks} 项`);

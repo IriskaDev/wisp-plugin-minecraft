@@ -32,6 +32,7 @@ const {
   patchProtocolSlotComponentsForVersion,
   installSlotComponentProtocolPatch,
   installWindowInventorySafetyPatch,
+  makeMineflayerFactory,
 } = await importDist('connection/bot-session.js');
 const { safeCloseWindowQuietly } = await importDist('primitives/craft.js');
 const { MC_PLAYBOOK_PROVIDER } = await importDist('playbook.js');
@@ -424,6 +425,34 @@ await test('4. Playbook 包含背包/容器失步退游重进指引且严格符�
   assert.ok(sec !== null);
   assert.ok([...sec.content].length <= PLAY_PLAYBOOK_SECTION_MAX_CHARS);
   assert.ok(sec.content.includes('play_leave_world') && sec.content.includes('play_join_world'));
+});
+
+await test('5. makeMineflayerFactory 透传 maxCatchupTicks: 1 消除同步规划卡顿后的 80 TPS 突发位移', async () => {
+  let capturedOpts = null;
+  const fakeBot = new EventEmitter();
+  fakeBot.entity = { position: { x: 0, y: 64, z: 0 }, yaw: 0, pitch: 0 };
+  fakeBot.health = 20;
+  fakeBot.food = 20;
+  fakeBot.physics = null;
+  fakeBot.entities = {};
+  fakeBot.players = {};
+  fakeBot.quit = () => {};
+  const factory = makeMineflayerFactory((opts) => {
+    capturedOpts = opts;
+    setTimeout(() => fakeBot.emit('spawn'), 5);
+    return fakeBot;
+  }, { spawnTimeoutMs: 2000 });
+  const got = await factory({
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'CatchupBot',
+    version: '1.21.1',
+    offlineMode: true,
+    viewDistance: 8,
+  });
+  assert.equal(got, fakeBot);
+  assert.equal(capturedOpts?.maxCatchupTicks, 1, '必须显式设置 maxCatchupTicks: 1 防止 Mineflayer 连续补帧产生光速移动');
+  assert.equal(capturedOpts?.respawn, false);
 });
 
 console.log(`\nDone: ${checks - failures}/${checks} passed`);

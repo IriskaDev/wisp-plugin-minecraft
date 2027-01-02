@@ -15292,6 +15292,303 @@ await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted 
   }
 });
 
+await test('74. build_blueprint 复用现有竹脚手架柱：直爬零重搭、顶上接高、反并排重复柱与水平悬挑', async () => {
+  const runner = new WorkerScriptRunner();
+  const bbCode = builtins.get('build_blueprint').code;
+
+  // 74a. 已有足够高竹脚手架柱 (2,64..74,2) 覆盖高处目标 (3,75,2) -> 直接爬现有柱，pillarScaffoldCalls === 0
+  {
+    let curPos = { x: 0.5, y: 64, z: 0.5 };
+    let pillarCalls = 0;
+    const placed = [];
+    const bp = {
+      id: 'reuse_tall',
+      label: '复用高脚手架',
+      bounds: { min: { x: 3, y: 64, z: 2 }, max: { x: 3, y: 75, z: 2 } },
+      blocks: [{ x: 3, y: 75, z: 2, role: 'wall', itemName: 'cobblestone' }],
+    };
+    const res = await runner.start(
+      bbCode,
+      { id: 'reuse_tall', maxPasses: 1, cleanScaffolds: 'never' },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 8 }, { name: 'scaffolding', count: 16 }] }),
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: 11,
+                columnCount: 1,
+                columns: [{ x: 2, z: 2, minY: 64, maxY: 74, height: 11, blockNames: ['scaffolding'], inReservedAir: false, distance: 2 }],
+                positions: [],
+              };
+            }
+            return {
+              ok: true,
+              blueprint: bp,
+              report: {
+                summary: { state: placed.length ? 'intact' : 'in_progress', intactCount: placed.length, checkedBlocks: 1 },
+                missing: placed.length ? [] : bp.blocks,
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async () => {
+            pillarCalls += 1;
+            return { ok: true, outcome: 'success', placedPositions: [], heightGained: 0 };
+          },
+          place: async (args) => {
+            placed.push(args);
+            return { ok: true, outcome: 'success', placed: args.itemName };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'intact', intactCount: 1, checkedBlocks: 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, JSON.stringify(res.output));
+    assert.equal(pillarCalls, 0, '已有足够高竹脚手架柱时不得新建平行柱');
+    assert.equal(placed.length, 1);
+  }
+
+  // 74b. 已有较矮竹脚手架柱 (2,64..69,2) -> 先爬到顶 (2.5,70,2.5) 再向上接长，不得在别处立新柱
+  {
+    let curPos = { x: 0.5, y: 64, z: 0.5 };
+    const pillarOrigins = [];
+    const placed = [];
+    const bp = {
+      id: 'extend_short',
+      label: '顶上接长脚手架',
+      bounds: { min: { x: 3, y: 64, z: 2 }, max: { x: 3, y: 76, z: 2 } },
+      blocks: [{ x: 3, y: 76, z: 2, role: 'wall', itemName: 'cobblestone' }],
+    };
+    const res = await runner.start(
+      bbCode,
+      { id: 'extend_short', maxPasses: 1, cleanScaffolds: 'never' },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 8 }, { name: 'scaffolding', count: 16 }] }),
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: 6,
+                columnCount: 1,
+                columns: [{ x: 2, z: 2, minY: 64, maxY: 69, height: 6, blockNames: ['scaffolding'], inReservedAir: false, distance: 2 }],
+                positions: [],
+              };
+            }
+            return {
+              ok: true,
+              blueprint: bp,
+              report: {
+                summary: { state: placed.length ? 'intact' : 'in_progress', intactCount: placed.length, checkedBlocks: 1 },
+                missing: placed.length ? [] : bp.blocks,
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async (args) => {
+            pillarOrigins.push({ x: Math.floor(curPos.x), y: Math.floor(curPos.y), z: Math.floor(curPos.z), count: args.count });
+            const ps = [];
+            for (let i = 0; i < (args.count || 1); i += 1) {
+              ps.push({ x: Math.floor(curPos.x), y: Math.floor(curPos.y) + i, z: Math.floor(curPos.z) });
+            }
+            curPos = { ...curPos, y: curPos.y + ps.length };
+            return { ok: true, outcome: 'success', itemName: 'scaffolding', placedPositions: ps, heightGained: ps.length };
+          },
+          place: async (args) => {
+            placed.push(args);
+            return { ok: true, outcome: 'success', placed: args.itemName };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'intact', intactCount: 1, checkedBlocks: 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, JSON.stringify(res.output));
+    assert.ok(pillarOrigins.length >= 1, '应从矮柱顶上继续接高');
+    assert.ok(pillarOrigins.every((o) => o.x === 2 && o.z === 2 && o.y >= 70), `必须在现有柱 (2,2) 顶部 y>=70 接高，实际=${JSON.stringify(pillarOrigins)}`);
+    assert.equal(placed.length, 1);
+  }
+
+  // 74c. 反并排重复柱：柱 (2,64..69,2) 紧贴屋檐旁，tryClimbOntoRoofDeck 不得在相邻 1-2 格另起新柱
+  {
+    let curPos = { x: 4.5, y: 64, z: 2.5 };
+    const newPillarCols = [];
+    const bp = {
+      id: 'no_parallel_col',
+      label: '禁止并排重复柱',
+      bounds: { min: { x: 3, y: 64, z: 2 }, max: { x: 5, y: 74, z: 4 } },
+      blocks: [
+        { x: 3, y: 68, z: 2, role: 'roof', itemName: 'cobblestone' },
+        { x: 4, y: 68, z: 2, role: 'roof', itemName: 'cobblestone' },
+        { x: 4, y: 74, z: 3, role: 'wall', itemName: 'cobblestone' },
+      ],
+    };
+    await runner.start(
+      bbCode,
+      { id: 'no_parallel_col', maxPasses: 1, cleanScaffolds: 'never' },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 8 }, { name: 'scaffolding', count: 16 }] }),
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: 6,
+                columnCount: 1,
+                columns: [{ x: 2, z: 2, minY: 64, maxY: 69, height: 6, blockNames: ['scaffolding'], inReservedAir: false, distance: 2 }],
+                positions: [],
+              };
+            }
+            return {
+              ok: true,
+              blueprint: bp,
+              report: {
+                summary: { state: 'in_progress', intactCount: 2, checkedBlocks: 3 },
+                missing: [bp.blocks[2]],
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async (args) => {
+            newPillarCols.push({ x: Math.floor(curPos.x), z: Math.floor(curPos.z), y: Math.floor(curPos.y) });
+            const ps = Array.from({ length: args.count || 1 }, (_, i) => ({ x: Math.floor(curPos.x), y: Math.floor(curPos.y) + i, z: Math.floor(curPos.z) }));
+            curPos = { ...curPos, y: curPos.y + ps.length };
+            return { ok: true, outcome: 'success', itemName: 'scaffolding', placedPositions: ps, heightGained: ps.length };
+          },
+          place: async () => ({ ok: true, outcome: 'success', placed: 'cobblestone' }),
+          manageBlueprint: async () => ({ ok: true }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(
+      newPillarCols.some((c) => !(c.x === 2 && c.z === 2) && Math.hypot(c.x - 2, c.z - 2) <= 2.5),
+      false,
+      `严禁在现有竹脚手架柱 (2,2) 旁 2.5 格内新建并排柱，实际=${JSON.stringify(newPillarCols)}`,
+    );
+  }
+
+  // 74d. 水平悬挑：已有高竹脚手架柱 (0,64..74,0) 距高处目标 (5,76,0) 约 5 格，顶上横向悬挑 scaffolding 附 supportSide 并登记清理
+  {
+    let curPos = { x: 0.5, y: 64, z: 0.5 };
+    const placedScafs = [];
+    const placedTargets = [];
+    const reclaimed = [];
+    const bp = {
+      id: 'cantilever_reach',
+      label: '水平悬挑够高墙',
+      bounds: { min: { x: 5, y: 76, z: 0 }, max: { x: 5, y: 76, z: 0 } },
+      blocks: [{ x: 5, y: 76, z: 0, role: 'wall', itemName: 'cobblestone' }],
+    };
+    const res = await runner.start(
+      bbCode,
+      { id: 'cantilever_reach', maxPasses: 1, cleanScaffolds: 'always' },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'cobblestone', count: 8 }, { name: 'scaffolding', count: 16 }] }),
+          inspectBlock: async ({ position }) => {
+            const k = `${position.x},${position.y},${position.z}`;
+            if (placedScafs.some((p) => `${p.position.x},${p.position.y},${p.position.z}` === k)) {
+              return { found: true, name: 'scaffolding', boundingBox: 'block' };
+            }
+            return { found: true, name: 'air', boundingBox: 'empty' };
+          },
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: 11,
+                columnCount: 1,
+                columns: [{ x: 0, z: 0, minY: 64, maxY: 74, height: 11, blockNames: ['scaffolding'], inReservedAir: false, distance: 1 }],
+                positions: [],
+              };
+            }
+            return {
+              ok: true,
+              blueprint: bp,
+              report: {
+                summary: { state: placedTargets.length ? 'intact' : 'in_progress', intactCount: placedTargets.length, checkedBlocks: 1 },
+                missing: placedTargets.length ? [] : bp.blocks,
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+        actions: {
+          moveNear: async ({ position }) => {
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async () => {
+            assert.fail('已有高柱可水平悬挑时不应新建柱子');
+          },
+          place: async (args) => {
+            if (args.itemName === 'scaffolding') {
+              placedScafs.push(args);
+              return { ok: true, outcome: 'success', placed: 'scaffolding' };
+            }
+            placedTargets.push(args);
+            return { ok: true, outcome: 'success', placed: args.itemName };
+          },
+          reclaimScaffolds: async ({ positions }) => {
+            reclaimed.push(...positions);
+            return { ok: true, outcome: 'success', reclaimedCount: positions.length, remainingPositions: [] };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'intact', intactCount: 1, checkedBlocks: 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, JSON.stringify(res.output));
+    assert.ok(placedScafs.length >= 1 && placedScafs.length <= 4, `悬挑格数应在 1..4，实际=${placedScafs.length}`);
+    assert.ok(placedScafs.every((p) => p.supportSide === 'west' && p.position.y === 74 && Math.abs(p.position.x) <= 4), `悬挑参数不符合要求: ${JSON.stringify(placedScafs)}`);
+    assert.equal(placedTargets.length, 1);
+    assert.ok(reclaimed.some((r) => r.x === placedScafs[0].position.x && r.y === 74 && r.z === 0), '悬挑脚手架必须登记进回收列表');
+  }
+});
+
 // -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------

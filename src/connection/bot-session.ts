@@ -1533,6 +1533,8 @@ export function makeMineflayerFactory(
           viewDistance: 'far',
           // 由 CharacterRuntime 结合 HaltBarrier 与 deathRecovery 统一管控重生时机，防止底层绕过急停屏障
           respawn: false,
+          // Mineflayer 默认 PHYSICS_CATCHUP_TICKS=4 且 break 后不截断 timeAccumulator，同步 A* 等短暂停顿后会导致连续 80 TPS 突发位移（"光速移动"及脚手架盲目冲过头）
+          maxCatchupTicks: 1,
         }) as BotLike;
       } catch (err) {
         reject(err instanceof Error ? err : new Error(String(err)));

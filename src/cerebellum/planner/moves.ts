@@ -2344,6 +2344,13 @@ export class MoveGenerator {
 
     const dstFloor = world.readAt({ x: nx, y: node.y, z: nz });
     if (dstFloor.block === null || !isDryStandableFloor(dstFloor.semantics)) return;
+    // 禁止从地面/侧面向多格竹脚手架柱体斜跳（应先 traverse 步入底部脚手架再垂直攀升）
+    if (dstFloor.semantics.name === 'scaffolding') {
+      const toFeetProbe = world.readAt(toPos);
+      if (toFeetProbe.block !== null && toFeetProbe.semantics.name === 'scaffolding') {
+        return;
+      }
+    }
 
     if (fromSem.isClimbable) {
       if (dstFloor.semantics.topSurfaceOffset > 1.25) return;
@@ -2677,7 +2684,13 @@ export class MoveGenerator {
         return;
       }
 
-      if (k === 1 && probe.semantics.isClimbable && isDryPassableCell(probe.semantics)) {
+      // 竹脚手架顶面为实体可站立面（非潜行不会下沉），不可当无底梯子生成 descend 边；下柱走 downward
+      if (
+        k === 1 &&
+        probe.semantics.isClimbable &&
+        probe.semantics.name !== 'scaffolding' &&
+        isDryPassableCell(probe.semantics)
+      ) {
         if (this.#checkAutonomyAndBlacklist(botView, probePos, dimension, options)) {
           edges.push({
             move: {
