@@ -462,8 +462,9 @@ export async function run(api, params) {
     for (let idx = 0; idx < passTargets.length; idx++) {
       const t = passTargets[idx];
       if (api.aborted) return null;
+      const isSelfPassableClimb = cleanItem(t.itemName) === 'scaffolding' || cleanItem(t.itemName) === 'ladder';
       const sameLevel = cur !== null && Math.abs(t.y - Math.floor(cur.y)) <= 1;
-      const needFreshVitals = cur === null || t.role === 'door' || idx % 8 === 0 || overlapsSelf(cur, t) || eyeDist(cur, t) > reachMax - 0.6 || (sameLevel && hDist(cur, t) < 1.2);
+      const needFreshVitals = cur === null || t.role === 'door' || idx % 8 === 0 || (!isSelfPassableClimb && overlapsSelf(cur, t)) || eyeDist(cur, t) > reachMax - 0.6 || (!isSelfPassableClimb && sameLevel && hDist(cur, t) < 1.2);
       if (needFreshVitals) {
         cur = (await getV(api))?.position ?? cur;
         if (api.aborted) return null;
@@ -473,12 +474,12 @@ export async function run(api, params) {
         if (api.aborted) return null;
         cur = (await getV(api))?.position ?? cur;
       }
-      if (cur && overlapsSelf(cur, t) && typeof api.actions.moveNear === 'function') {
+      if (cur && !isSelfPassableClimb && overlapsSelf(cur, t) && typeof api.actions.moveNear === 'function') {
         const spot = typeof api.sense.findSafeSpot === 'function' ? await api.sense.findSafeSpot({ around: t, minRadius: 1.5, maxRadius: 3.0, avoidSelfRadius: 0, requireAirFeet: true }) : null;
         await mNear(api, spot?.found && spot.position ? spot.position : { x: t.x + 2.2, y: t.y, z: t.z + 0.5 }, spot?.found ? 0.7 : 1.0, 4000);
         if (api.aborted) return null;
         cur = (await getV(api))?.position ?? cur;
-      } else if (cur && (eyeDist(cur, t) > reachMax || (Math.abs(t.y - Math.floor(cur.y)) <= 1 && hDist(cur, t) < 0.85)) && typeof api.actions.moveNear === 'function') {
+      } else if (cur && (eyeDist(cur, t) > reachMax || (!isSelfPassableClimb && Math.abs(t.y - Math.floor(cur.y)) <= 1 && hDist(cur, t) < 0.85)) && typeof api.actions.moveNear === 'function') {
         const mv = await mNear(api, { x: t.x + 0.5, y: t.y, z: t.z + 0.5 }, Math.min(3.2, reachMax), 7000);
         if (api.aborted) return null;
         if (!isOk(mv)) { setFail(mv?.reason || 'move_failed', mv?.detail); retryList.push({ t, reason: lastReason }); continue; }

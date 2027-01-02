@@ -14666,6 +14666,252 @@ await test('70. 脚手架优先策略：build_blueprint 预合成与连搭攀爬
   }
 });
 
+await test('71. 竹脚手架(scaffolding) 原版 MC 1.21.1 潜行叠高语义：pillarScaffold/placeBlock 必须按住潜行防止横向铺地毯 + 滞后起跳 + place_blocks 不侧退', async () => {
+  // 71a. pillarScaffold 模拟原版 MC 1.21.1 ScaffoldingBlockItem.updatePlacementContext：
+  // 点击已有 scaffolding 顶面时，未潜行 -> 横向延伸到 (x+1, y, z)；潜行 -> 垂直叠高到 (x, y+1, z)
+  const dir = await mkdtemp(join(tmpdir(), 'mc32-scaf-sneak-'));
+  const runner = new WorkerScriptRunner();
+  const blocks = new Map();
+  blocks.set('0,63,0', makeBlock('grass_block', 0, 63, 0));
+  const invItems = [{ name: 'scaffolding', count: 6, type: 730 }];
+  const fakeBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks,
+    items: invItems,
+  });
+  let sneakActive = false;
+  const sneakLog = [];
+  const callLog = [];
+  const emulateVanillaPlace = (ref, face, opts) => {
+    const heldName = fakeBot._state.held?.name ?? '';
+    const rx = Math.floor(ref.position.x);
+    const ry = Math.floor(ref.position.y);
+    const rz = Math.floor(ref.position.z);
+    const refName = blocks.get(`${rx},${ry},${rz}`)?.name ?? '';
+    let dest = { x: rx + face.x, y: ry + face.y, z: rz + face.z };
+    if (heldName === 'scaffolding' && refName === 'scaffolding' && !sneakActive) {
+      if (face.y === 1) {
+        // 原版未潜行点顶面 -> 水平外扩，复现“黄色脚手架地毯”bug
+        dest = { x: rx + 1, y: ry, z: rz };
+      } else if (face.y === 0) {
+        // 原版未潜行点侧面 -> 重定向向上
+        dest = { x: rx, y: ry + 1, z: rz };
+      }
+    }
+    callLog.push({
+      ref: { x: rx, y: ry, z: rz, name: refName },
+      face: { x: face.x, y: face.y, z: face.z },
+      dest,
+      sneakActive,
+      forceLook: opts?.forceLook ?? null,
+      viaOptions: Boolean(opts),
+    });
+    blocks.set(
+      `${dest.x},${dest.y},${dest.z}`,
+      makeBlock(heldName, dest.x, dest.y, dest.z, heldName === 'scaffolding' ? { boundingBox: 'empty' } : {}),
+    );
+  };
+  fakeBot.setControlState = (ctrl, val) => {
+    if (ctrl === 'sneak') {
+      sneakActive = Boolean(val);
+      sneakLog.push(sneakActive);
+    }
+    if (ctrl === 'jump' && val) {
+      const fy = Math.floor(fakeBot._state.y);
+      const inside = blocks.get(`${Math.floor(fakeBot._state.x)},${fy},${Math.floor(fakeBot._state.z)}`);
+      if (inside?.name === 'scaffolding' && fakeBot._state.y < fy + 1.0) {
+        fakeBot._state.y = fy + 1.05;
+      } else {
+        fakeBot._state.y += 1.05;
+      }
+    }
+  };
+  fakeBot.placeBlock = async (ref, face) => {
+    emulateVanillaPlace(ref, face, null);
+  };
+  fakeBot._placeBlockWithOptions = async (ref, face, opts) => {
+    emulateVanillaPlace(ref, face, opts ?? {});
+  };
+
+  const conn = new McConnection(
+    { host: '127.0.0.1', port: 25565, username: 'ScafSneakBot', offlineMode: true, viewDistance: 16 },
+    async () => fakeBot,
+  );
+  await conn.connect();
+  const haltBarrier = new PerEntityHaltBarrier('ent-t71');
+  const scriptStore = new BehaviorScriptStore({
+    dataDir: dir,
+    builtins: loadBuiltinBehaviors(),
+    validator: runner,
+    apiReference: BEHAVIOR_API_REFERENCE,
+  });
+  const rt = new CharacterRuntime({
+    entityId: 'ent-t71',
+    username: 'ScafSneakBot',
+    connection: conn,
+    haltBarrier,
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore,
+    blueprintStore: new BlueprintStore({ dataDir: dir }),
+    cerebellumBackend: createDefaultCerebellumMovementBackend(),
+    autonomyRadiusBlocks: 24,
+    defaultViewDistance: 16,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 12_000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => Date.now(),
+  });
+  try {
+    const mcRunBehavior = createMcTools(rt).find((t) => t.name === 'mc_run_behavior');
+    assert.ok(mcRunBehavior);
+    const probeCode = `
+export const meta = { name: 'scaf_sneak_probe', description: 'test scaffolding sneak', params: { count: { type: 'number' }, maxHeightDelta: { type: 'number' } } };
+export async function run(api, params) {
+  return await api.actions.pillarScaffold({ count: params?.count ?? 3, maxHeightDelta: params?.maxHeightDelta ?? 3, allowCheapFromInventory: true });
+}`;
+    assert.equal((await rt.replaceBehavior('scaf_sneak_probe', probeCode)).ok, true);
+
+    const run1 = await mcRunBehavior.execute({ name: 'scaf_sneak_probe', params: { count: 3, maxHeightDelta: 3 } }, {});
+    assert.equal(run1?.ok, true);
+    const done1 = await waitFor(
+      () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === run1.runId),
+      8000,
+    );
+    assert.equal(done1, true);
+    const out1 = rt.getStatus().recentOutcomes.find((o) => o.runId === run1.runId)?.output;
+    assert.equal(out1?.ok, true, `pillarScaffold 潜行叠 3 格竹脚手架应成功: ${JSON.stringify(out1)}`);
+    assert.deepEqual(out1?.placedPositions, [
+      { x: 0, y: 64, z: 0 },
+      { x: 0, y: 65, z: 0 },
+      { x: 0, y: 66, z: 0 },
+    ]);
+    assert.equal(blocks.get('1,64,0'), undefined, '不得出现横向铺出的 (1,64,0) 脚手架');
+    assert.equal(blocks.get('1,65,0'), undefined, '不得出现横向铺出的 (1,65,0) 脚手架');
+    assert.equal(callLog.length, 3);
+    assert.equal(callLog[0].sneakActive, false, '第 0 步垫在草方块上无需潜行');
+    assert.equal(callLog[1].sneakActive, true, '第 1 步叠在脚手架上必须开启潜行');
+    assert.equal(callLog[1].viaOptions, true);
+    assert.equal(callLog[1].forceLook, 'ignore');
+    assert.equal(callLog[2].sneakActive, true, '第 2 步叠在脚手架上必须开启潜行');
+    assert.equal(callLog[2].viaOptions, true);
+    assert.equal(callLog[2].forceLook, 'ignore');
+    assert.equal(sneakActive, false, '放置完成后必须立刻释放潜行');
+
+    // 71a-lag: 脚部略微陷在已有 scaffolding (0,64,0) 内 (y=64.95) 时，自动起跳爬到顶面后再续叠 (0,65,0)
+    blocks.delete('0,65,0');
+    blocks.delete('0,66,0');
+    fakeBot._state.x = 0.5;
+    fakeBot._state.y = 64.95;
+    fakeBot._state.z = 0.5;
+    callLog.length = 0;
+    const run2 = await mcRunBehavior.execute({ name: 'scaf_sneak_probe', params: { count: 1, maxHeightDelta: 2 } }, {});
+    assert.equal(run2?.ok, true);
+    await waitFor(
+      () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === run2.runId),
+      8000,
+    );
+    const out2 = rt.getStatus().recentOutcomes.find((o) => o.runId === run2.runId)?.output;
+    assert.equal(out2?.ok, true, `y=64.95 滞后在脚手架内时应自动爬出续叠: ${JSON.stringify(out2)}`);
+    assert.deepEqual(out2?.placedPositions, [{ x: 0, y: 65, z: 0 }]);
+    assert.equal(callLog[0].sneakActive, true);
+    assert.equal(sneakActive, false);
+  } finally {
+    await rt.dispose();
+    await conn.disconnect().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 71b. placeBlock 原语模拟原版 MC 1.21.1 ScaffoldingBlockItem：顶面与侧面放置均潜行 + forceLook:'ignore' + 事后释放
+  {
+    const w = new Map();
+    w.set('0,64,0', makeBlock('scaffolding', 0, 64, 0, { boundingBox: 'empty' }));
+    let pbSneak = false;
+    const pbEvents = [];
+    const pbCalls = [];
+    const pbBot = {
+      entity: { position: { x: 2.5, y: 64, z: 0.5 } },
+      heldItem: { name: 'scaffolding', count: 8 },
+      blockAt: (p) => w.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      lookAt: async () => { pbEvents.push(`lookAt(sneak=${pbSneak})`); },
+      setControlState: (ctrl, val) => {
+        if (ctrl === 'sneak') {
+          pbSneak = Boolean(val);
+          pbEvents.push(`sneak=${pbSneak}`);
+        }
+      },
+      waitForTicks: async () => { pbEvents.push('waitTick'); },
+      _placeBlockWithOptions: async (ref, face, opts) => {
+        const rx = Math.floor(ref.position.x);
+        const ry = Math.floor(ref.position.y);
+        const rz = Math.floor(ref.position.z);
+        const refName = w.get(`${rx},${ry},${rz}`)?.name ?? '';
+        let dest = { x: rx + face.x, y: ry + face.y, z: rz + face.z };
+        if (refName === 'scaffolding' && !pbSneak) {
+          dest = face.y === 1 ? { x: rx + 1, y: ry, z: rz } : { x: rx, y: ry + 1, z: rz };
+        }
+        pbCalls.push({ dest, face, sneak: pbSneak, forceLook: opts?.forceLook ?? null });
+        w.set(`${dest.x},${dest.y},${dest.z}`, makeBlock('scaffolding', dest.x, dest.y, dest.z, { boundingBox: 'empty' }));
+      },
+      placeBlock: async () => {
+        throw new Error('should use _placeBlockWithOptions when stacking scaffolding');
+      },
+    };
+    const pCtx = { remainingMs: 4000, checkAlive: () => ({ ok: true }) };
+    const topRes = await placeBlock(pbBot)({ x: 0, y: 65, z: 0 }, pCtx);
+    assert.equal(topRes.outcome, 'success', `placeBlock 顶面叠脚手架应成功: ${JSON.stringify(topRes)}`);
+    assert.deepEqual(pbCalls[0].dest, { x: 0, y: 65, z: 0 });
+    assert.equal(pbCalls[0].sneak, true);
+    assert.equal(pbCalls[0].forceLook, 'ignore');
+    assert.equal(pbSneak, false);
+    assert.deepEqual(pbEvents, ['lookAt(sneak=false)', 'sneak=true', 'sneak=false'], '应先 lookAt 再潜行发包且不插入 waitTick');
+
+    pbEvents.length = 0;
+    const sideRes = await placeBlock(pbBot)({ x: 1, y: 64, z: 0 }, pCtx);
+    assert.equal(sideRes.outcome, 'success', `placeBlock 侧面延伸脚手架应成功: ${JSON.stringify(sideRes)}`);
+    assert.deepEqual(pbCalls[1].dest, { x: 1, y: 64, z: 0 });
+    assert.equal(pbCalls[1].sneak, true);
+    assert.equal(pbCalls[1].forceLook, 'ignore');
+    assert.equal(pbSneak, false);
+  }
+
+  // 71c. place_blocks pillar 使用 scaffolding 且角色站在柱体内时不得侧退走开
+  {
+    const pbCode = builtins.get('place_blocks').code;
+    const moveCalls = [];
+    const placedPos = [];
+    const pillarRes = await runner.start(
+      pbCode,
+      { pattern: 'pillar', itemName: 'scaffolding', height: 3, origin: { x: 0, y: 64, z: 0 } },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 64, z: 0.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'scaffolding', count: 12 }] }),
+        },
+        actions: {
+          moveNear: async (args) => { moveCalls.push(args); return { ok: true, outcome: 'success' }; },
+          place: async ({ position, itemName }) => {
+            placedPos.push({ ...position, itemName });
+            return { ok: true, outcome: 'success', placed: itemName };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(pillarRes.output?.ok, true, `站在脚手架柱体内放置 3 格 scaffolding 应成功: ${JSON.stringify(pillarRes.output)}`);
+    assert.equal(moveCalls.length, 0, 'scaffolding 可穿过自身，不得因 overlapsSelf 调用 moveNear 侧退');
+    assert.equal(placedPos.length, 3);
+    assert.deepEqual(placedPos.map((p) => [p.x, p.y, p.z, p.itemName]), [
+      [0, 64, 0, 'scaffolding'],
+      [0, 65, 0, 'scaffolding'],
+      [0, 66, 0, 'scaffolding'],
+    ]);
+  }
+});
+
 // -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------

@@ -3331,20 +3331,39 @@ export function placeBlock(
         if (!afterDirLook.ok) return interrupted(afterDirLook.reason);
       }
 
+      const heldNorm = normalizeMcBlockName(held.name);
+      const isInteractiveSupport = refBeforeBlock !== null && isInteractiveSupportBlock(refBeforeBlock);
+      const isScaffoldingOnScaffolding =
+        heldNorm === 'scaffolding' && refBeforeName === 'scaffolding';
+      if (isScaffoldingOnScaffolding && lookTarget === null && typeof bot.lookAt === 'function') {
+        await bot
+          .lookAt(
+            toVec3(bot, {
+              x: support.refPos.x + 0.5 + support.faceVector.x * 0.5,
+              y: support.refPos.y + 0.5 + support.faceVector.y * 0.5,
+              z: support.refPos.z + 0.5 + support.faceVector.z * 0.5,
+            }),
+            true,
+          )
+          .catch(() => {});
+        const afterScafLook = ctx.checkAlive();
+        if (!afterScafLook.ok) return interrupted(afterScafLook.reason);
+      }
+
       const placeBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 10_000) : 10_000;
       const useOptionsPlace =
-        (lookTarget !== null || effectiveHalf !== null) && typeof bot._placeBlockWithOptions === 'function';
-      const needSneakForInteractive =
-        refBeforeBlock !== null &&
-        isInteractiveSupportBlock(refBeforeBlock) &&
+        (lookTarget !== null || effectiveHalf !== null || isScaffoldingOnScaffolding) &&
+        typeof bot._placeBlockWithOptions === 'function';
+      const needSneakForPlace =
+        (isInteractiveSupport || isScaffoldingOnScaffolding) &&
         typeof bot.setControlState === 'function';
-      if (needSneakForInteractive) {
+      if (needSneakForPlace) {
         try {
           bot.setControlState!('sneak', true);
         } catch {
           /* ignore */
         }
-        if (typeof bot.waitForTicks === 'function') {
+        if (isInteractiveSupport && typeof bot.waitForTicks === 'function') {
           await bot.waitForTicks(1).catch(() => {});
         }
         const afterSneak = ctx.checkAlive();
@@ -3364,7 +3383,9 @@ export function placeBlock(
             useOptionsPlace
               ? bot._placeBlockWithOptions!(support.referenceBlock, support.faceVector, {
                   swingArm: 'right',
-                  ...(lookTarget !== null ? { forceLook: 'ignore' as const } : {}),
+                  ...(lookTarget !== null || isScaffoldingOnScaffolding
+                    ? { forceLook: 'ignore' as const }
+                    : {}),
                   ...(effectiveHalf !== null ? { half: effectiveHalf } : {}),
                 })
               : bot.placeBlock(support.referenceBlock, support.faceVector),
@@ -3372,7 +3393,7 @@ export function placeBlock(
           ctx,
         );
       } finally {
-        if (needSneakForInteractive) {
+        if (needSneakForPlace) {
           try {
             bot.setControlState!('sneak', false);
           } catch {

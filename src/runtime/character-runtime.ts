@@ -18627,13 +18627,56 @@ export class CharacterRuntime {
                 };
               }
 
-              const curSelf = this.#selfPosition();
+              let curSelf = this.#selfPosition();
               if (curSelf === null) break;
-              const curFeet: BlockPos = {
+              let curFeet: BlockPos = {
                 x: Math.floor(curSelf.x),
                 y: Math.floor(curSelf.y),
                 z: Math.floor(curSelf.z),
               };
+              const feetBlkStart = bot.blockAt(toVec3(bot, curFeet));
+              if (feetBlkStart !== null && normalizeMcBlockName(feetBlkStart.name) === 'scaffolding') {
+                let climbAbortReason: string | null = null;
+                try {
+                  bot.setControlState?.('jump', true);
+                  const climbWaitStart = Date.now();
+                  while (Date.now() - climbWaitStart < 500) {
+                    const cAlive = checkAllowed(scopedSignal);
+                    if (!cAlive.ok) {
+                      climbAbortReason = cAlive.reason ?? 'interrupted';
+                      break;
+                    }
+                    const liveClimb = this.#selfPosition();
+                    if (liveClimb === null || liveClimb.y >= curFeet.y + 1.0) {
+                      break;
+                    }
+                    await waitAbortable(50, scopedSignal);
+                  }
+                } finally {
+                  try {
+                    bot.setControlState?.('jump', false);
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                if (climbAbortReason !== null) {
+                  return {
+                    ok: false,
+                    outcome: 'interrupted',
+                    reason: climbAbortReason,
+                    placedPositions,
+                    heightGained: placedPositions.length,
+                    ...(lastItemName !== undefined ? { itemName: lastItemName } : {}),
+                  };
+                }
+                curSelf = this.#selfPosition();
+                if (curSelf === null) break;
+                curFeet = {
+                  x: Math.floor(curSelf.x),
+                  y: Math.floor(curSelf.y),
+                  z: Math.floor(curSelf.z),
+                };
+              }
               if (curFeet.y - startFeetY >= maxHeightDelta) {
                 break;
               }
@@ -18917,11 +18960,42 @@ export class CharacterRuntime {
                     };
                   }
                   let stepPlaceInterrupted: { readonly reason: string } | null = null;
-                  const placeCall = await runWithTimeoutAndAbort(
-                    () => bot.placeBlock(refBlock, toVec3(bot, { x: 0, y: 1, z: 0 })),
-                    1_500,
-                    makePrimCtx(1_500, scopedSignal),
-                  );
+                  const needSneakForScaffoldingStack =
+                    chosenItem === 'scaffolding' &&
+                    refName === 'scaffolding' &&
+                    typeof bot.setControlState === 'function';
+                  const useScafOptionsPlace =
+                    needSneakForScaffoldingStack && typeof bot._placeBlockWithOptions === 'function';
+                  if (needSneakForScaffoldingStack) {
+                    try {
+                      bot.setControlState!('sneak', true);
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                  let placeCall: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
+                  try {
+                    placeCall = await runWithTimeoutAndAbort(
+                      () =>
+                        useScafOptionsPlace
+                          ? bot._placeBlockWithOptions!(
+                              refBlock,
+                              toVec3(bot, { x: 0, y: 1, z: 0 }),
+                              { swingArm: 'right', forceLook: 'ignore' },
+                            )
+                          : bot.placeBlock(refBlock, toVec3(bot, { x: 0, y: 1, z: 0 })),
+                      1_500,
+                      makePrimCtx(1_500, scopedSignal),
+                    );
+                  } finally {
+                    if (needSneakForScaffoldingStack) {
+                      try {
+                        bot.setControlState!('sneak', false);
+                      } catch {
+                        /* ignore */
+                      }
+                    }
+                  }
                   if (!placeCall.ok && placeCall.kind === 'interrupted') {
                     stepPlaceInterrupted = { reason: placeCall.reason };
                   }
@@ -18966,11 +19040,11 @@ export class CharacterRuntime {
                     placedPositions.push({ x: curFeet.x, y: curFeet.y, z: curFeet.z });
                     if (placedItem === 'scaffolding') {
                       const settleStart = Date.now();
-                      while (Date.now() - settleStart < 600) {
+                      while (Date.now() - settleStart < 1_000) {
                         const sAlive = checkAllowed(scopedSignal);
                         if (!sAlive.ok) break;
                         const posNow = this.#selfPosition();
-                        if (posNow === null || posNow.y >= curFeet.y + 1.0) break;
+                        if (posNow === null || posNow.y >= curFeet.y + 1.01) break;
                         await waitAbortable(50, scopedSignal);
                       }
                     }
