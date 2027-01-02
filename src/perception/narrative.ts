@@ -1283,6 +1283,8 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   window_previous_in_flight: '上一个容器窗口还没完全关稳，稍等再试即可',
   not_a_scaffold_block: '这个方块不是可自动回收的临时垫脚方块',
   player_building_protected: '目标属于玩家建筑结构，已避开以免误拆',
+  blueprint_required: '建造建筑或构筑物必须先用 mc_blueprint 规划蓝图再用 build_blueprint 施工，不能用 place_blocks 手拼',
+  not_natural_ground: '目标原木未长在自然地面上（疑似人工构筑），已跳过以免误拆',
   not_a_sign: '目标方块不是告示牌',
   sign_too_many_lines: '告示牌文字超过了 4 行上限',
   sign_line_too_long: '告示牌单行文字超过了 45 个字符上限',

@@ -1,10 +1,10 @@
 export const meta = {
   name: 'place_blocks',
-  description: '方块放置、垫脚、搭桥、筑墙/地面/屋顶与局部修补工具：支持 blocks/positions 坐标列表及 wall/floor/roof/pillar/stairs/bridge/line 辅助原语（复杂成套房屋也可配合 mc_blueprint(op="design") + build_blueprint）。',
+  description: '零星方块放置与局部修补工具：仅限单格/零星修补（单次 ≤8 块建筑方块）、放告示牌/床/箱/炉/台等功能方块、种花种苗、插火把/灯笼，或应急短距 pillar/stairs/bridge/line（≤8 格）。严禁用于手拼建筑——所有新建或改建建筑/构筑物（无论大小：房、亭、猫窝、哨屋、桥、围栏圈、步道、船等）必须统一先调用 mc_blueprint(op="design"|"revise") 规划蓝图再用 build_blueprint 施工。',
   params: {
     blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?,half?,facing?,axis?,face?,supportSide?}] 或 {dx,dy,dz}；支持单格精确放置上半块/下半块(half:"top"|"bottom")、朝向与依附面；兼容 blocks="dirt"+positions' },
     positions: { type: 'array', description: '坐标列表（blocks 别名）' },
-    pattern: { type: 'string', default: '', description: '辅助原语: wall/floor/roof/pillar/stairs/bridge/line' },
+    pattern: { type: 'string', default: '', description: '仅限应急短距原语: pillar/stairs/bridge/line（总数 ≤8 格）；wall/floor/roof 及一切建筑/围栏/步道请改用 mc_blueprint + build_blueprint' },
     origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
     size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
     itemName: { type: 'string', default: '', description: '方块 ID' },
@@ -40,7 +40,33 @@ const ALIAS = {
   '石砖': 'stone_bricks', '泥土': 'dirt', '火把': 'torch', '白桦门': 'birch_door',
   '橡木门': 'oak_door', '云杉门': 'spruce_door', '工作台': 'crafting_table',
   '熔炉': 'furnace', '箱子': 'chest', '木桶': 'barrel', '床': 'bed', '白色床': 'white_bed',
+  '白桦树苗': 'birch_sapling', '橡树树苗': 'oak_sapling', '云杉树苗': 'spruce_sapling',
+  '虞美人': 'poppy', '蒲公英': 'dandelion', '灯笼': 'lantern', '告示牌': 'oak_sign',
+  '梯子': 'ladder', '脚手架': 'scaffolding',
 };
+const MAX_MANUAL_STRUCTURAL_BLOCKS = 8;
+const ARCHITECTURAL_PATTERNS = new Set([
+  'wall', 'floor', 'roof', 'pavilion', 'gazebo', 'tower', 'gate', 'arch', 'dock',
+  'fence', 'pen', 'ship', 'deck', 'porch', 'balcony', 'veranda', 'shed', 'barn',
+  'platform', 'path', 'road',
+]);
+const NON_STRUCTURAL_EXACT = new Set([
+  'bamboo', 'cactus', 'wheat', 'carrots', 'potatoes', 'beetroots',
+  'melon_seeds', 'pumpkin_seeds', 'sweet_berries', 'kelp',
+  'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'redstone_torch', 'redstone_wall_torch',
+  'lantern', 'soul_lantern', 'scaffolding', 'ladder', 'snow',
+  'rail', 'powered_rail', 'detector_rail', 'activator_rail',
+  'redstone', 'redstone_wire', 'repeater', 'comparator', 'lever',
+  'sign', 'bed', 'chest', 'trapped_chest', 'barrel', 'ender_chest', 'shulker_box',
+  'crafting_table', 'furnace', 'blast_furnace', 'smoker', 'anvil', 'chipped_anvil', 'damaged_anvil',
+  'enchanting_table', 'grindstone', 'smithing_table', 'stonecutter', 'loom', 'cartography_table',
+  'lectern', 'composter', 'cauldron', 'brewing_stand', 'bell', 'beacon', 'jukebox', 'note_block',
+  'item_frame', 'glow_item_frame', 'painting', 'armor_stand', 'flower_pot',
+]);
+const NON_STRUCTURAL_SUFFIXES = [
+  '_sapling', '_seeds', '_flower', '_tulip', '_orchid', '_mushroom', '_roots', '_fungus', '_sprouts', '_azalea',
+  '_carpet', '_button', '_pressure_plate', '_sign', '_hanging_sign', '_bed', '_shulker_box',
+];
 const FOLIAGE = new Set([
   'short_grass', 'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush', 'snow',
   'dandelion', 'poppy', 'azure_bluet', 'oxeye_daisy', 'cornflower', 'lily_of_the_valley',
@@ -51,6 +77,12 @@ const FOLIAGE = new Set([
   'seagrass', 'tall_seagrass', 'lily_pad',
 ]);
 const isClearableFoliage = (name) => Boolean(name) && (FOLIAGE.has(name) || name.endsWith('_leaves') || name.endsWith('_sapling'));
+const isNonStructuralItem = (rawName) => {
+  const n = cleanItem(rawName);
+  if (!n) return false;
+  if (FOLIAGE.has(n) || isClearableFoliage(n) || NON_STRUCTURAL_EXACT.has(n)) return true;
+  return NON_STRUCTURAL_SUFFIXES.some((suf) => n.endsWith(suf));
+};
 const NON_SOLID = new Set(['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava', 'fire', 'soul_fire']);
 const SIDES = { north: 'north', n: 'north', '北': 'north', south: 'south', s: 'south', '南': 'south', east: 'east', e: 'east', '东': 'east', west: 'west', w: 'west', '西': 'west', none: 'none', '无': 'none' };
 const VECS = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
@@ -258,6 +290,9 @@ function buildPatternPlan(p, selfPos, defItem) {
   if (['room', 'house', 'shelter', 'cabin', 'hut', 'box', 'farm'].includes(rawPat)) {
     return { pat: rawPat, rejectedTemplate: rawPat, targets: [], skippedOptional: [], metaOut: null };
   }
+  if (ARCHITECTURAL_PATTERNS.has(rawPat)) {
+    return { pat: rawPat, rejectedBlueprintPattern: rawPat, targets: [], skippedOptional: [], metaOut: null };
+  }
   const pat = rawPat === 'roof' ? 'floor' : rawPat;
 
   const fromC = parseCoord((p.line && typeof p.line === 'object' ? p.line.from : null) || p.from);
@@ -360,6 +395,14 @@ export async function run(api, params) {
         detail: `建房/农田/盒体禁止使用预设模板 "${plan.rejectedTemplate}"；请先观察地形后调用 mc_blueprint({ op: "design", ... }) 规划蓝图留档，再用 build_blueprint 施工`,
       };
     }
+    if (plan.rejectedBlueprintPattern) {
+      return {
+        ok: false,
+        outcome: 'failure',
+        reason: 'blueprint_required',
+        detail: `禁止用 place_blocks 手动建造 "${plan.rejectedBlueprintPattern}" 结构；所有新建/改建建筑与构筑物（无论大小：房屋、凉亭、猫窝、哨屋、桥、围栏圈、步道等）必须先调用 mc_blueprint({ op: "design"|"revise", ... }) 规划蓝图，再用 build_blueprint({ id }) 施工。place_blocks 仅限单格/零星修补（≤8 块）、放告示牌/功能方块、种花种苗或应急短距 pillar/stairs/bridge/line。`,
+      };
+    }
     targets.push(...plan.targets);
   } else if (Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)) && Number.isFinite(Number(p.z))) {
     const tFacing = parseOptFacing(p.facing), tHalf = parseOptHalf(p.half), tAxis = parseOptAxis(p.axis), tFace = parseOptFace(p.face), tSupportSide = parseOptSupportSide(p.supportSide ?? p.against);
@@ -369,6 +412,18 @@ export async function run(api, params) {
     targets.push({ x: Math.floor(Number(p.x)), y: Math.floor(Number(p.y)), z: Math.floor(Number(p.z)), itemName: defItem, role: 'explicit', ...(tFacing ? { facing: tFacing } : {}), ...(tHalf ? { half: tHalf } : {}), ...(tAxis ? { axis: tAxis } : {}), ...(tFace ? { face: tFace } : {}), ...(tSupportSide ? { supportSide: tSupportSide } : {}), ...(tSignText !== undefined ? { signText: tSignText } : {}), ...(tBackText !== undefined ? { backText: tBackText } : {}), ...(tSignBack ? { signBack: true } : {}) });
   }
   if (targets.length === 0) return { ok: false, outcome: 'failure', reason: 'invalid_position', detail: '未提供有效放置坐标 blocks / positions / pattern' };
+
+  const structuralCount = targets.filter((t) => !isNonStructuralItem(t.itemName || defItem)).length;
+  if (structuralCount > MAX_MANUAL_STRUCTURAL_BLOCKS) {
+    return {
+      ok: false,
+      outcome: 'failure',
+      reason: 'blueprint_required',
+      structuralCount,
+      maxManualStructuralBlocks: MAX_MANUAL_STRUCTURAL_BLOCKS,
+      detail: `禁止用 place_blocks 批量手拼建筑（本次包含 ${structuralCount} 块建筑方块，超过零星修补上限 ${MAX_MANUAL_STRUCTURAL_BLOCKS} 块）；所有新建/改建构筑物（无论大小，含小屋、凉亭、猫窝、桥、围栏圈、步道等）必须统一调用 mc_blueprint({ op: "design"|"revise", ... }) 规划蓝图后用 build_blueprint({ id }) 施工。`,
+    };
+  }
 
   const capLimit = hasPat ? 128 : 96;
   const capped = targets.slice(0, capLimit);

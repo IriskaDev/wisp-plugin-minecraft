@@ -1233,8 +1233,8 @@ export async function run(api, params) {
       if (isLogT && fn(S, 'scanNaturalTree')) {
         const logChk = await S.scanNaturalTree({ position: tp, maxDy: 14 });
         if (api.aborted) break;
-        if (logChk?.rejectedReason === 'player_building_protected') {
-          lRsn = 'player_building_protected';
+        if (logChk?.rejectedReason === 'player_building_protected' || logChk?.rejectedReason === 'not_natural_ground') {
+          lRsn = logChk.rejectedReason;
           lDetail = '';
           if (++protectedSkips >= 16) break;
           continue;

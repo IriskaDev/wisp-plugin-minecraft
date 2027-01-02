@@ -1917,6 +1917,232 @@ function classifyDigBlocksPattern(p: Readonly<Record<string, ApiJson>> | undefin
   return 'invalid';
 }
 
+const MAX_MANUAL_STRUCTURAL_BLOCKS_PER_CALL = 8;
+const MAX_MANUAL_STRUCTURAL_BLOCKS_ROLLING = 12;
+const MANUAL_BUILD_WINDOW_MS = 10 * 60 * 1000;
+const MANUAL_BUILD_CLUSTER_RADIUS_SQ = 12 * 12;
+const MANUAL_PLACE_ITEM_ALIASES: Readonly<Record<string, string>> = {
+  '白桦木板': 'birch_planks', '橡木木板': 'oak_planks', '云杉木板': 'spruce_planks',
+  '深色橡木木板': 'dark_oak_planks', '圆石': 'cobblestone', '石头': 'cobblestone',
+  '石砖': 'stone_bricks', '泥土': 'dirt', '火把': 'torch', '白桦门': 'birch_door',
+  '橡木门': 'oak_door', '云杉门': 'spruce_door', '工作台': 'crafting_table',
+  '熔炉': 'furnace', '箱子': 'chest', '木桶': 'barrel', '床': 'bed', '白色床': 'white_bed',
+  '白桦树苗': 'birch_sapling', '橡树树苗': 'oak_sapling', '云杉树苗': 'spruce_sapling',
+  '虞美人': 'poppy', '蒲公英': 'dandelion', '灯笼': 'lantern', '告示牌': 'oak_sign',
+  '梯子': 'ladder', '脚手架': 'scaffolding',
+};
+const BANNED_MANUAL_BUILD_PATTERNS: ReadonlySet<string> = new Set([
+  'wall', 'floor', 'roof', 'pavilion', 'gazebo', 'tower', 'gate', 'arch', 'dock',
+  'fence', 'pen', 'ship', 'deck', 'porch', 'balcony', 'veranda', 'shed', 'barn',
+  'platform', 'path', 'road',
+]);
+const NON_STRUCTURAL_MANUAL_EXACT: ReadonlySet<string> = new Set([
+  'short_grass', 'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush', 'snow',
+  'dandelion', 'poppy', 'azure_bluet', 'oxeye_daisy', 'cornflower', 'lily_of_the_valley',
+  'pink_petals', 'vine', 'sugar_cane', 'bush', 'firefly_bush', 'leaf_litter', 'wildflowers',
+  'short_dry_grass', 'tall_dry_grass', 'moss_carpet', 'sweet_berry_bush', 'cobweb',
+  'glow_lichen', 'hanging_roots', 'bamboo_sapling', 'red_mushroom', 'brown_mushroom',
+  'sunflower', 'lilac', 'rose_bush', 'peony', 'pitcher_plant', 'torchflower', 'cactus_flower',
+  'seagrass', 'tall_seagrass', 'lily_pad',
+  'bamboo', 'cactus', 'wheat', 'carrots', 'potatoes', 'beetroots',
+  'melon_seeds', 'pumpkin_seeds', 'sweet_berries', 'kelp',
+  'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'redstone_torch', 'redstone_wall_torch',
+  'lantern', 'soul_lantern', 'scaffolding', 'ladder',
+  'rail', 'powered_rail', 'detector_rail', 'activator_rail',
+  'redstone', 'redstone_wire', 'repeater', 'comparator', 'lever',
+  'sign', 'bed', 'chest', 'trapped_chest', 'barrel', 'ender_chest', 'shulker_box',
+  'crafting_table', 'furnace', 'blast_furnace', 'smoker', 'anvil', 'chipped_anvil', 'damaged_anvil',
+  'enchanting_table', 'grindstone', 'smithing_table', 'stonecutter', 'loom', 'cartography_table',
+  'lectern', 'composter', 'cauldron', 'brewing_stand', 'bell', 'beacon', 'jukebox', 'note_block',
+  'item_frame', 'glow_item_frame', 'painting', 'armor_stand', 'flower_pot',
+]);
+const NON_STRUCTURAL_MANUAL_SUFFIXES: readonly string[] = [
+  '_leaves', '_sapling', '_seeds', '_flower', '_tulip', '_orchid', '_mushroom', '_roots',
+  '_fungus', '_sprouts', '_azalea', '_carpet', '_button', '_pressure_plate', '_sign',
+  '_hanging_sign', '_bed', '_shulker_box',
+];
+
+function cleanManualPlaceItem(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  const mapped = MANUAL_PLACE_ITEM_ALIASES[trimmed];
+  if (mapped !== undefined) return mapped;
+  const low = trimmed.toLowerCase();
+  return low.startsWith('minecraft:') ? low.slice(10) : low;
+}
+
+function isNonStructuralManualPlaceItem(rawName: unknown): boolean {
+  const n = cleanManualPlaceItem(rawName);
+  if (n === '') return false;
+  if (NON_STRUCTURAL_MANUAL_EXACT.has(n)) return true;
+  return NON_STRUCTURAL_MANUAL_SUFFIXES.some((suf) => n.endsWith(suf));
+}
+
+function parseManualPlaceCoord(raw: unknown): BlockPos | null {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const z = Number(raw[2]);
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)
+      ? { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }
+      : null;
+  }
+  if (raw !== null && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const src =
+      obj['position'] !== null && typeof obj['position'] === 'object'
+        ? (obj['position'] as Record<string, unknown>)
+        : obj;
+    if (Array.isArray(src)) return parseManualPlaceCoord(src);
+    const x = Number(src['x']);
+    const y = Number(src['y']);
+    const z = Number(src['z']);
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)
+      ? { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }
+      : null;
+  }
+  return null;
+}
+
+function clampManualInt(raw: unknown, def: number, lo: number, hi: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : def;
+}
+
+function inspectManualPlaceRequest(
+  behaviorName: string,
+  params: Readonly<Record<string, ApiJson>> | undefined,
+): { readonly rejectedPattern: string | null; readonly structuralCount: number; readonly samplePos: BlockPos | null } {
+  if (params === undefined || params === null || typeof params !== 'object') {
+    return { rejectedPattern: null, structuralCount: 0, samplePos: null };
+  }
+  if (behaviorName === 'run_sequence') {
+    const rawSteps = Array.isArray(params['steps'])
+      ? params['steps']
+      : Array.isArray(params['actions'])
+        ? params['actions']
+        : Array.isArray(params['queue'])
+          ? params['queue']
+          : [];
+    let structuralCount = 0;
+    let samplePos: BlockPos | null = null;
+    for (const step of rawSteps) {
+      if (step === null || typeof step !== 'object' || Array.isArray(step)) continue;
+      const st = step as Record<string, unknown>;
+      const rawAct = [st['action'], st['name'], st['behavior'], st['type']]
+        .find((v): v is string => typeof v === 'string' && v.trim() !== '')
+        ?.trim()
+        .toLowerCase();
+      if (rawAct !== 'place_blocks' && rawAct !== 'place' && rawAct !== 'build') continue;
+      const subParams =
+        st['params'] !== null && typeof st['params'] === 'object' && !Array.isArray(st['params'])
+          ? (st['params'] as Record<string, ApiJson>)
+          : (st as unknown as Record<string, ApiJson>);
+      const sub = inspectManualPlaceRequest('place_blocks', subParams);
+      if (sub.rejectedPattern !== null) {
+        return sub;
+      }
+      structuralCount += sub.structuralCount;
+      if (samplePos === null && sub.samplePos !== null) samplePos = sub.samplePos;
+    }
+    return { rejectedPattern: null, structuralCount, samplePos };
+  }
+  if (behaviorName !== 'place_blocks') {
+    return { rejectedPattern: null, structuralCount: 0, samplePos: null };
+  }
+
+  const p = params as Record<string, unknown>;
+  const defItem =
+    [p['itemName'], p['blockName'], p['block'], p['blockType'], p['item'], p['material'], typeof p['blocks'] === 'string' ? p['blocks'] : '']
+      .map(cleanManualPlaceItem)
+      .find(Boolean) ?? '';
+  const rawList =
+    Array.isArray(p['blocks']) && p['blocks'].length > 0
+      ? p['blocks']
+      : Array.isArray(p['placements']) && p['placements'].length > 0
+        ? p['placements']
+        : Array.isArray(p['positions']) && p['positions'].length > 0
+          ? p['positions']
+          : Array.isArray(p['targets']) && p['targets'].length > 0
+            ? p['targets']
+            : null;
+  if (rawList !== null) {
+    let structuralCount = 0;
+    let samplePos: BlockPos | null = null;
+    for (const item of rawList) {
+      if (item === null || item === undefined || typeof item !== 'object') continue;
+      const coord = parseManualPlaceCoord(item);
+      if (samplePos === null && coord !== null) samplePos = coord;
+      if (Array.isArray(item)) {
+        if (!isNonStructuralManualPlaceItem(defItem)) structuralCount += 1;
+        continue;
+      }
+      const b = item as Record<string, unknown>;
+      const bItem =
+        [b['itemName'], b['block'], b['blockName'], b['blockType'], b['name'], b['type'], b['item'], b['material'], defItem]
+          .map(cleanManualPlaceItem)
+          .find(Boolean) ?? '';
+      if (!isNonStructuralManualPlaceItem(bItem)) structuralCount += 1;
+    }
+    return { rejectedPattern: null, structuralCount, samplePos };
+  }
+
+  const rawPat = [p['pattern'], p['mode'], p['shape'], p['type']]
+    .map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+    .find(Boolean) ?? (p['line'] ? 'line' : '');
+  if (rawPat !== '') {
+    if (BANNED_MANUAL_BUILD_PATTERNS.has(rawPat)) {
+      return { rejectedPattern: rawPat, structuralCount: 0, samplePos: parseManualPlaceCoord(p['origin'] ?? p) };
+    }
+    if (['room', 'house', 'shelter', 'cabin', 'hut', 'box', 'farm'].includes(rawPat)) {
+      return { rejectedPattern: null, structuralCount: 0, samplePos: null };
+    }
+    if (isNonStructuralManualPlaceItem(defItem)) {
+      return { rejectedPattern: null, structuralCount: 0, samplePos: parseManualPlaceCoord(p['origin'] ?? p) };
+    }
+    const lineObj = p['line'] !== null && typeof p['line'] === 'object' ? (p['line'] as Record<string, unknown>) : null;
+    const fromC = parseManualPlaceCoord(lineObj?.['from'] ?? p['from']);
+    const toC = parseManualPlaceCoord(lineObj?.['to'] ?? p['to']);
+    if (fromC !== null && toC !== null) {
+      const dx = Math.abs(toC.x - fromC.x);
+      const dy = Math.abs(toC.y - fromC.y);
+      const dz = Math.abs(toC.z - fromC.z);
+      const count =
+        rawPat === 'line' && dx > 0 && dz > 0
+          ? Math.min(96, Math.max(dx, dz) + 1)
+          : (dx + 1) * (dy + 1) * (dz + 1);
+      return { rejectedPattern: null, structuralCount: count, samplePos: fromC };
+    }
+    const sz = p['size'] !== null && typeof p['size'] === 'object' ? (p['size'] as Record<string, unknown>) : {};
+    const sx = clampManualInt(sz['x'] ?? sz['w'] ?? sz['width'] ?? p['dx'] ?? p['width'] ?? p['w'], 3, 1, 8);
+    const sy = clampManualInt(sz['y'] ?? sz['h'] ?? sz['height'] ?? p['dy'] ?? p['height'] ?? p['h'], rawPat === 'pillar' ? 3 : 3, 1, rawPat === 'pillar' ? 12 : 6);
+    const szLen = clampManualInt(sz['z'] ?? sz['d'] ?? sz['depth'] ?? sz['length'] ?? p['dz'] ?? p['depth'] ?? p['d'] ?? p['length'], 3, 1, 8);
+    let count = 0;
+    if (rawPat === 'pillar') {
+      count = sy;
+    } else if (rawPat === 'stairs' || rawPat === 'bridge') {
+      const isBridge = rawPat === 'bridge';
+      const len = clampManualInt(p['length'] ?? Math.max(sx, szLen), isBridge ? 5 : 4, 1, isBridge ? 24 : 16);
+      const wid = clampManualInt(p['width'], 1, 1, 3);
+      count = len * wid + (isBridge && p['railings'] === true && wid >= 3 ? len * 2 : 0);
+    } else if (rawPat === 'line') {
+      count = clampManualInt(p['length'] ?? Math.max(sx, szLen), 3, 1, 24);
+    }
+    return { rejectedPattern: null, structuralCount: count, samplePos: parseManualPlaceCoord(p['origin'] ?? p) };
+  }
+
+  const singleCoord = parseManualPlaceCoord(p['position'] ?? p);
+  if (singleCoord !== null) {
+    return {
+      rejectedPattern: null,
+      structuralCount: isNonStructuralManualPlaceItem(defItem) ? 0 : 1,
+      samplePos: singleCoord,
+    };
+  }
+  return { rejectedPattern: null, structuralCount: 0, samplePos: null };
+}
+
 function validateBuiltinBehaviorParams(
   behaviorName: string,
   params: Readonly<Record<string, ApiJson>> | undefined,
@@ -2065,7 +2291,7 @@ function validateBuiltinBehaviorParams(
     if (!hasPlaceTarget) {
       return {
         ok: false,
-        detail: 'place_blocks 缺少建造模式或坐标；请传 positions / blocks，或 { pattern: "wall"|"floor"|"roof"|"stairs"|"bridge"|"line"|"pillar", size, itemName }',
+        detail: 'place_blocks 缺少放置坐标或短距原语；请传 positions / blocks（仅限零星修补 ≤8 块、告示牌或花苗），或应急短距 { pattern: "pillar"|"stairs"|"bridge"|"line", itemName }。新建/改建建筑请用 mc_blueprint + build_blueprint。',
         expectedParams: meta.params,
       };
     }
@@ -2168,6 +2394,13 @@ export class CharacterRuntime {
   #ownBlueprintRenovateZones: BlueprintNoTouchZone[] = [];
   readonly #playerTouchedBlueprintCoords = new Map<string, BlueprintPlayerTouchRecord>();
   readonly #recentExplosions: Array<{ readonly pos: BlockPos; readonly atMs: number }> = [];
+  readonly #recentManualStructuralPlacements: Array<{
+    readonly dimension: string;
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly atMs: number;
+  }> = [];
   #cachedOwnBlueprints: readonly BlueprintSpec[] = [];
   readonly #blueprintLazyVerifyAt = new Map<string, number>();
   readonly #onRequestBlueprintDesign: ((req: BlueprintDesignRequestInput) => BlueprintDispatchAck) | undefined;
@@ -5207,6 +5440,13 @@ export class CharacterRuntime {
         if (i === 0) firstInspected = inspected;
       }
 
+      const manualBuildGuard = this.#checkManualBuildGuard(
+        steps.map((st) => ({ name: st.name, params: st.params })),
+      );
+      if (manualBuildGuard !== null) {
+        return manualBuildGuard;
+      }
+
       if (queueMode === 'append') {
         const appendedSteps: ActionQueueStep[] = steps.map((st) => ({
           ...st,
@@ -5549,6 +5789,10 @@ export class CharacterRuntime {
       const bpRevGuard = this.#checkBlueprintRevisionGuard(name, params);
       if (bpRevGuard !== null) {
         return bpRevGuard;
+      }
+      const manualBuildGuard = this.#checkManualBuildGuard([{ name, params }]);
+      if (manualBuildGuard !== null) {
+        return manualBuildGuard;
       }
       const dangerGuard = this.#checkBehaviorDangerGuard(
         name,
@@ -9745,7 +9989,7 @@ export class CharacterRuntime {
           `- 可用实时能力（mc_run_behavior / mc_list_behaviors）：${taskNames.join('、')}（以此实时能力清单为准；若与旧记忆或 ability_limits 笔记冲突，以实时能力为准。英文代号仅限工具传参，禁止在聊天中说出）`,
         );
         lines.push(
-          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})/mc_protected_zone({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,allowPlace?,maxDropDown?})；move_direction({direction,steps?,allowPlace?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；equip_item({itemName?,destination?,mode?:"equip"|"unequip"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
+          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})/mc_protected_zone({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks(仅零星≤8格/告示牌/种花苗；建东西一律mc_blueprint+build_blueprint)；goto_position({position|x,y,z,allowDig?,allowPlace?,maxDropDown?})；move_direction({direction,steps?,allowPlace?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；equip_item({itemName?,destination?,mode?:"equip"|"unequip"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
         );
       }
       const activeCustom = availableBehaviors.filter((b) => b.source === 'custom');
@@ -16969,6 +17213,28 @@ export class CharacterRuntime {
                   ? placedWorldBlock.name
                   : itemName;
               this.#recordSelfPlacedBlock(targetPlaced, placedBlockName);
+              const activeBehaviorName = this.#activeBehavior?.name;
+              if (
+                (activeBehaviorName === 'place_blocks' || activeBehaviorName === 'run_sequence') &&
+                !isNonStructuralManualPlaceItem(placedBlockName)
+              ) {
+                const nowMs = this.#now();
+                const dim = this.#currentDimension();
+                this.#pruneRecentManualStructuralPlacements(nowMs);
+                this.#recentManualStructuralPlacements.push({
+                  dimension: dim,
+                  x: targetPlaced.x,
+                  y: targetPlaced.y,
+                  z: targetPlaced.z,
+                  atMs: nowMs,
+                });
+                if (this.#recentManualStructuralPlacements.length > 256) {
+                  this.#recentManualStructuralPlacements.splice(
+                    0,
+                    this.#recentManualStructuralPlacements.length - 256,
+                  );
+                }
+              }
               this.#blueprintCoBuild?.releaseBlockForEntity(this.#currentWorldKey(), this.entityId, targetPlaced);
               this.#cerebellum.blacklist.notifyBlockChanged(this.#currentDimension(), targetPlaced);
               if (placedBlockName !== null && isDoorBlockName(placedBlockName)) {
@@ -25304,6 +25570,77 @@ export class CharacterRuntime {
     };
   }
 
+  #pruneRecentManualStructuralPlacements(nowMs: number): void {
+    const cutoff = nowMs - MANUAL_BUILD_WINDOW_MS;
+    let writeIdx = 0;
+    for (let i = 0; i < this.#recentManualStructuralPlacements.length; i += 1) {
+      const entry = this.#recentManualStructuralPlacements[i]!;
+      if (entry.atMs >= cutoff) {
+        this.#recentManualStructuralPlacements[writeIdx] = entry;
+        writeIdx += 1;
+      }
+    }
+    this.#recentManualStructuralPlacements.length = writeIdx;
+  }
+
+  #checkManualBuildGuard(
+    steps: ReadonlyArray<{ readonly name: string; readonly params?: Readonly<Record<string, ApiJson>> | undefined }>,
+  ): { readonly ok: false; readonly reason: 'blueprint_required'; readonly detail: string } | null {
+    let totalStructural = 0;
+    let samplePos: BlockPos | null = null;
+    for (const step of steps) {
+      const inspected = inspectManualPlaceRequest(step.name, step.params);
+      if (inspected.rejectedPattern !== null) {
+        return {
+          ok: false,
+          reason: 'blueprint_required',
+          detail: `禁止用 place_blocks 手动建造 "${inspected.rejectedPattern}" 结构；所有新建/改建建筑与构筑物（无论大小：房、亭、猫窝、哨屋、桥、围栏圈、步道、船等）必须统一先调用 mc_blueprint({ op: "design"|"revise", ... }) 规划蓝图再用 build_blueprint({ id }) 施工。`,
+        };
+      }
+      totalStructural += inspected.structuralCount;
+      if (samplePos === null && inspected.samplePos !== null) {
+        samplePos = inspected.samplePos;
+      }
+    }
+    if (totalStructural > MAX_MANUAL_STRUCTURAL_BLOCKS_PER_CALL) {
+      return {
+        ok: false,
+        reason: 'blueprint_required',
+        detail: `禁止用 place_blocks 批量或分步手拼建筑（本次合计 ${totalStructural} 块建筑方块，超过上限 ${MAX_MANUAL_STRUCTURAL_BLOCKS_PER_CALL} 块）；所有新建/改建构筑物（无论大小）必须先用 mc_blueprint({ op: "design"|"revise", ... }) 规划蓝图再用 build_blueprint({ id }) 施工。`,
+      };
+    }
+    if (totalStructural > 0) {
+      const nowMs = this.#now();
+      this.#pruneRecentManualStructuralPlacements(nowMs);
+      const botPos = this.#connection.bot?.entity?.position;
+      const refPos: BlockPos | null =
+        samplePos ??
+        (botPos && Number.isFinite(botPos.x) && Number.isFinite(botPos.z)
+          ? { x: Math.floor(botPos.x), y: Math.floor(botPos.y ?? 0), z: Math.floor(botPos.z) }
+          : null);
+      if (refPos !== null) {
+        const dim = this.#currentDimension();
+        let recentNearby = 0;
+        for (const e of this.#recentManualStructuralPlacements) {
+          if (e.dimension !== dim) continue;
+          const dx = e.x - refPos.x;
+          const dz = e.z - refPos.z;
+          if (dx * dx + dz * dz <= MANUAL_BUILD_CLUSTER_RADIUS_SQ) {
+            recentNearby += 1;
+          }
+        }
+        if (recentNearby + totalStructural > MAX_MANUAL_STRUCTURAL_BLOCKS_ROLLING) {
+          return {
+            ok: false,
+            reason: 'blueprint_required',
+            detail: `检测到近期在同一区域（半径 12 格、10 分钟内）已手动放置 ${recentNearby} 块建筑方块，加上本次 ${totalStructural} 块将超过零星修补累计上限 ${MAX_MANUAL_STRUCTURAL_BLOCKS_ROLLING} 块；禁止分回合凑块手拼，请改用 mc_blueprint({ op: "design"|"revise", ... }) 规划蓝图后用 build_blueprint({ id }) 施工。`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   #recordSelfPlacedBlock(pos: BlockPos, blockName: string | null): void {
     this.#supervisor.recordSelfPlacedBlock(pos, blockName);
     this.#blueprintCoBuild?.recordTeamPlacedBlock(this.#currentWorldKey(), pos, blockName, this.entityId);
@@ -25968,7 +26305,7 @@ export class CharacterRuntime {
           `[蓝图规划未能落稿]`,
           `- 蓝图 ID: ${result.id} (${result.reason})`,
           `- 失败详情: ${result.detail}`,
-          `- 下一步: 可根据报错调整选址锚点、地形修整思路或材料要求后，重新调用 mc_blueprint({ op: "${result.mode}", id: "${result.id}", ... })。`,
+          `- 下一步: 可根据报错调整选址锚点、地形修整思路或材料要求后，重新调用 mc_blueprint({ op: "${result.mode}", id: "${result.id}", ... })（蓝图起草失败时请调整参数重试 mc_blueprint，切勿改用 place_blocks 手拼建筑）。`,
         ].join('\n'),
         meta: {
           wakeReason: 'blueprint-ready',

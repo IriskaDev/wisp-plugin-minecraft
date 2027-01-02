@@ -466,7 +466,7 @@ await test('5. place_blocks / interact_block 与 run_sequence 顺序执行+中�
     },
   });
 
-  // 5a. place_blocks wall + explicit blocks (box 预设建筑模板已移除)
+  // 5a. place_blocks 禁 wall/box 模板，仅放行 <=8 块显式零星修补与门
   const pbRejectedBox = await runner.start(
     builtins.get('place_blocks').code,
     { pattern: 'box', origin: { x: 10, y: 64, z: 10 }, size: { x: 3, y: 3, z: 3 }, itemName: 'cobblestone' },
@@ -476,7 +476,7 @@ await test('5. place_blocks / interact_block 与 run_sequence 顺序执行+中�
   assert.equal(pbRejectedBox.output.ok, false);
   assert.equal(pbRejectedBox.output.reason, 'template_removed');
 
-  const pbHandle = runner.start(
+  const pbRejectedWall = await runner.start(
     builtins.get('place_blocks').code,
     {
       pattern: 'wall',
@@ -484,9 +484,21 @@ await test('5. place_blocks / interact_block 与 run_sequence 顺序执行+中�
       direction: 'east',
       length: 3,
       height: 3,
-      doorway: true,
-      doorItem: 'oak_door',
       itemName: 'cobblestone',
+    },
+    makeMockBridge(),
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(pbRejectedWall.output.ok, false);
+  assert.equal(pbRejectedWall.output.reason, 'blueprint_required');
+
+  const pbHandle = runner.start(
+    builtins.get('place_blocks').code,
+    {
+      blocks: [
+        { x: 10, y: 64, z: 10, itemName: 'cobblestone' },
+        { x: 11, y: 64, z: 10, itemName: 'oak_door' },
+      ],
     },
     makeMockBridge(),
     { timeoutMs: 5000 },
@@ -494,7 +506,7 @@ await test('5. place_blocks / interact_block 与 run_sequence 顺序执行+中�
   const pbDone = await pbHandle.done;
   assert.equal(pbDone.output.ok, true);
   assert.ok(placed.some((p) => p.itemName === 'oak_door' && p.x === 11 && p.y === 64 && p.z === 10));
-  assert.equal(placed.length, 8); // 3x3(9) - upper doorway(1) = 8
+  assert.equal(placed.length, 2);
 
   // 5b. interact_block auto-door
   const ibHandle = runner.start(builtins.get('interact_block').code, { desiredState: 'open' }, makeMockBridge(), { timeoutMs: 3000 });
@@ -1736,9 +1748,9 @@ await test('14. localGrid 负坐标映射保留旧结构并输出 xCoords / zCoo
 });
 
 // -------------------------------------------------------------------------
-// 15. place_blocks 建筑原语 (拒收 room/box 模板 + wall/stairs/bridge/pillar + 缺料预检)
+// 15. place_blocks 蓝图优先约束 (拒收 room/box 模板 + 拒收建筑模式与 >8 建筑块 + 保留零星修补/花苗/短距应急)
 // -------------------------------------------------------------------------
-await test('15. place_blocks 建筑原语: 拒收 room/box 建筑模板并保留 stairs/bridge/wall/pillar 辅助施工', async () => {
+await test('15. place_blocks 建筑约束: 拒收模板/建筑模式与超 8 块手拼，保留零星修补、花苗与短距应急', async () => {
   const runner = new WorkerScriptRunner();
   const code = builtins.get('place_blocks').code;
 
@@ -1772,20 +1784,58 @@ await test('15. place_blocks 建筑原语: 拒收 room/box 建筑模板并保留
     assert.equal(placed.length, 0);
   }
 
-  // 15b. 材料不足预检改为显式 opt-in (checkMaterials: true && allowPartial: false)；默认直接尽力施工
-  placed.length = 0;
-  const defaultWallRes = await runner.start(
+  for (const bpPat of ['wall', 'floor', 'roof', 'gazebo', 'pavilion']) {
+    const resBp = await runner.start(
+      code,
+      { pattern: bpPat, origin: { x: 8, y: 64, z: 8 }, itemName: 'birch_planks' },
+      roomBridge([{ name: 'birch_planks', count: 96 }]),
+      { timeoutMs: 3000 },
+    ).done;
+    assert.equal(resBp.output?.ok, false, `${bpPat} 必须引导走蓝图`);
+    assert.equal(resBp.output?.reason, 'blueprint_required');
+    assert.equal(placed.length, 0);
+  }
+
+  // 15a2. 显式 9 块白桦木板拒绝手拼；12 朵花/树苗/火把等非结构物正常放行
+  const ninePlanks = Array.from({ length: 9 }, (_, i) => ({ x: 8 + i, y: 64, z: 8, itemName: 'birch_planks' }));
+  const resNine = await runner.start(
     code,
-    { pattern: 'wall', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 5, height: 3, itemName: 'oak_planks' },
+    { blocks: ninePlanks },
+    roomBridge([{ name: 'birch_planks', count: 32 }]),
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(resNine.output?.ok, false);
+  assert.equal(resNine.output?.reason, 'blueprint_required');
+  assert.equal(placed.length, 0);
+
+  const twelveDecor = [
+    ...Array.from({ length: 4 }, (_, i) => ({ x: 8 + i, y: 64, z: 8, itemName: 'poppy' })),
+    ...Array.from({ length: 4 }, (_, i) => ({ x: 8 + i, y: 64, z: 9, itemName: 'birch_sapling' })),
+    ...Array.from({ length: 4 }, (_, i) => ({ x: 8 + i, y: 64, z: 10, itemName: 'torch' })),
+  ];
+  const resDecor = await runner.start(
+    code,
+    { blocks: twelveDecor },
+    roomBridge([{ name: 'poppy', count: 4 }, { name: 'birch_sapling', count: 4 }, { name: 'torch', count: 4 }]),
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(resDecor.output?.ok, true, `非结构装饰/花苗/火把不应被蓝图上限拦截: ${JSON.stringify(resDecor.output)}`);
+  assert.equal(placed.length, 12);
+
+  // 15b. 材料不足预检改为显式 opt-in (checkMaterials: true && allowPartial: false)；默认直接尽力施工（用 6 格 line）
+  placed.length = 0;
+  const defaultLineRes = await runner.start(
+    code,
+    { pattern: 'line', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 6, itemName: 'oak_planks' },
     roomBridge([{ name: 'oak_planks', count: 4 }]),
     { timeoutMs: 3000 },
   ).done;
-  assert.equal(defaultWallRes.output?.ok, true, '默认不开启 checkMaterials 时允许直接施工');
+  assert.equal(defaultLineRes.output?.ok, true, '默认不开启 checkMaterials 时允许直接施工');
 
   placed.length = 0;
   const lackRes = await runner.start(
     code,
-    { pattern: 'wall', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 5, height: 3, itemName: 'oak_planks', checkMaterials: true, allowPartial: false },
+    { pattern: 'line', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 6, itemName: 'oak_planks', checkMaterials: true, allowPartial: false },
     roomBridge([{ name: 'oak_planks', count: 4 }]),
     { timeoutMs: 3000 },
   ).done;
@@ -1797,13 +1847,13 @@ await test('15. place_blocks 建筑原语: 拒收 room/box 建筑模板并保留
   placed.length = 0;
   const partialRes = await runner.start(
     code,
-    { pattern: 'wall', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 5, height: 3, itemName: 'oak_planks', allowPartial: true },
+    { pattern: 'line', origin: { x: 8, y: 64, z: 8 }, direction: 'east', length: 6, itemName: 'oak_planks', allowPartial: true },
     roomBridge([{ name: 'oak_planks', count: 4 }]),
     { timeoutMs: 4000 },
   ).done;
   assert.equal(partialRes.output?.ok, true);
 
-  // 15c. stairs / bridge / wall(doorway) / pillar
+  // 15c. 应急短距 stairs / bridge / pillar (<=8 格) 保留；超限 bridge (10 格) 拦截走蓝图
   const noInvBridge = {
     sense: { vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }) },
     actions: {
@@ -1828,25 +1878,35 @@ await test('15. place_blocks 建筑原语: 拒收 room/box 建筑模板并保留
   );
 
   placed.length = 0;
-  const bridgeRes = await runner.start(
+  const bigBridgeRes = await runner.start(
     code,
     { pattern: 'bridge', origin: { x: 2, y: 64, z: 0 }, direction: 'east', length: 2, width: 3, railings: true, itemName: 'oak_planks' },
     noInvBridge,
     { timeoutMs: 3000 },
   ).done;
-  assert.equal(bridgeRes.output?.ok, true);
-  assert.equal(placed.length, 2 * 3 + 2 * 2, 'width=3 + railings=true 2 格桥应有 6 块桥面 + 4 块护栏');
+  assert.equal(bigBridgeRes.output?.ok, false);
+  assert.equal(bigBridgeRes.output?.reason, 'blueprint_required');
+  assert.equal(placed.length, 0);
 
   placed.length = 0;
-  const wallRes = await runner.start(
+  const smallBridgeRes = await runner.start(
     code,
-    { pattern: 'wall', origin: { x: 3, y: 64, z: 0 }, direction: 'south', length: 3, height: 3, doorway: true, doorItem: 'birch_door', itemName: 'cobblestone' },
+    { pattern: 'bridge', origin: { x: 2, y: 64, z: 0 }, direction: 'east', length: 4, width: 1, itemName: 'oak_planks' },
     noInvBridge,
     { timeoutMs: 3000 },
   ).done;
-  assert.equal(wallRes.output?.ok, true);
-  assert.equal(placed.length, 3 * 3 - 2 + 1, '带门洞的 3x3 墙应放置 7 墙块 + 1 门');
-  assert.equal(placed[placed.length - 1].itemName, 'birch_door');
+  assert.equal(smallBridgeRes.output?.ok, true);
+  assert.equal(placed.length, 4);
+
+  placed.length = 0;
+  const pillarRes = await runner.start(
+    code,
+    { pattern: 'pillar', origin: { x: 2, y: 64, z: 0 }, height: 4, itemName: 'dirt' },
+    noInvBridge,
+    { timeoutMs: 3000 },
+  ).done;
+  assert.equal(pillarRes.output?.ok, true);
+  assert.equal(placed.length, 4);
 
   // 15d. 清草重试 + skipExisting 幂等跳过
   const dugGrass = [];
@@ -13657,6 +13717,203 @@ await test('66. dig_blocks stairs_up 凿穿地表露天时立即停步（reached
   ).done;
   assert.equal(pzRes.output?.ok, false, `stairs_up 遇 protected_zone 必须失败中止: ${JSON.stringify(pzRes.output)}`);
   assert.equal(pzRes.output?.reason, 'protected_zone');
+});
+
+// -------------------------------------------------------------------------
+// 67. 蓝图优先防分批手拼 + 砍树保护自放/同伴手搭木柱（凉亭柱回归）
+// -------------------------------------------------------------------------
+await test('67. CharacterRuntime 防 queue/多回合分批手拼建筑 + scanNaturalTree/mine_visible_block 保护自放木柱与同伴建筑', async () => {
+  // 67a. CharacterRuntime 防 queue 拆分与跨回合凑块手拼（允许 12 棵树苗）
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-bp-guard-'));
+  let nowMs = 1_798_900_000_000;
+  const blocks = new Map();
+  for (let x = -8; x <= 8; x += 1) {
+    for (let z = -8; z <= 8; z += 1) {
+      blocks.set(`${x},63,${z}`, makeBlock('grass_block', x, 63, z));
+    }
+  }
+  const fakeBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks,
+    items: [
+      { name: 'birch_planks', count: 64 },
+      { name: 'birch_sapling', count: 16 },
+    ],
+    timeOfDay: 2000,
+  });
+  Object.defineProperty(fakeBot, 'heldItem', {
+    get: () => fakeBot._state.held,
+    configurable: true,
+  });
+  if (typeof fakeBot.setControlState !== 'function') fakeBot.setControlState = () => {};
+  if (typeof fakeBot.clearControlStates !== 'function') fakeBot.clearControlStates = () => {};
+
+  const conn = new McConnection(
+    { host: '127.0.0.1', port: 25565, username: 'bp_guard_bot', offlineMode: true, viewDistance: 32 },
+    async () => fakeBot,
+  );
+  await conn.connect();
+  const runner = new WorkerScriptRunner();
+  const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+  const rt = new CharacterRuntime({
+    entityId: 'ent-bp-guard',
+    username: 'bp_guard_bot',
+    connection: conn,
+    haltBarrier: new PerEntityHaltBarrier('ent-bp-guard'),
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore: store,
+    defaultViewDistance: 32,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 5000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => nowMs,
+    onObservation: () => {},
+  });
+
+  const makePlanks = (startX, count, z = 2) =>
+    Array.from({ length: count }, (_, i) => ({ x: startX + i, y: 64, z, itemName: 'birch_planks' }));
+  try {
+    // 1) queue 分拆 5 + 5 = 10 > 8 -> 立即拦截 blueprint_required
+    const qRes = await rt.runBehaviorQueue({
+      steps: [
+        { name: 'place_blocks', params: { blocks: makePlanks(-2, 5, 2) } },
+        { name: 'place_blocks', params: { blocks: makePlanks(-2, 5, 3) } },
+      ],
+    });
+    assert.equal(qRes.ok, false);
+    assert.equal(qRes.reason, 'blueprint_required');
+
+    // 2) run_sequence 嵌套 5 + 4 = 9 > 8 -> 立即拦截 blueprint_required
+    const seqRes = await rt.runBehavior('run_sequence', {
+      steps: [
+        { action: 'place_blocks', params: { blocks: makePlanks(-2, 5, 2) } },
+        { action: 'place_blocks', params: { blocks: makePlanks(-2, 4, 3) } },
+      ],
+    });
+    assert.equal(seqRes.ok, false);
+    assert.equal(seqRes.reason, 'blueprint_required');
+
+    // 3) 跨回合累计凑块：先放 6 块、再放 6 块（累计 12 <= 12 通过），第 3 次再放 2 块（14 > 12 拦截）
+    const waitIdle = async () => {
+      for (let i = 0; i < 60 && rt.getStatus().activeBehavior; i += 1) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+    };
+    const batch1 = [
+      { x: -1, y: 64, z: 2, itemName: 'birch_planks' },
+      { x: 0, y: 64, z: 2, itemName: 'birch_planks' },
+      { x: 1, y: 64, z: 2, itemName: 'birch_planks' },
+      { x: 2, y: 64, z: 2, itemName: 'birch_planks' },
+      { x: -1, y: 64, z: -2, itemName: 'birch_planks' },
+      { x: 0, y: 64, z: -2, itemName: 'birch_planks' },
+    ];
+    const batch2 = [
+      { x: 1, y: 64, z: -2, itemName: 'birch_planks' },
+      { x: 2, y: 64, z: -2, itemName: 'birch_planks' },
+      { x: 2, y: 64, z: -1, itemName: 'birch_planks' },
+      { x: 2, y: 64, z: 0, itemName: 'birch_planks' },
+      { x: 2, y: 64, z: 1, itemName: 'birch_planks' },
+      { x: -2, y: 64, z: 0, itemName: 'birch_planks' },
+    ];
+    const batch3 = [
+      { x: -2, y: 64, z: 1, itemName: 'birch_planks' },
+      { x: -2, y: 64, z: -1, itemName: 'birch_planks' },
+    ];
+    const r1 = await rt.runBehavior('place_blocks', { blocks: batch1 });
+    assert.equal(r1.ok, true, `首次 6 块零星修补应放行: ${JSON.stringify(r1)}`);
+    await waitIdle();
+    nowMs += 5000;
+    const r2 = await rt.runBehavior('place_blocks', { blocks: batch2 });
+    assert.equal(r2.ok, true, `二次 6 块（累计 12）应放行: ${JSON.stringify(r2)}`);
+    await waitIdle();
+    assert.equal(fakeBot._calls.place.length, 12, `前两批应实际放满 12 块，实际=${fakeBot._calls.place.length}`);
+    nowMs += 5000;
+    const r3 = await rt.runBehavior('place_blocks', { blocks: batch3 });
+    assert.equal(r3.ok, false, `同区域 10 分钟内累计超 12 块必须拦截: ${JSON.stringify(r3)}`);
+    assert.equal(r3.reason, 'blueprint_required');
+
+    // 4) 非结构物（12 棵白桦树苗）不受蓝图上限拦截
+    const saplings = Array.from({ length: 12 }, (_, i) => ({ x: -4 + (i % 4), y: 64, z: -2 - Math.floor(i / 4), itemName: 'birch_sapling' }));
+    const rSap = await rt.runBehavior('place_blocks', { blocks: saplings });
+    assert.equal(rSap.ok, true, `批量种树苗不应被蓝图上限拦截: ${JSON.stringify(rSap)}`);
+    await waitIdle();
+  } finally {
+    await rt.dispose();
+    await conn.disconnect();
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 67b. 复现凉亭柱案发场景：
+  //   - 自放/同伴放的 birch_log 柱子踩在 grass_block 上 -> 必须拒为 player_building_protected
+  //   - 即使原木本身未被标记自放，但邻接自放/同伴放的 birch_planks/oak_fence/birch_stairs -> 必须拒为 player_building_protected
+  //   - 真野生白桦树仅旁有自放 scaffolding -> 仍识别为自然树
+  const gBlocks = new Map();
+  for (let x = -12; x <= 12; x += 1) {
+    for (let z = -12; z <= 12; z += 1) {
+      gBlocks.set(`${x},63,${z}`, makeBlock('grass_block', x, 63, z));
+    }
+  }
+  // 柱子 A：踩草方块且自身被标记 selfPlaced
+  for (let y = 64; y <= 67; y += 1) gBlocks.set(`2,${y},2`, makeBlock('birch_log', 2, y, 2));
+  // 柱子 B：踩草方块、自身未标记 selfPlaced，但紧邻同伴自放的白桦木板与橡木栅栏
+  for (let y = 64; y <= 67; y += 1) gBlocks.set(`6,${y},2`, makeBlock('birch_log', 6, y, 2));
+  gBlocks.set('5,64,2', makeBlock('birch_planks', 5, 64, 2));
+  gBlocks.set('5,65,2', makeBlock('oak_fence', 5, 65, 2));
+  // 真野生树 C：紧邻自放 scaffolding，应仍允许砍
+  for (let y = 64; y <= 68; y += 1) gBlocks.set(`-6,${y},2`, makeBlock('birch_log', -6, y, 2));
+  gBlocks.set('-6,69,2', makeBlock('birch_leaves', -6, 69, 2));
+  gBlocks.set('-5,64,2', makeBlock('scaffolding', -5, 64, 2));
+
+  const selfPlacedKeys = new Set(['2,64,2', '2,65,2', '2,66,2', '2,67,2', '5,64,2', '5,65,2', '-5,64,2']);
+  const supMock = {
+    isSelfPlacedBlock: (p) => selfPlacedKeys.has(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`),
+    isOwnBlueprintStructureBlock: () => false,
+  };
+  const gBot = makeFakeBot({ position: { x: 0.5, y: 64, z: 0.5 }, blocks: gBlocks });
+  const scanA = scanNaturalTreeCluster(gBot, supMock, { position: { x: 2, y: 64, z: 2 } });
+  assert.equal(scanA.found, false);
+  assert.equal(scanA.rejectedReason, 'player_building_protected');
+  const scanB = scanNaturalTreeCluster(gBot, supMock, { position: { x: 6, y: 64, z: 2 } });
+  assert.equal(scanB.found, false);
+  assert.equal(scanB.rejectedReason, 'player_building_protected');
+  const scanC = scanNaturalTreeCluster(gBot, supMock, { position: { x: -6, y: 64, z: 2 } });
+  assert.equal(scanC.found, true);
+  assert.equal(scanC.isNatural, true);
+
+  // 67c. mine_visible_block 砍原木遇到 not_natural_ground（例如踩在木板上的柱子）也绝不降级硬挖
+  const mvDug = [];
+  const mvRes = await runner.start(
+    builtins.get('mine_visible_block').code,
+    { blockName: 'birch_log', count: 12, maxDistance: 16, allowRoam: false, pickUpDrops: false },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: { x: 0.5, y: 64, z: 0.5 } }),
+        scanNaturalTree: async ({ position }) =>
+          position
+            ? { found: false, isNatural: false, rejectedReason: 'not_natural_ground', basePositions: [], logs: [], trunkWidth: 1, minY: 0, maxY: 0, height: 0 }
+            : { found: false, isNatural: false, rejectedReason: 'no_natural_tree_found', basePositions: [], logs: [], trunkWidth: 1, minY: 0, maxY: 0, height: 0 },
+        findBlock: async ({ excludePositions = [] }) => {
+          const ex = new Set(excludePositions.map((p) => `${p.x},${p.y},${p.z}`));
+          if (ex.has('3,65,0')) return { found: false };
+          return { found: true, name: 'birch_log', position: { x: 3, y: 65, z: 0 }, distance: 3 };
+        },
+      },
+      actions: {
+        moveNear: async () => ({ ok: true, outcome: 'success' }),
+        lookAt: async () => ({ ok: true }),
+        dig: async (args) => { mvDug.push(args); return { ok: true, outcome: 'success' }; },
+        stopMove: async () => ({ ok: true }),
+      },
+    },
+    { timeoutMs: 4000 },
+  ).done;
+  assert.equal(mvRes.output?.ok, false);
+  assert.equal(mvRes.output?.reason, 'not_natural_ground');
+  assert.equal(mvDug.length, 0, 'not_natural_ground 原木严禁被 mine_visible_block 降级硬挖');
 });
 
 // -------------------------------------------------------------------------

@@ -928,11 +928,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
   },
   place_blocks: {
     name: 'place_blocks',
-    description: '方块放置、垫脚、搭桥、筑墙/地面/屋顶与局部修补工具：支持 blocks/positions 坐标列表及 wall/floor/roof/pillar/stairs/bridge/line 辅助原语（复杂成套房屋也可配合 mc_blueprint(op="design") + build_blueprint）。',
+    description: '零星方块放置与局部修补工具：仅限单格/零星修补（单次 ≤8 块建筑方块）、放告示牌/床/箱/炉/台等功能方块、种花种苗、插火把/灯笼，或应急短距 pillar/stairs/bridge/line（≤8 格）。严禁用于手拼建筑——所有新建或改建建筑/构筑物（无论大小：房、亭、猫窝、哨屋、桥、围栏圈、步道、船等）必须统一先调用 mc_blueprint(op="design"|"revise") 规划蓝图再用 build_blueprint 施工。',
     params: {
       blocks: { type: 'array', description: '方块列表 [{x,y,z,itemName?,half?,facing?,axis?,face?,supportSide?}] 或 {dx,dy,dz}；支持单格精确放置上半块/下半块(half:"top"|"bottom")、朝向与依附面；兼容 blocks="dirt"+positions' },
       positions: { type: 'array', description: '坐标列表（blocks 别名）' },
-      pattern: { type: 'string', default: '', description: '辅助原语: wall/floor/roof/pillar/stairs/bridge/line' },
+      pattern: { type: 'string', default: '', description: '仅限应急短距原语: pillar/stairs/bridge/line（总数 ≤8 格）；wall/floor/roof 及一切建筑/围栏/步道请改用 mc_blueprint + build_blueprint' },
       origin: { type: 'object', description: '起点 {x,y,z}（留空默认以脚下为中心）' },
       size: { type: 'object', description: '尺寸 {x,y,z}；兼容 dx/dy/dz/width/height/depth' },
       itemName: { type: 'string', default: '', description: '方块 ID' },

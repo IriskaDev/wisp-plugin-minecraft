@@ -1083,6 +1083,13 @@ function evaluateCandidateTreeCluster(
     : null;
 
   // Validate every log against ProtectedZones, own blueprint structures, BuildingProtectionClassifier, checkDigAllowed, and 26-neighbor cabin checks.
+  if (
+    clusterLogs.every((entry) =>
+      isSelfPlaced({ x: entry.x, y: entry.y, z: entry.z }, logName),
+    )
+  ) {
+    return makeEmptyTreeResult('player_building_protected');
+  }
   const sideUtilityAnchorKeys = new Set<string>();
   for (const entry of clusterLogs) {
     const logPos: BlockPos = { x: entry.x, y: entry.y, z: entry.z };
@@ -1151,8 +1158,8 @@ function evaluateCandidateTreeCluster(
           const nBlock = bot.blockAt(nPos);
           if (!nBlock) continue;
           const nName = normalizeMcBlockName(nBlock.name);
-          if (isSelfPlaced(nPos, nName)) continue;
           if (!isCabinProtectionBlock(classifier, nName)) continue;
+          if (nName === 'scaffolding' && isSelfPlaced(nPos, nName)) continue;
 
           if (SIDE_UTILITY_ANCHOR_NAMES.has(nName)) {
             if (dx === 0 && dz === 0 && (dy === 1 || dy === -1)) {
@@ -1212,7 +1219,7 @@ function evaluateCandidateTreeCluster(
         if (isNaturalTreeLogName(traceName)) {
           continue;
         }
-        if (isCabinProtectionBlock(classifier, traceName) && !isSelfPlaced(tracePos, traceName)) {
+        if (isCabinProtectionBlock(classifier, traceName)) {
           return makeEmptyTreeResult('player_building_protected');
         }
         break;
@@ -1222,7 +1229,7 @@ function evaluateCandidateTreeCluster(
         continue;
       }
     }
-    if (isCabinProtectionBlock(classifier, belowName) && !isSelfPlaced(belowPos, belowName)) {
+    if (isCabinProtectionBlock(classifier, belowName)) {
       return makeEmptyTreeResult('player_building_protected');
     }
     if (
@@ -1264,7 +1271,7 @@ function evaluateCandidateTreeCluster(
           hasPartiallyFelledAirGap = true;
           break;
         }
-        if (isCabinProtectionBlock(classifier, traceName) && !isSelfPlaced(tracePos, traceName)) {
+        if (isCabinProtectionBlock(classifier, traceName)) {
           return makeEmptyTreeResult('player_building_protected');
         }
         if (

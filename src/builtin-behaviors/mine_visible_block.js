@@ -755,18 +755,18 @@ export async function run(api, params) {
 
     const foundNameLower = String(found.name ?? '').trim().toLowerCase();
     const foundIsNaturalLog = !foundNameLower.startsWith('stripped_') && /_(log|stem)$/.test(foundNameLower);
-    if (finishTree && requestedCount >= 2 && isLogTarget && foundIsNaturalLog && typeof api.sense?.scanNaturalTree === 'function') {
+    if (isLogTarget && foundIsNaturalLog && typeof api.sense?.scanNaturalTree === 'function') {
       const logTree = await api.sense.scanNaturalTree({ position: found.position, maxDy: 14 });
       if (api.aborted) return abortOut(found);
-      if (logTree?.found && logTree.isNatural && Array.isArray(logTree.logs) && logTree.logs.length > 0) {
-        await fellScannedTree(logTree, socialCtx);
-        roamState.hops = 0; sawPlayerMiningYield = false; miningYieldSkips = 0;
-        continue;
-      }
-      if (logTree?.rejectedReason === 'player_building_protected') {
-        lastFailureReason = 'player_building_protected';
+      if (logTree?.rejectedReason === 'player_building_protected' || logTree?.rejectedReason === 'not_natural_ground') {
+        lastFailureReason = logTree.rejectedReason;
         lastFailedBlock = found;
         if (foundKey) permanentExcludes.set(foundKey, found.position);
+        continue;
+      }
+      if (finishTree && requestedCount >= 2 && logTree?.found && logTree.isNatural && Array.isArray(logTree.logs) && logTree.logs.length > 0) {
+        await fellScannedTree(logTree, socialCtx);
+        roamState.hops = 0; sawPlayerMiningYield = false; miningYieldSkips = 0;
         continue;
       }
     }
