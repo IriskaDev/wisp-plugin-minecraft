@@ -1529,6 +1529,210 @@ export function parseFaceVector(rawFace: unknown, rawFaceVec: unknown): BlockPos
   return null;
 }
 
+const WATER_POUR_BUCKETS: ReadonlySet<string> = new Set([
+  'water_bucket',
+  'cod_bucket',
+  'salmon_bucket',
+  'pufferfish_bucket',
+  'tropical_fish_bucket',
+  'axolotl_bucket',
+  'tadpole_bucket',
+]);
+
+function readBlockBoolProp(block: McBlockView | null | undefined, key: string): boolean {
+  if (!block || typeof block !== 'object') return false;
+  const props = readBlockProperties(block);
+  if (props !== null && key in props) {
+    const v = props[key];
+    return v === true || v === 'true';
+  }
+  const rec = block as unknown as Record<string, unknown>;
+  const raw =
+    (typeof rec['getProperties'] === 'function'
+      ? (rec['getProperties'] as () => unknown)()
+      : null) ??
+    rec['properties'] ??
+    rec['_properties'];
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const v = (raw as Record<string, unknown>)[key];
+    return v === true || v === 'true';
+  }
+  return false;
+}
+
+function isBucketRayObstructingBlock(blk: McBlockView): boolean {
+  const name = normalizeName(blk.name);
+  if (
+    name === '' ||
+    isAirBlockName(name) ||
+    name === 'water' ||
+    name === 'flowing_water' ||
+    name === 'lava' ||
+    name === 'flowing_lava'
+  ) {
+    return false;
+  }
+  if (
+    (name.endsWith('_door') || name.endsWith('_fence_gate') || name.endsWith('_trapdoor')) &&
+    readBlockBoolProp(blk, 'open')
+  ) {
+    return false;
+  }
+  if (blk.boundingBox === 'block') return true;
+  return (
+    name.includes('glass') ||
+    name === 'iron_bars' ||
+    name.endsWith('_fence') ||
+    name.endsWith('_wall') ||
+    name.endsWith('_door') ||
+    name.endsWith('_trapdoor') ||
+    name.endsWith('_fence_gate')
+  );
+}
+
+type BucketRayResult =
+  | { readonly blocked: false }
+  | { readonly blocked: true; readonly blockerPos: BlockPos; readonly blockerBlock: string };
+
+function traceBucketRayObstruction(
+  bot: McBotLike,
+  eyePos: BlockPos,
+  aimPos: BlockPos,
+  targetPos: BlockPos,
+): BucketRayResult {
+  const dx = aimPos.x - eyePos.x;
+  const dy = aimPos.y - eyePos.y;
+  const dz = aimPos.z - eyePos.z;
+  const len = Math.hypot(dx, dy, dz);
+  if (len <= 0.02) return { blocked: false };
+
+  const dirX = dx / len;
+  const dirY = dy / len;
+  const dirZ = dz / len;
+  const maxT = Math.max(0, len - 0.02);
+
+  let vx = Math.floor(eyePos.x);
+  let vy = Math.floor(eyePos.y);
+  let vz = Math.floor(eyePos.z);
+
+  const stepX = dirX > 0 ? 1 : dirX < 0 ? -1 : 0;
+  const stepY = dirY > 0 ? 1 : dirY < 0 ? -1 : 0;
+  const stepZ = dirZ > 0 ? 1 : dirZ < 0 ? -1 : 0;
+
+  const tDeltaX = stepX !== 0 ? Math.abs(1 / dirX) : Number.POSITIVE_INFINITY;
+  const tDeltaY = stepY !== 0 ? Math.abs(1 / dirY) : Number.POSITIVE_INFINITY;
+  const tDeltaZ = stepZ !== 0 ? Math.abs(1 / dirZ) : Number.POSITIVE_INFINITY;
+
+  let tMaxX =
+    stepX > 0
+      ? (vx + 1 - eyePos.x) * tDeltaX
+      : stepX < 0
+        ? (eyePos.x - vx) * tDeltaX
+        : Number.POSITIVE_INFINITY;
+  let tMaxY =
+    stepY > 0
+      ? (vy + 1 - eyePos.y) * tDeltaY
+      : stepY < 0
+        ? (eyePos.y - vy) * tDeltaY
+        : Number.POSITIVE_INFINITY;
+  let tMaxZ =
+    stepZ > 0
+      ? (vz + 1 - eyePos.z) * tDeltaZ
+      : stepZ < 0
+        ? (eyePos.z - vz) * tDeltaZ
+        : Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < 32; i += 1) {
+    let tNext: number;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      tNext = tMaxX;
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      tNext = tMaxY;
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      tNext = tMaxZ;
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+    if (tNext > maxT) break;
+    if (vx === targetPos.x && vy === targetPos.y && vz === targetPos.z) {
+      return { blocked: false };
+    }
+    const blk = bot.blockAt(toVec3(bot, { x: vx, y: vy, z: vz }));
+    if (blk !== null && isBucketRayObstructingBlock(blk)) {
+      return {
+        blocked: true,
+        blockerPos: { x: vx, y: vy, z: vz },
+        blockerBlock: normalizeName(blk.name),
+      };
+    }
+  }
+  return { blocked: false };
+}
+
+function resolveClearBucketAim(
+  bot: McBotLike,
+  eyePos: BlockPos,
+  pos: BlockPos,
+  faceVec: BlockPos,
+  usedItem: string,
+  isLiquidTarget: boolean,
+):
+  | { readonly ok: true; readonly aim: BlockPos }
+  | { readonly ok: false; readonly blockerPos: BlockPos; readonly blockerBlock: string } {
+  const candidates: BlockPos[] = [];
+  if (usedItem === 'bucket' && isLiquidTarget) {
+    candidates.push(
+      { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 },
+      { x: pos.x + 0.5, y: pos.y + 0.82, z: pos.z + 0.5 },
+    );
+  } else {
+    const base: BlockPos = {
+      x: pos.x + 0.5 + faceVec.x * 0.5,
+      y: pos.y + 0.5 + faceVec.y * 0.5,
+      z: pos.z + 0.5 + faceVec.z * 0.5,
+    };
+    candidates.push(base);
+    if (faceVec.y === 0) {
+      candidates.push({ x: base.x, y: pos.y + 0.82, z: base.z });
+      const tx = faceVec.z !== 0 ? 0.25 : 0;
+      const tz = faceVec.x !== 0 ? 0.25 : 0;
+      candidates.push(
+        { x: base.x + tx, y: pos.y + 0.82, z: base.z + tz },
+        { x: base.x - tx, y: pos.y + 0.82, z: base.z - tz },
+        { x: base.x + tx, y: pos.y + 0.5, z: base.z + tz },
+        { x: base.x - tx, y: pos.y + 0.5, z: base.z - tz },
+      );
+    } else {
+      const fy = pos.y + (faceVec.y > 0 ? 1 : 0);
+      for (const ox of [-0.28, 0.28]) {
+        for (const oz of [-0.28, 0.28]) {
+          candidates.push({ x: pos.x + 0.5 + ox, y: fy, z: pos.z + 0.5 + oz });
+        }
+      }
+    }
+  }
+
+  let primaryBlock: { readonly blockerPos: BlockPos; readonly blockerBlock: string } | null = null;
+  for (const aim of candidates) {
+    const check = traceBucketRayObstruction(bot, eyePos, aim, pos);
+    if (!check.blocked) {
+      return { ok: true, aim };
+    }
+    if (primaryBlock === null) {
+      primaryBlock = { blockerPos: check.blockerPos, blockerBlock: check.blockerBlock };
+    }
+  }
+  return {
+    ok: false,
+    blockerPos: primaryBlock!.blockerPos,
+    blockerBlock: primaryBlock!.blockerBlock,
+  };
+}
+
 /**
  * 持指定物品右键作用于目标方块（锄地、播种、树苗、骨粉、水桶倒/收水等），
  * 硬拦截纵火/爆炸物品并严格校验手长、区块加载与存活中断信号。
@@ -1601,29 +1805,6 @@ export function useItemOnBlock(
       });
     }
 
-    if (typeof bot.lookAt === 'function') {
-      const aim: BlockPos =
-        usedItem === 'bucket' && isLiquidTarget
-          ? {
-              x: pos.x + 0.5,
-              y: pos.y + 0.5,
-              z: pos.z + 0.5,
-            }
-          : {
-              x: pos.x + 0.5 + faceVec.x * 0.5,
-              y: pos.y + 0.5 + faceVec.y * 0.5,
-              z: pos.z + 0.5 + faceVec.z * 0.5,
-            };
-      // 放置方向性方块（木门/楼梯/熔炉等）前必须等待旋转包真正发给服务端（force=false）
-      const lookRes = await lookAtWithTimeoutGuard(bot, new Vec3(aim.x, aim.y, aim.z), ctx, 1_000, { force: false });
-      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
-    }
-
-    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 4_000) : 4_000;
-    const heldCountBefore =
-      typeof bot.heldItem?.count === 'number' && Number.isFinite(bot.heldItem.count)
-        ? bot.heldItem.count
-        : 1;
     const isCauldronTarget =
       beforeBlock === 'cauldron' ||
       beforeBlock === 'water_cauldron' ||
@@ -1636,6 +1817,46 @@ export function useItemOnBlock(
       !isCauldronTarget &&
       (usedItem === 'bucket' ||
         (usedItem.endsWith('_bucket') && usedItem !== 'milk_bucket'));
+
+    let bucketAim: BlockPos | null = null;
+    if (isBucket && typeof bot.activateItem === 'function' && selfPos !== undefined) {
+      const eyePos: BlockPos = { x: selfPos.x, y: selfPos.y + 1.62, z: selfPos.z };
+      const aimCheck = resolveClearBucketAim(bot, eyePos, pos, faceVec, usedItem, isLiquidTarget);
+      if (!aimCheck.ok) {
+        return failure('bucket_line_of_sight_blocked', {
+          position: jsonPos(pos),
+          faceVector: jsonPos(faceVec),
+          blockerPosition: jsonPos(aimCheck.blockerPos),
+          blockerBlock: aimCheck.blockerBlock,
+        });
+      }
+      bucketAim = aimCheck.aim;
+    }
+
+    if (typeof bot.lookAt === 'function') {
+      const aim: BlockPos =
+        bucketAim ??
+        (usedItem === 'bucket' && isLiquidTarget
+          ? {
+              x: pos.x + 0.5,
+              y: pos.y + 0.5,
+              z: pos.z + 0.5,
+            }
+          : {
+              x: pos.x + 0.5 + faceVec.x * 0.5,
+              y: pos.y + 0.5 + faceVec.y * 0.5,
+              z: pos.z + 0.5 + faceVec.z * 0.5,
+            });
+      // 放置方向性方块（木门/楼梯/熔炉等）前必须等待旋转包真正发给服务端（force=false）
+      const lookRes = await lookAtWithTimeoutGuard(bot, new Vec3(aim.x, aim.y, aim.z), ctx, 1_000, { force: false });
+      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+    }
+
+    const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 4_000) : 4_000;
+    const heldCountBefore =
+      typeof bot.heldItem?.count === 'number' && Number.isFinite(bot.heldItem.count)
+        ? bot.heldItem.count
+        : 1;
     const isInPlaceTool =
       usedItem.endsWith('_hoe') ||
       usedItem === 'bone_meal' ||
@@ -1742,6 +1963,32 @@ export function useItemOnBlock(
         beforeBlock,
         heldAfter,
       });
+    }
+
+    if (isBucket && usedItem !== 'bucket') {
+      const isWaterPour = WATER_POUR_BUCKETS.has(usedItem);
+      const isLavaPour = usedItem === 'lava_bucket';
+      const isSnowPour = usedItem === 'powder_snow_bucket';
+      if (isWaterPour || isLavaPour || isSnowPour) {
+        const pourSucceeded = isWaterPour
+          ? aboveAfterBlock === 'water' ||
+            aboveAfterBlock === 'flowing_water' ||
+            readBlockBoolProp(aboveRaw, 'waterlogged') ||
+            readBlockBoolProp(afterRaw, 'waterlogged')
+          : isLavaPour
+            ? aboveAfterBlock === 'lava' || aboveAfterBlock === 'flowing_lava'
+            : aboveAfterBlock === 'powder_snow';
+        if (!pourSucceeded) {
+          return failure('bucket_pour_failed', {
+            position: jsonPos(pos),
+            destPosition: jsonPos(destPos),
+            usedItem,
+            aboveAfterBlock,
+            heldAfter,
+            bucketEmptied: heldAfter === 'bucket',
+          });
+        }
+      }
     }
 
     return success({

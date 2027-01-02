@@ -1269,6 +1269,8 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   target_out_of_reach: '目标距离太远，手够不到',
   not_water_source: '目标格是流动水不是静态水源，木桶只能盛起静止水源',
   bucket_fill_failed: '用木桶盛水没能成功装满，需贴近静态水源重试',
+  bucket_line_of_sight_blocked: '倒水或舀水视线被墙体或窗户挡住了，需先走到无遮挡的一侧再操作',
+  bucket_pour_failed: '倒出的液体没落进目标格，需走近无遮挡位置确认后再试',
   target_block_is_air: '目标位置已经是空气了',
   block_not_loaded: '目标位置的区块尚未加载完整',
   block_unloaded: '目标位置的区块尚未加载完整',

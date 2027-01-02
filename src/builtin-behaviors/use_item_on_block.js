@@ -127,11 +127,54 @@ export async function run(api, params) {
       continue;
     }
 
-    const res = await api.actions.useItemOnBlock({
+    let res = await api.actions.useItemOnBlock({
       position: pos,
       face,
       ...(itemName ? { itemName } : {}),
     });
+    if (
+      !api.aborted &&
+      !isOk(res) &&
+      res?.reason === 'bucket_line_of_sight_blocked' &&
+      typeof api.actions.moveNear === 'function'
+    ) {
+      let movedForLos = false;
+      if (typeof api.sense.findSafeSpot === 'function') {
+        let spot = null;
+        try {
+          spot = await api.sense.findSafeSpot({
+            around: { x: pos.x, y: pos.y + 1, z: pos.z },
+            minRadius: 1.0,
+            maxRadius: 2.6,
+            maxYDelta: 2,
+            avoidSelfRadius: 0,
+            requireAirFeet: true,
+            requireLineOfSight: true,
+          });
+        } catch {
+          spot = null;
+        }
+        if (spot?.found && spot.position) {
+          await api.actions.moveNear({ position: spot.position, distance: 0.7, timeoutMs: 6000 });
+          movedForLos = true;
+        }
+      }
+      if (!movedForLos && !api.aborted) {
+        await api.actions.moveNear({
+          position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 },
+          distance: 1.3,
+          requireLineOfSight: true,
+          timeoutMs: 6000,
+        });
+      }
+      if (!api.aborted) {
+        res = await api.actions.useItemOnBlock({
+          position: pos,
+          face,
+          ...(itemName ? { itemName } : {}),
+        });
+      }
+    }
     if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
     if (isOk(res)) {
       results.push({ position: pos, usedItem: res?.usedItem || itemName || null, beforeBlock: res?.beforeBlock ?? null, afterBlock: res?.afterBlock ?? null, aboveAfterBlock: res?.aboveAfterBlock ?? null });

@@ -5238,20 +5238,25 @@ await test('31. 农田基建蓝图：5x5含围栏火把开垦、贴天然河岸�
       const gy = Math.floor(goal.y);
       const gz = Math.floor(goal.z);
       for (const ty of [64, gy, gy - 1, gy + 1]) {
+        const offsets = [];
         for (let dx = -2; dx <= 2; dx += 1) {
           for (let dz = -2; dz <= 2; dz += 1) {
-            const cx = gx + dx;
-            const cz = gz + dz;
-            if (cx === gx && ty === gy && cz === gz) continue;
-            const ground = blocks.get(`${cx},${ty - 1},${cz}`)?.name ?? 'air';
-            const feet = blocks.get(`${cx},${ty},${cz}`)?.name ?? 'air';
-            const head = blocks.get(`${cx},${ty + 1},${cz}`)?.name ?? 'air';
-            if (ground !== 'air' && ground !== 'water' && !ground.endsWith('_fence') && feet === 'air' && head === 'air') {
-              fakeBot._state.x = cx + 0.5;
-              fakeBot._state.y = ty;
-              fakeBot._state.z = cz + 0.5;
-              return;
-            }
+            if (dx === 0 && dz === 0 && ty === gy) continue;
+            offsets.push([dx, dz]);
+          }
+        }
+        offsets.sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
+        for (const [dx, dz] of offsets) {
+          const cx = gx + dx;
+          const cz = gz + dz;
+          const ground = blocks.get(`${cx},${ty - 1},${cz}`)?.name ?? 'air';
+          const feet = blocks.get(`${cx},${ty},${cz}`)?.name ?? 'air';
+          const head = blocks.get(`${cx},${ty + 1},${cz}`)?.name ?? 'air';
+          if (ground !== 'air' && ground !== 'water' && !ground.endsWith('_fence') && feet === 'air' && head === 'air') {
+            fakeBot._state.x = cx + 0.5;
+            fakeBot._state.y = ty;
+            fakeBot._state.z = cz + 0.5;
+            return;
           }
         }
       }
@@ -7486,7 +7491,11 @@ await test('40. 统一 ignoreDanger 总闸门：全量作死与他人归属物�
   fakeBot.equip = async (item) => {
     fakeBot._state.held = item;
   };
-  fakeBot.activateItem = () => {};
+  fakeBot.activateItem = () => {
+    if (fakeBot.heldItem?.name === 'water_bucket') {
+      blocks.set('-4,64,1', makeBlock('water', -4, 64, 1, { boundingBox: 'empty' }));
+    }
+  };
   fakeBot.deactivateItem = () => {};
   fakeBot.updateSign = async (blk, text, back = false) => {
     signWrites.push({ pos: blk.position, text, back });
@@ -7765,7 +7774,17 @@ export async function run(api, p) {
 
     // 3b) 扁平坐标箱/炉 + faceVector 入侵保护区 + bow_pig 带 ignoreDanger: true 放行；bow 超半径 & 非告示牌石头不误提示 ignoreDanger
     for (const op of ['other_chest_flat', 'other_furnace_flat', 'water_face_vec_zone', 'bow_pig']) {
+      if (op === 'water_face_vec_zone') {
+        fakeBot._state.x = -3.5;
+        fakeBot._state.y = 65;
+        fakeBot._state.z = 2.5;
+      }
       const r = await runToolWait(mcRunBehavior, { name: 'danger_forge_probe', params: { op }, ignoreDanger: true });
+      if (op === 'water_face_vec_zone') {
+        fakeBot._state.x = 0.5;
+        fakeBot._state.y = 64;
+        fakeBot._state.z = 0.5;
+      }
       assert.equal(r.outcome.output?.ok, true, `${op} 在 ignoreDanger: true 下应放行成功: ${JSON.stringify(r.outcome)}`);
     }
     const bowFar = await runToolWait(mcRunBehavior, { name: 'danger_forge_probe', params: { op: 'bow_far_zombie' }, ignoreDanger: true });
@@ -14909,6 +14928,170 @@ export async function run(api, params) {
       [0, 65, 0, 'scaffolding'],
       [0, 66, 0, 'scaffolding'],
     ]);
+  }
+});
+
+await test('72. 液体桶防隔墙/隔窗误泼：useItemOnBlock 3D DDA 视线拦截、倒水落点校验、水槽台面高点瞄准与 build_blueprint 进屋重倒', async () => {
+  const ctx = { checkAlive: () => ({ ok: true }), remainingMs: 4000 };
+
+  // 72a. 隔玻璃窗 / 实心墙倒水在调 activateItem 前即被拦截（0 次 activateItem，零漏水）
+  {
+    const w = new Map();
+    w.set('0,70,0', makeBlock('stone_bricks', 0, 70, 0));
+    w.set('0,71,-1', makeBlock('glass', 0, 71, -1));
+    let activateCalls = 0;
+    const bot = {
+      entity: { position: { x: 0.5, y: 70, z: -1.5 } },
+      heldItem: { name: 'water_bucket', count: 1 },
+      inventory: { items: () => [{ name: 'water_bucket', count: 1 }] },
+      itemByName: () => ({ name: 'water_bucket', count: 1 }),
+      equip: async () => {},
+      blockAt: (p) => w.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), { boundingBox: 'empty' }),
+      lookAt: async () => {},
+      activateItem: () => { activateCalls += 1; },
+      waitForTicks: async () => {},
+    };
+    const glassRes = await useItemOnBlock(bot)({ position: { x: 0, y: 70, z: 0 }, face: 'top', itemName: 'water_bucket' }, ctx);
+    assert.equal(glassRes.outcome, 'failure');
+    assert.equal(glassRes.reason, 'bucket_line_of_sight_blocked');
+    assert.equal(glassRes.output?.blockerBlock, 'glass');
+    assert.equal(activateCalls, 0, '隔玻璃窗倒水不得调用 activateItem');
+
+    w.set('0,71,-1', makeBlock('birch_planks', 0, 71, -1));
+    const wallRes = await useItemOnBlock(bot)({ position: { x: 0, y: 70, z: 0 }, face: 'top', itemName: 'water_bucket' }, ctx);
+    assert.equal(wallRes.outcome, 'failure');
+    assert.equal(wallRes.reason, 'bucket_line_of_sight_blocked');
+    assert.equal(wallRes.output?.blockerBlock, 'birch_planks');
+    assert.equal(activateCalls, 0, '隔实心墙倒水不得调用 activateItem');
+  }
+
+  // 72b. 倒完水桶变空桶但目标格无水 -> bucket_pour_failed；目标格含水(waterlogged:true) -> success
+  {
+    const w = new Map();
+    w.set('0,70,0', makeBlock('stone_bricks', 0, 70, 0));
+    let held = { name: 'water_bucket', count: 1 };
+    const bot = {
+      entity: { position: { x: 0.5, y: 71, z: 1.5 } },
+      get heldItem() { return held; },
+      inventory: { items: () => [held] },
+      itemByName: () => held,
+      equip: async (it) => { held = it; },
+      blockAt: (p) => w.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), { boundingBox: 'empty' }),
+      lookAt: async () => {},
+      activateItem: () => { held = { name: 'bucket', count: 1 }; },
+      waitForTicks: async () => {},
+    };
+    const missRes = await useItemOnBlock(bot)({ position: { x: 0, y: 70, z: 0 }, face: 'top', itemName: 'water_bucket' }, ctx);
+    assert.equal(missRes.outcome, 'failure');
+    assert.equal(missRes.reason, 'bucket_pour_failed');
+    assert.equal(missRes.output?.bucketEmptied, true);
+
+    w.set('0,70,0', makeBlock('oak_slab', 0, 70, 0));
+    held = { name: 'water_bucket', count: 1 };
+    bot.activateItem = () => {
+      w.set('0,70,0', makeBlock('oak_slab', 0, 70, 0, { props: { waterlogged: true } }));
+      held = { name: 'bucket', count: 1 };
+    };
+    const wlRes = await useItemOnBlock(bot)({ position: { x: 0, y: 70, z: 0 }, face: 'top', itemName: 'water_bucket' }, ctx);
+    assert.equal(wlRes.outcome, 'success', `waterlogged 目标格应判定倒水成功: ${JSON.stringify(wlRes)}`);
+  }
+
+  // 72c. 厨房台面水槽：站在地面隔着 1 格台沿(0,71,1)对后墙(0,71,-1) south 面自动抬高瞄准点(y > 71.5)避开台沿
+  {
+    const w = new Map();
+    w.set('0,70,0', makeBlock('stone_bricks', 0, 70, 0));
+    w.set('0,71,1', makeBlock('stone_bricks', 0, 71, 1));
+    w.set('0,71,-1', makeBlock('birch_planks', 0, 71, -1));
+    let lastAim = null;
+    let held = { name: 'water_bucket', count: 1 };
+    const bot = {
+      entity: { position: { x: 0.5, y: 71, z: 2.5 } },
+      get heldItem() { return held; },
+      inventory: { items: () => [held] },
+      itemByName: () => held,
+      equip: async (it) => { held = it; },
+      blockAt: (p) => w.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? makeBlock('air', Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), { boundingBox: 'empty' }),
+      lookAt: async (aim) => { lastAim = aim; },
+      activateItem: () => {
+        w.set('0,71,0', makeBlock('water', 0, 71, 0, { boundingBox: 'empty' }));
+        held = { name: 'bucket', count: 1 };
+      },
+      waitForTicks: async () => {},
+    };
+    const rimRes = await useItemOnBlock(bot)({ position: { x: 0, y: 71, z: -1 }, face: 'south', itemName: 'water_bucket' }, ctx);
+    assert.equal(rimRes.outcome, 'success', `台面水槽应自动抬高瞄准后墙上沿绕过台沿: ${JSON.stringify(rimRes)}`);
+    assert.ok(lastAim && lastAim.y > 71.5, `应自动选到无遮挡的高点 y > 71.5，实际: ${JSON.stringify(lastAim)}`);
+    assert.equal(w.get('0,71,0')?.name, 'water');
+  }
+
+  // 72d. build_blueprint 遇 bucket_line_of_sight_blocked 时借助 findSafeSpot/moveNear 进屋无遮挡重倒 + 叙事原因校验
+  {
+    const runner = new WorkerScriptRunner();
+    const bbCode = builtins.get('build_blueprint').code;
+    let indoors = false;
+    let waterPlaced = false;
+    const moveCalls = [];
+    const useCalls = [];
+    const makeReport = () => ({
+      summary: { state: waterPlaced ? 'intact' : 'in_progress', intactCount: waterPlaced ? 1 : 0, checkedBlocks: 1, missingCount: waterPlaced ? 0 : 1 },
+      missing: waterPlaced ? [] : [{ x: 0, y: 71, z: 0, role: 'water', itemName: 'water' }],
+      wrongBlocks: [],
+      blockedAir: [],
+      materialShortfall: {},
+    });
+    const res = await runner.start(
+      bbCode,
+      { id: 'kitchen_sink_los', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: indoors ? { x: 0.5, y: 71, z: 2.0 } : { x: 0.5, y: 70, z: -1.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'water_bucket', count: 1 }] }),
+          inspectBlock: async ({ position }) => {
+            if (position.x === 0 && position.y === 71 && position.z === -1) return { found: true, name: 'glass', boundingBox: 'block' };
+            return { found: true, name: 'stone_bricks', boundingBox: 'block' };
+          },
+          findSafeSpot: async (opts) => {
+            assert.equal(opts.requireLineOfSight, true);
+            return { found: true, position: { x: 0.5, y: 71, z: 2.0 } };
+          },
+          blueprintStore: async () => ({
+            ok: true,
+            blueprint: {
+              id: 'kitchen_sink_los',
+              label: '厨房水槽',
+              bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 0, y: 71, z: 0 } },
+              blocks: [{ x: 0, y: 71, z: 0, role: 'water', itemName: 'water' }],
+            },
+            report: makeReport(),
+          }),
+        },
+        actions: {
+          place: async () => ({ ok: true, outcome: 'success' }),
+          moveNear: async (args) => {
+            moveCalls.push(args);
+            if (args.position?.z > 1) indoors = true;
+            return { ok: true, outcome: 'success' };
+          },
+          useItemOnBlock: async (args) => {
+            useCalls.push(args);
+            if (!indoors) return { ok: false, outcome: 'failure', reason: 'bucket_line_of_sight_blocked' };
+            waterPlaced = true;
+            return { ok: true, outcome: 'success' };
+          },
+          manageBlueprint: async () => ({ ok: true, report: makeReport() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, `build_blueprint 应进屋重倒成功: ${JSON.stringify(res.output)}`);
+    assert.equal(res.output?.placedCount, 1);
+    assert.ok(moveCalls.some((m) => m.position?.z > 1), '应移动至室内无遮挡位置');
+    assert.ok(useCalls.length >= 2);
+  }
+
+  for (const key of ['bucket_line_of_sight_blocked', 'bucket_pour_failed']) {
+    const msg = formatMcOutcomeReason(key);
+    assert.ok(msg && msg !== '动作遇阻未能完成', `原因码 ${key} 应有明确中文提示，实际: ${msg}`);
   }
 });
 

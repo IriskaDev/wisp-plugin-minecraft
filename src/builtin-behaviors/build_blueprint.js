@@ -1568,17 +1568,85 @@ if (!defW.has(tKey) && rem.length > 0) { defW.add(tKey); rem.push(t); }
 else setFail('missing_water_basin_support');
 continue;
 }
+const isSafeBasinWallForBucket = (blk) => {
+  if (!blk || blk.found !== true || blk.boundingBox !== 'block') return false;
+  const n = cleanName(blk.name);
+  if (!n) return false;
+  if (
+    n.endsWith('_slab') || n.endsWith('_stairs') || n.endsWith('_fence') || n.endsWith('_wall') ||
+    n.endsWith('_trapdoor') || n.endsWith('_door') || n.endsWith('_fence_gate') || n.endsWith('_pane') ||
+    n.endsWith('_sign') || n.endsWith('_hanging_sign') || n.endsWith('_leaves') ||
+    n.endsWith('_shulker_box') || n.endsWith('_bed')
+  ) return false;
+  const blocked = new Set([
+    'iron_bars', 'chain', 'lantern', 'soul_lantern', 'chest', 'trapped_chest', 'ender_chest', 'barrel',
+    'scaffolding', 'ladder', 'campfire', 'soul_campfire', 'crafting_table', 'furnace', 'blast_furnace',
+    'smoker', 'anvil', 'chipped_anvil', 'damaged_anvil', 'cauldron', 'water_cauldron', 'lava_cauldron',
+    'powder_snow_cauldron', 'composter', 'hopper', 'lectern', 'loom', 'stonecutter', 'grindstone',
+    'cartography_table', 'smithing_table', 'jukebox', 'note_block', 'bell', 'beacon', 'brewing_stand',
+    'enchanting_table',
+  ]);
+  return !blocked.has(n);
+};
+const tryPourWaterInto = async (target) => {
+  let res = await api.actions.useItemOnBlock({ position: { x: target.x, y: target.y - 1, z: target.z }, face: 'top', itemName: 'water_bucket' });
+  if (api.aborted || isOk(res) || res?.reason !== 'bucket_line_of_sight_blocked') return res;
+  if (typeof api.sense.inspectBlock !== 'function') return res;
+  const walls = [
+    { x: target.x, y: target.y, z: target.z - 1, face: 'south' },
+    { x: target.x, y: target.y, z: target.z + 1, face: 'north' },
+    { x: target.x - 1, y: target.y, z: target.z, face: 'east' },
+    { x: target.x + 1, y: target.y, z: target.z, face: 'west' },
+  ];
+  for (const w of walls) {
+    if (api.aborted) return res;
+    let blk = null;
+    try { blk = await api.sense.inspectBlock({ position: { x: w.x, y: w.y, z: w.z } }); } catch { blk = null; }
+    if (!isSafeBasinWallForBucket(blk)) continue;
+    res = await api.actions.useItemOnBlock({ position: { x: w.x, y: w.y, z: w.z }, face: w.face, itemName: 'water_bucket' });
+    if (api.aborted || isOk(res) || res?.reason !== 'bucket_line_of_sight_blocked') return res;
+  }
+  return res;
+};
 if (typeof api.actions.useItemOnBlock !== 'function') { setFail('use_item_on_block_unavailable'); continue; }
 if (inv.readable && (inv.counts.get('water_bucket') || 0) <= 0) { materialShortfallSkips += 1; setFail('insufficient_materials'); continue; }
 cur = await refreshCur(cur);
 if (api.aborted) break;
 const onW = Boolean(cur && Math.floor(cur.x) === t.x && Math.floor(cur.z) === t.z && Math.abs(Math.floor(cur.y) - t.y) <= 1);
-if (cur && (onW || eyeDist(cur, t) > reachMax)) { cur = (await mvNear({ x: t.x + 1.5, y: t.y, z: t.z + 0.5 }, 1.5, 5500, cur)).cur; if (api.aborted) break; }
+if (cur && (onW || eyeDist(cur, t) > Math.min(reachMax, 3.6))) { cur = (await mvNear({ x: t.x + 1.5, y: t.y + 1, z: t.z + 0.5 }, 1.2, 5500, cur)).cur; if (api.aborted) break; }
 if (api.aborted) break;
-const wRes = await api.actions.useItemOnBlock({ position: { x: t.x, y: t.y - 1, z: t.z }, face: 'top', itemName: 'water_bucket' });
+let wRes = await tryPourWaterInto(t);
+if (!api.aborted && !isOk(wRes) && wRes?.reason === 'bucket_line_of_sight_blocked') {
+  if (typeof api.sense.findSafeSpot === 'function') {
+    let spot = null;
+    try {
+      spot = await api.sense.findSafeSpot({ around: { x: t.x, y: t.y + 1, z: t.z }, minRadius: 1.0, maxRadius: 2.6, maxYDelta: 2, avoidSelfRadius: 0, requireAirFeet: true, requireLineOfSight: true });
+    } catch { spot = null; }
+    if (spot?.found && spot.position) {
+      cur = (await mvNear(spot.position, 0.7, 6000, cur)).cur;
+      if (api.aborted) break;
+    }
+  }
+  wRes = await tryPourWaterInto(t);
+  if (!api.aborted && !isOk(wRes) && wRes?.reason === 'bucket_line_of_sight_blocked') {
+    const losMv1 = await mvNear({ x: t.x + 0.5, y: t.y + 1, z: t.z + 0.5 }, 1.2, 6000, cur, { requireLineOfSight: true });
+    cur = losMv1.cur;
+    if (api.aborted) break;
+    if (!isOk(losMv1.res)) {
+      cur = (await mvNear({ x: t.x + 0.5, y: t.y, z: t.z + 0.5 }, 2.2, 6000, cur, { requireLineOfSight: true })).cur;
+      if (api.aborted) break;
+    }
+    wRes = await tryPourWaterInto(t);
+  }
+}
 if (api.aborted) break;
 if (isOk(wRes)) { if (inv.readable) inv.counts.set('water_bucket', Math.max(0, (inv.counts.get('water_bucket') || 1) - 1)); presentSet.add(tKey); placedCount += 1; passPlaced += 1; consecutivePlaceReachFails = 0; await tickProgress(); }
-else setFail(wRes?.reason || 'water_place_failed', wRes?.detail);
+else {
+  if (wRes?.reason === 'bucket_pour_failed' && wRes?.bucketEmptied === true && inv.readable) {
+    inv.counts.set('water_bucket', Math.max(0, (inv.counts.get('water_bucket') || 1) - 1));
+  }
+  setFail(wRes?.reason || 'water_place_failed', wRes?.detail);
+}
 continue;
 }
 if (t.role === 'farmland') {
