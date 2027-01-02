@@ -277,6 +277,8 @@ export interface PlannerOptions {
   readonly onSelfPlaced?: (pos: BlockPos, blockName: string) => void;
   readonly hazardPenaltyAt?: (pos: BlockPos) => number;
   readonly blockedEdges?: ReadonlySet<string>;
+  /** Weighted A* 启发权重倍率（`[1.0, 2.5]`，默认 `1.0` 为严格最优 A*）。 */
+  readonly heuristicWeight?: number;
 }
 
 export interface MovePlan {

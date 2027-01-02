@@ -431,6 +431,9 @@ export async function run(api, params) {
   let passageIdx = 0;
   let passageUsed = false;
   let passageLegFailures = 0;
+  let bestLegDist3 = Infinity;
+  let lastLegKey = '';
+  let lastFailedPos = null;
 
   let effectiveTarget = { ...target };
   let targetGroundChecked = false;
@@ -570,6 +573,14 @@ export async function run(api, params) {
 
       const isPassageLeg = passageIdx < passageWaypoints.length;
       const legTarget = isPassageLeg ? passageWaypoints[passageIdx] : effectiveTarget;
+      const curLegKey = `${Math.floor(legTarget.x)},${Math.floor(legTarget.y)},${Math.floor(legTarget.z)}`;
+      if (curLegKey !== lastLegKey) {
+        lastLegKey = curLegKey;
+        bestLegDist3 = selfPos ? dist3(selfPos, legTarget) : Infinity;
+        lastFailedPos = null;
+      } else if (selfPos && !Number.isFinite(bestLegDist3)) {
+        bestLegDist3 = dist3(selfPos, legTarget);
+      }
       const distBeforeHop = selfPos ? distXZ(selfPos, legTarget) : null;
       const hop = computeNextWaypoint(
         selfPos,
@@ -963,18 +974,20 @@ export async function run(api, params) {
       }
 
       const distAfterHop = postPos ? distXZ(postPos, legTarget) : null;
+      const dist3After = postPos ? dist3(postPos, legTarget) : null;
+      const improved3d = dist3After !== null && dist3After <= bestLegDist3 - 1.5;
       const madeFrontierProgress =
-        distBeforeHop !== null &&
-        distAfterHop !== null &&
-        ((!hop.isFinalHop && distBeforeHop - distAfterHop >= 2.0) ||
-          (hop.isFinalHop && partialProgressHops < 6 && distBeforeHop - distAfterHop >= 2.5));
+        improved3d &&
+        (!hop.isFinalHop || partialProgressHops < 4);
       if (madeFrontierProgress) {
+        bestLegDist3 = dist3After;
         if (hop.isFinalHop) partialProgressHops += 1;
         segmentsCompleted += 1;
         currentHopBlocks = WAYPOINT_HOP_BLOCKS;
         lateralIdx = 0;
         centerRadiusFallbackUsed = false;
         noPathCount = 0;
+        lastFailedPos = null;
         continue;
       }
 
@@ -1037,6 +1050,16 @@ export async function run(api, params) {
           !(postVitalsNow?.inWater === true && postVitalsNow?.onGround !== true) &&
           postHp >= 12 &&
           !isTimeoutLike;
+        if (
+          lastFailedPos !== null &&
+          postPos !== null &&
+          dist3(lastFailedPos, postPos) < 1.5 &&
+          noPathCount >= 1 &&
+          isTimeoutLike
+        ) {
+          return failOut('path_timeout');
+        }
+        lastFailedPos = postPos;
         const maxNoPathAttempts = canTryControlledDrop ? 3 : 2;
         if (noPathCount >= maxNoPathAttempts) {
           return failOut(isTimeoutLike ? 'path_timeout' : 'no_path');

@@ -15095,6 +15095,203 @@ await test('72. 液体桶防隔墙/隔窗误泼：useItemOnBlock 3D DDA 视线�
   }
 });
 
+await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted A* 兜底 + 防死角兜圈早停', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+
+  // 73a. move_direction("down"/"up") 优先沿身旁梯子柱上下，无梯柱时 up 诚实返回 no_climbable_up
+  {
+    const mdCode = builtins.get('move_direction').code;
+    const ladderMovesDown = [];
+    const downRes = await runner.start(
+      mdCode,
+      { direction: 'down', steps: 4 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 76, z: 0.5 }, health: 20 }),
+          inspectBlock: async ({ position }) => {
+            if (position.x === 0 && position.z === 0 && position.y >= 72 && position.y <= 80) {
+              return { found: true, name: 'ladder', boundingBox: 'empty' };
+            }
+            if (position.x === 0 && position.z === 0 && position.y <= 71) {
+              return { found: true, name: 'stone', boundingBox: 'block' };
+            }
+            return { found: true, name: 'air', boundingBox: 'empty' };
+          },
+          findSafeSpot: async () => {
+            throw new Error('身处梯子柱内 down 不应先跳到井外 findSafeSpot');
+          },
+        },
+        actions: {
+          moveNear: async (args) => {
+            ladderMovesDown.push(args);
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(downRes.output?.ok, true, `沿梯子 down 应成功: ${JSON.stringify(downRes.output)}`);
+    assert.equal(ladderMovesDown[0]?.position?.x, 0.5);
+    assert.equal(ladderMovesDown[0]?.position?.y, 72);
+    assert.equal(ladderMovesDown[0]?.position?.z, 0.5);
+
+    const ladderMovesUp = [];
+    const upRes = await runner.start(
+      mdCode,
+      { direction: 'up', steps: 4 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 76, z: 0.5 }, health: 20 }),
+          inspectBlock: async ({ position }) => {
+            if (position.x === 0 && position.z === 0 && position.y >= 72 && position.y <= 80) {
+              return { found: true, name: 'ladder', boundingBox: 'empty' };
+            }
+            return { found: true, name: 'air', boundingBox: 'empty' };
+          },
+        },
+        actions: {
+          moveNear: async (args) => {
+            ladderMovesUp.push(args);
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(upRes.output?.ok, true, `沿梯子 up 应成功: ${JSON.stringify(upRes.output)}`);
+    assert.equal(ladderMovesUp[0]?.position?.x, 0.5);
+    assert.equal(ladderMovesUp[0]?.position?.y, 80);
+    assert.equal(ladderMovesUp[0]?.position?.z, 0.5);
+
+    const noClimbRes = await runner.start(
+      mdCode,
+      { direction: 'up', steps: 4 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 0.5, y: 76, z: 0.5 }, health: 20 }),
+          inspectBlock: async () => ({ found: true, name: 'air', boundingBox: 'empty' }),
+        },
+        actions: {
+          moveNear: async () => ({ ok: true, outcome: 'success' }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(noClimbRes.output?.ok, false);
+    assert.equal(noClimbRes.output?.reason, 'no_climbable_up');
+  }
+
+  // 73b. navigateTo：首轮 partial 触发 Weighted A* (heuristicWeight=1.5) 救援直达；持续兜圈无 3D 进展时 <=2 次早停
+  {
+    const blocks = new Map();
+    for (let x = -5; x <= 15; x += 1) {
+      for (let z = -5; z <= 5; z += 1) blocks.set(`${x},63,${z}`, makeBlock('stone', x, 63, z));
+    }
+    const bot = makeFakeBot({ position: { x: 0.5, y: 64, z: 0.5 }, blocks });
+    const seenWeights = [];
+    let execCount = 0;
+    const weightedRescueBackend = {
+      createPlanner: () => ({
+        plan: (_b, _start, _goal, opts) => {
+          seenWeights.push(opts?.heuristicWeight ?? 1.0);
+          if ((opts?.heuristicWeight ?? 1.0) >= 1.4) {
+            return {
+              status: 'success',
+              moves: [{ kind: 'traverse', from: { x: 0, y: 64, z: 0 }, to: { x: 10, y: 64, z: 0 }, waypoint: { x: 10.5, y: 64, z: 0.5 }, cost: 10, inWater: false, blockOps: [], allowOvershoot: false }],
+              totalCost: 10,
+              nodesVisited: 20,
+              elapsedMs: 5,
+            };
+          }
+          return {
+            status: 'partial',
+            failureReason: 'max_iterations_exceeded',
+            moves: [{ kind: 'traverse', from: { x: 0, y: 64, z: 0 }, to: { x: 3, y: 64, z: 2 }, waypoint: { x: 3.5, y: 64, z: 2.5 }, cost: 6, inWater: false, blockOps: [], allowOvershoot: false }],
+            totalCost: 6,
+            nodesVisited: 4000,
+            elapsedMs: 100,
+          };
+        },
+      }),
+      createExecutor: () => ({
+        execute: async (_b, plan) => {
+          execCount += 1;
+          const last = plan.moves[plan.moves.length - 1].to;
+          bot._state.x = last.x + 0.5;
+          bot._state.y = last.y;
+          bot._state.z = last.z + 0.5;
+          return {
+            outcome: 'success',
+            finalPlanStatus: plan.status,
+            finalPosition: { x: bot._state.x, y: bot._state.y, z: bot._state.z },
+            completedMoves: plan.moves.length,
+            totalMoves: plan.moves.length,
+            blocksDug: 0,
+            blocksPlaced: 0,
+            doorsOpened: 0,
+          };
+        },
+      }),
+    };
+    const rescueRes = await navigateTo(bot)(
+      { position: { x: 10, y: 64, z: 0 }, tolerance: 2.0, timeoutMs: 5000 },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000, cerebellumBackend: weightedRescueBackend },
+    );
+    assert.equal(rescueRes.outcome, 'success', `Weighted A* 救援应一次成功: ${JSON.stringify(rescueRes)}`);
+    assert.ok(seenWeights.some((w) => w >= 1.4), `应触发 heuristicWeight >= 1.4 的加权搜索，实际=${JSON.stringify(seenWeights)}`);
+    assert.equal(execCount, 1, '直接采用 Weighted A* 成功路径一次走到');
+
+    // 防兜圈：反复在两个死角格间往返且无 3D 进展时 <= 2 次执行即早停
+    bot._state.x = 0.5;
+    bot._state.y = 64;
+    bot._state.z = 0.5;
+    let bounceIdx = 0;
+    let bounceExecs = 0;
+    const circlingBackend = {
+      createPlanner: () => ({
+        plan: () => {
+          const dest = bounceIdx % 2 === 0 ? { x: 0, y: 64, z: 2 } : { x: 0, y: 64, z: -2 };
+          return {
+            status: 'partial',
+            failureReason: 'max_iterations_exceeded',
+            moves: [{ kind: 'traverse', from: { x: 0, y: 64, z: 0 }, to: dest, waypoint: { x: dest.x + 0.5, y: dest.y, z: dest.z + 0.5 }, cost: 5, inWater: false, blockOps: [], allowOvershoot: false }],
+            totalCost: 5,
+            nodesVisited: 1000,
+            elapsedMs: 50,
+          };
+        },
+      }),
+      createExecutor: () => ({
+        execute: async (_b, plan) => {
+          bounceExecs += 1;
+          bounceIdx += 1;
+          const last = plan.moves[plan.moves.length - 1].to;
+          bot._state.x = last.x + 0.5;
+          bot._state.y = last.y;
+          bot._state.z = last.z + 0.5;
+          return {
+            outcome: 'success',
+            finalPlanStatus: 'partial',
+            finalPosition: { x: bot._state.x, y: bot._state.y, z: bot._state.z },
+            completedMoves: 1,
+            totalMoves: 1,
+            blocksDug: 0,
+            blocksPlaced: 0,
+            doorsOpened: 0,
+          };
+        },
+      }),
+    };
+    const circleRes = await navigateTo(bot)(
+      { position: { x: 10, y: 64, z: 0 }, tolerance: 2.0, timeoutMs: 5000 },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000, cerebellumBackend: circlingBackend },
+    );
+    assert.equal(circleRes.outcome, 'failure');
+    assert.ok(bounceExecs <= 2, `无 3D 进展的死角往返应 <= 2 次早停，实际执行了 ${bounceExecs} 次`);
+  }
+});
+
 // -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------

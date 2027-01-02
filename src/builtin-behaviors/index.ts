@@ -1241,7 +1241,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       direction: {
         type: 'string',
         default: 'forward',
-        description: '行进方向：north/south/east/west/northeast/northwest/southeast/southwest 或中文方位，forward 为当前朝向，down/下 为安全下高台/下树',
+        description: '行进方向：north/south/east/west/northeast/northwest/southeast/southwest 或中文方位，forward 为当前朝向，down/下 为顺梯子/安全下高台，up/上 为沿身旁梯子/脚手架向上攀爬',
       },
       steps: {
         type: 'number',

@@ -467,6 +467,24 @@ function isBotOnClimbable(
   return false;
 }
 
+function resolveLadderSafeCenterXZ(
+  bot: McBotLike,
+  pos: BlockPos,
+  adapter: BlockSemanticsAdapterLike,
+): { readonly x: number; readonly z: number } {
+  const defaultXZ = { x: pos.x + 0.5, z: pos.z + 0.5 };
+  if (typeof bot.blockAt !== 'function') return defaultXZ;
+  const cell = adapter.readAt(bot, pos);
+  if (cell.block === null || cell.semantics.name !== 'ladder') return defaultXZ;
+  const props = readBlockProperties(cell.block);
+  const facing = String(props?.['facing'] ?? '').trim().toLowerCase();
+  if (facing === 'east') return { x: pos.x + 0.6, z: pos.z + 0.5 };
+  if (facing === 'west') return { x: pos.x + 0.4, z: pos.z + 0.5 };
+  if (facing === 'south') return { x: pos.x + 0.5, z: pos.z + 0.6 };
+  if (facing === 'north') return { x: pos.x + 0.5, z: pos.z + 0.4 };
+  return defaultXZ;
+}
+
 function isScaffoldingBlockAt(
   bot: McBotLike,
   pos: BlockPos,
@@ -529,11 +547,14 @@ function horizontalTolForStep(
   if (step.kind === 'doorway' || step.doorCenter !== undefined) {
     return 0.22;
   }
+  if (isVerticalClimbUpStep(step) || isVerticalClimbDownStep(step)) {
+    return 0.38;
+  }
   if (
     nextStep !== undefined &&
     (isVerticalClimbUpStep(nextStep) || isVerticalClimbDownStep(nextStep))
   ) {
-    return 0.2;
+    return 0.26;
   }
   if (isFinalStep) {
     if (goal.kind === 'near' && goal.tolerance < 0.72) {
@@ -1240,12 +1261,23 @@ function computeStepControls(input: {
 
   // 1.5 梯子/藤蔓/脚手架垂直上下攀爬
   if (!inFluid && isVerticalClimbUpStep(step)) {
-    const centerX = step.to.x + 0.5;
-    const centerZ = step.to.z + 0.5;
-    const dx = centerX - pos.x;
-    const dz = centerZ - pos.z;
-    const needsCentering = Math.abs(dx) > 0.15 || Math.abs(dz) > 0.15;
-    const insideColumn = Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35;
+    const isScaffoldingClimb =
+      isScaffoldingBlockAt(bot, step.from, adapter) ||
+      isScaffoldingBlockAt(bot, step.to, adapter);
+    const ladderFromCell = !isScaffoldingClimb ? adapter.readAt(bot, step.from) : null;
+    const ladderTargetPos =
+      ladderFromCell !== null && ladderFromCell.block !== null && ladderFromCell.semantics.name === 'ladder'
+        ? step.from
+        : step.to;
+    const centerXZ = isScaffoldingClimb
+      ? { x: step.to.x + 0.5, z: step.to.z + 0.5 }
+      : resolveLadderSafeCenterXZ(bot, ladderTargetPos, adapter);
+    const dx = centerXZ.x - pos.x;
+    const dz = centerXZ.z - pos.z;
+    const centerTol = isScaffoldingClimb ? 0.15 : 0.24;
+    const colTol = isScaffoldingClimb ? 0.35 : 0.42;
+    const needsCentering = Math.abs(dx) > centerTol || Math.abs(dz) > centerTol;
+    const insideColumn = Math.abs(dx) <= colTol && Math.abs(dz) <= colTol;
     const exitingScaffoldingTop =
       isScaffoldingBlockAt(bot, step.from, adapter) &&
       !isScaffoldingBlockAt(bot, step.to, adapter);
@@ -1255,19 +1287,40 @@ function computeStepControls(input: {
     controls.sprint = false;
     return {
       controls,
-      lookTarget: needsCentering ? { x: centerX, y: pos.y + 1.62, z: centerZ } : null,
+      lookTarget: needsCentering ? { x: centerXZ.x, y: pos.y + 1.62, z: centerXZ.z } : null,
     };
   }
 
   if (!inFluid && isVerticalClimbDownStep(step)) {
+    const isScaffoldingDescent =
+      isScaffoldingBlockAt(bot, step.to, adapter) || isScaffoldingBlockAt(bot, step.from, adapter);
+    if (!isScaffoldingDescent) {
+      const fromCell = adapter.readAt(bot, step.from);
+      const ladderTargetPos =
+        fromCell.block !== null && fromCell.semantics.name === 'ladder' ? step.from : step.to;
+      const safeXZ = resolveLadderSafeCenterXZ(bot, ladderTargetPos, adapter);
+      const inShaftColumn =
+        Math.abs(pos.x - (step.to.x + 0.5)) <= 0.38 &&
+        Math.abs(pos.z - (step.to.z + 0.5)) <= 0.38;
+      // 梯子/藤蔓竖井内严禁顶墙按 forward/jump/sneak，靠重力自由下滑避免 isCollidedHorizontally 触发反向上飘
+      controls.forward = !inShaftColumn;
+      controls.back = false;
+      controls.left = false;
+      controls.right = false;
+      controls.jump = false;
+      controls.sneak = false;
+      controls.sprint = false;
+      return {
+        controls,
+        lookTarget: inShaftColumn ? null : { x: safeXZ.x, y: pos.y + 1.62, z: safeXZ.z },
+      };
+    }
     const centerX = step.to.x + 0.5;
     const centerZ = step.to.z + 0.5;
     const dx = centerX - pos.x;
     const dz = centerZ - pos.z;
     const needsCentering = Math.abs(dx) > 0.18 || Math.abs(dz) > 0.18;
     const insideColumn = Math.abs(dx) <= 0.35 && Math.abs(dz) <= 0.35;
-    const isScaffoldingDescent =
-      isScaffoldingBlockAt(bot, step.to, adapter) || isScaffoldingBlockAt(bot, step.from, adapter);
     const nextIsVerticalClimbDown = nextStep !== undefined && isVerticalClimbDownStep(nextStep);
     const floorBelowIsScaffolding = isScaffoldingBlockAt(
       bot,
@@ -1276,7 +1329,7 @@ function computeStepControls(input: {
     );
     controls.forward = needsCentering;
     controls.jump = false;
-    controls.sneak = insideColumn && isScaffoldingDescent
+    controls.sneak = insideColumn
       ? nextIsVerticalClimbDown
         ? true
         : pos.y > step.to.y + (floorBelowIsScaffolding ? 0.08 : 0.05)
@@ -1468,8 +1521,10 @@ function computeStepControls(input: {
       !ceilingBlocked &&
       pos.y < step.waypoint.y + 0.6;
   } else if (onClimbable && (step.kind === 'ascend' || step.kind === 'traverse')) {
+    const groundedAtStepLevel = onGround && pos.y >= step.to.y - 0.05;
     controls.jump =
-      step.kind === 'traverse' && onGround && isStandingOnTopOfScaffolding(bot, pos, adapter)
+      step.kind === 'traverse' &&
+      (groundedAtStepLevel || (onGround && isStandingOnTopOfScaffolding(bot, pos, adapter)))
         ? false
         : step.kind === 'ascend'
           ? pos.y < step.to.y + 0.1

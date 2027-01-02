@@ -2995,6 +2995,79 @@ await test('23. 连续平地/缓坡/45°斜直切换保持丝滑连贯疾跑，�
   }
 });
 
+await test('24. 真实 prismarine-physics 1.21.1 封闭 1x1 梯子井：下滑不反向上飘 + 井底平走退出不误按 jump 飙升', async () => {
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+  const shaftBot = createPhysicsBot({
+    position: { x: 0.62, y: 76, z: 0.5 },
+    blockResolver: (x, y, z) => {
+      if (y <= 70) return makeBlock121('stone', { x, y, z });
+      // 四面封闭的 1x1 梯子井 (x=0, z=0, y=71..76)，西墙贴东向梯子，仅井底南侧 (0,71..72,1) 开出口
+      if (x === 0 && z === 0 && y >= 71 && y <= 76) {
+        return makeBlock121('ladder', { x, y, z }, { facing: 'east', waterlogged: false });
+      }
+      if (
+        (x === -1 && z === 0 && y >= 71 && y <= 77) ||
+        (x === 1 && z === 0 && y >= 71 && y <= 77) ||
+        (x === 0 && z === -1 && y >= 71 && y <= 77) ||
+        (x === 0 && z === 1 && y >= 73 && y <= 77)
+      ) {
+        return makeBlock121('stone_bricks', { x, y, z });
+      }
+      return makeBlock121('air', { x, y, z });
+    },
+  });
+
+  let maxYDuringDescent = shaftBot.entity.position.y;
+  const origWait = shaftBot.waitForTicks.bind(shaftBot);
+  shaftBot.waitForTicks = async (n) => {
+    await origWait(n);
+    if (shaftBot.entity.position.y > maxYDuringDescent) {
+      maxYDuringDescent = shaftBot.entity.position.y;
+    }
+  };
+
+  const downMoves = [
+    makeMove({ kind: 'downward', from: { x: 0, y: 76, z: 0 }, to: { x: 0, y: 75, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 75, z: 0 }, to: { x: 0, y: 74, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 74, z: 0 }, to: { x: 0, y: 73, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 73, z: 0 }, to: { x: 0, y: 72, z: 0 }, allowOvershoot: false }),
+    makeMove({ kind: 'downward', from: { x: 0, y: 72, z: 0 }, to: { x: 0, y: 71, z: 0 }, allowOvershoot: false }),
+  ];
+  const downRep = await executor.execute(
+    shaftBot,
+    { status: 'success', totalCost: 34, nodesVisited: 5, elapsedMs: 1, moves: downMoves },
+    { kind: 'exact', x: 0.5, y: 71, z: 0.5 },
+    defaultActions(),
+    { maxReplans: 0, timeoutMs: 8000 },
+  );
+  assert.equal(downRep.outcome, 'success', `封闭 1x1 梯子井下滑应成功: ${JSON.stringify(downRep)}`);
+  assert.ok(maxYDuringDescent <= 76.15, `下滑期间严禁反向上飘，maxY=${maxYDuringDescent}`);
+  assert.ok(shaftBot.entity.position.y <= 71.15 && shaftBot.entity.onGround, `应稳稳落到井底，实际 y=${shaftBot.entity.position.y}, onGround=${shaftBot.entity.onGround}`);
+
+  // 从井底梯子格平走南出口 (0,71,0) -> (0,71,1) -> (0,71,2)
+  let maxYDuringExit = shaftBot.entity.position.y;
+  shaftBot.waitForTicks = async (n) => {
+    await origWait(n);
+    if (shaftBot.entity.position.y > maxYDuringExit) {
+      maxYDuringExit = shaftBot.entity.position.y;
+    }
+  };
+  const exitMoves = [
+    makeMove({ kind: 'traverse', from: { x: 0, y: 71, z: 0 }, to: { x: 0, y: 71, z: 1 }, allowOvershoot: false }),
+    makeMove({ kind: 'traverse', from: { x: 0, y: 71, z: 1 }, to: { x: 0, y: 71, z: 2 }, allowOvershoot: false }),
+  ];
+  const exitRep = await executor.execute(
+    shaftBot,
+    { status: 'success', totalCost: 12, nodesVisited: 2, elapsedMs: 1, moves: exitMoves },
+    { kind: 'exact', x: 0.5, y: 71, z: 2.5 },
+    defaultActions(),
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(exitRep.outcome, 'success', `井底平走退出梯子格应成功: ${JSON.stringify(exitRep)}`);
+  assert.ok(maxYDuringExit <= 71.25, `井底平走离开梯子不得误按 jump 往上飙升，maxY=${maxYDuringExit}`);
+  assert.ok(shaftBot.entity.position.z >= 1.8 && shaftBot.entity.position.y <= 71.2, `应走出南门洞至地面，实际=${JSON.stringify(shaftBot.entity.position)}`);
+});
+
 console.log(`\n汇总：${totalChecks} 项，失败 ${failedChecks} 项`);
 if (failedChecks > 0) {
   process.exit(1);

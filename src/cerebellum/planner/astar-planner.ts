@@ -598,6 +598,10 @@ export class AStarPlanner implements PathPlannerLike {
     const blockedFenceGates = new Set<string>();
     const openHeap = new BinaryMinHeap<AStarNode>(compareNodes);
     const statesByPos = new Map<string, AStarNode[]>();
+    const heuristicWeight =
+      options?.heuristicWeight !== undefined && Number.isFinite(options.heuristicWeight)
+        ? Math.max(1.0, Math.min(2.5, options.heuristicWeight))
+        : 1.0;
 
     let seqCounter = 0;
     const startH = computeHeuristic(startPos, goal);
@@ -608,7 +612,7 @@ export class AStarPlanner implements PathPlannerLike {
       seq: (seqCounter += 1),
       g: 0,
       h: startH,
-      f: startH,
+      f: startH * heuristicWeight,
       parent: null,
       incomingMove: null,
       world: startWorld,
@@ -755,7 +759,7 @@ export class AStarPlanner implements PathPlannerLike {
 
         if (matchingOpen !== null) {
           matchingOpen.g = gNew;
-          matchingOpen.f = gNew + matchingOpen.h;
+          matchingOpen.f = gNew + matchingOpen.h * heuristicWeight;
           matchingOpen.parent = cur;
           matchingOpen.incomingMove = edge.move;
           matchingOpen.world = edge.nextWorld;
@@ -770,7 +774,7 @@ export class AStarPlanner implements PathPlannerLike {
           seq: (seqCounter += 1),
           g: gNew,
           h,
-          f: gNew + h,
+          f: gNew + h * heuristicWeight,
           parent: cur,
           incomingMove: edge.move,
           world: edge.nextWorld,

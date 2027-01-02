@@ -1190,6 +1190,10 @@ async function navigateByCerebellum(
   try {
     let partialAttempts = 0;
     let lastAttemptPos = start;
+    let bestDist3 = Math.hypot(start.x - tx, start.y - ty, start.z - tz);
+    let stalledPartialCount = 0;
+    const visitedPartialCells = new Set<string>();
+    let activeHeuristicWeight = basePlannerOpts.heuristicWeight ?? 1.0;
     const navBlockedEdges = new Set<string>();
     const navEdgeTimeouts = new Map<string, number>();
 
@@ -1198,6 +1202,10 @@ async function navigateByCerebellum(
       tierIdx += 1;
       partialAttempts = 0;
       lastAttemptPos = fromPos;
+      bestDist3 = Math.hypot(fromPos.x - tx, fromPos.y - ty, fromPos.z - tz);
+      stalledPartialCount = 0;
+      visitedPartialCells.clear();
+      activeHeuristicWeight = basePlannerOpts.heuristicWeight ?? 1.0;
       navBlockedEdges.clear();
       navEdgeTimeouts.clear();
       return true;
@@ -1252,19 +1260,64 @@ async function navigateByCerebellum(
         };
       }
 
-      const planCapMs = activeTier.isExact && tierIdx + 1 < tiers.length ? 800 : 1500;
+      const planCapMs = activeTier.isExact && tierIdx + 1 < tiers.length ? 500 : 1500;
       const planScale = activeTier.isExact && tierIdx + 1 < tiers.length ? 0.35 : 0.4;
       const planTimeoutMs = Math.min(planCapMs, Math.max(150, Math.floor(remBudget * planScale)));
-      const minVertIterFloor = Math.abs(ty - curPos.y) >= 3 ? 7_000 : 4_000;
+      const minVertIterFloor = Math.abs(ty - curPos.y) >= 3 ? 8_000 : 4_000;
       const dynamicMaxIterations =
         basePlannerOpts.maxIterations ??
-        Math.min(12_000, Math.max(minVertIterFloor, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 160)));
-      const plan: MovePlan = planner.plan(mcBot, curPos, goal, {
+        Math.min(14_000, Math.max(minVertIterFloor, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 180)));
+      let plan: MovePlan = planner.plan(mcBot, curPos, goal, {
         ...basePlannerOpts,
         maxIterations: dynamicMaxIterations,
+        ...(activeHeuristicWeight > 1 ? { heuristicWeight: activeHeuristicWeight } : {}),
         ...(navBlockedEdges.size > 0 ? { blockedEdges: navBlockedEdges } : {}),
         timeoutMs: basePlannerOpts.timeoutMs ?? planTimeoutMs,
       });
+
+      if (
+        activeTier.isExact &&
+        tierIdx + 1 < tiers.length &&
+        (plan.status === 'partial' || plan.status === 'timeout')
+      ) {
+        bot.clearControlStates?.();
+        if (tryAdvanceTier(curPos)) {
+          continue;
+        }
+      }
+
+      if (
+        (!activeTier.isExact || tierIdx + 1 >= tiers.length) &&
+        (plan.status === 'partial' || plan.status === 'timeout') &&
+        activeHeuristicWeight <= 1.01 &&
+        basePlannerOpts.heuristicWeight === undefined
+      ) {
+        const remAfterPass1 = Math.min(ctx.remainingMs, deadlineMs - (Date.now() - started));
+        if (remAfterPass1 >= 250) {
+          const weightedPlan = planner.plan(mcBot, curPos, goal, {
+            ...basePlannerOpts,
+            heuristicWeight: 1.5,
+            maxIterations: Math.max(dynamicMaxIterations, 10_000),
+            ...(navBlockedEdges.size > 0 ? { blockedEdges: navBlockedEdges } : {}),
+            timeoutMs:
+              basePlannerOpts.timeoutMs ??
+              Math.min(1200, Math.max(180, Math.floor(remAfterPass1 * 0.45))),
+          });
+          const endDistOf = (mp: MovePlan): number => {
+            if (mp.moves.length === 0) return Number.POSITIVE_INFINITY;
+            const last = mp.moves[mp.moves.length - 1]!.to;
+            return Math.hypot(last.x + 0.5 - tx, last.y - ty, last.z + 0.5 - tz);
+          };
+          if (
+            weightedPlan.status === 'success' ||
+            (weightedPlan.moves.length > 0 &&
+              (plan.moves.length === 0 || endDistOf(weightedPlan) + 0.25 < endDistOf(plan)))
+          ) {
+            plan = weightedPlan;
+          }
+          activeHeuristicWeight = 1.5;
+        }
+      }
 
       if (plan.status === 'no_path' || (plan.moves.length === 0 && plan.status !== 'success')) {
         bot.clearControlStates?.();
@@ -1331,6 +1384,8 @@ async function navigateByCerebellum(
           if (left < 100) return null;
           const nextPlan = planner.plan(mcBot, replanPos, goal, {
             ...basePlannerOpts,
+            maxIterations: dynamicMaxIterations,
+            ...(activeHeuristicWeight > 1 ? { heuristicWeight: activeHeuristicWeight } : {}),
             ...(navBlockedEdges.size > 0 ? { blockedEdges: navBlockedEdges } : {}),
             timeoutMs: Math.min(1000, Math.max(120, Math.floor(left * 0.35))),
           });
@@ -1468,11 +1523,24 @@ async function navigateByCerebellum(
         }
 
         const stepMoved = horizontalDistance(lastAttemptPos, settledPos);
+        const endDist3 = Math.hypot(settledPos.x - tx, settledPos.y - ty, settledPos.z - tz);
+        const endCellKey = `${Math.floor(settledPos.x)},${Math.floor(settledPos.y)},${Math.floor(settledPos.z)}`;
+        const madeReal3dProgress = endDist3 <= bestDist3 - 0.6;
+        if (madeReal3dProgress) {
+          bestDist3 = endDist3;
+          stalledPartialCount = 0;
+        } else {
+          stalledPartialCount += 1;
+        }
+        const revisitedDeadEnd = visitedPartialCells.has(endCellKey);
+        visitedPartialCells.add(endCellKey);
         partialAttempts += 1;
         if (
           (effectivePlanStatus === 'partial' || effectivePlanStatus === 'timeout') &&
-          partialAttempts < 8 &&
-          stepMoved >= 0.25
+          partialAttempts < 6 &&
+          stepMoved >= 0.25 &&
+          stalledPartialCount < 2 &&
+          !revisitedDeadEnd
         ) {
           lastAttemptPos = settledPos;
           continue;

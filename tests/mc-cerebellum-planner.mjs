@@ -2588,6 +2588,40 @@ await test('24. 常规寻路避让围栏/栅栏门（绕行、禁止翻越、禁
   }
 });
 
+await test('25. Weighted A* (heuristicWeight=1.5) 在开阔多障碍场景显著压缩展开节点数', () => {
+  const planner = new AStarPlanner();
+  const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+    defaultFloorY: 64,
+    defaultFloorName: 'stone',
+  });
+  // 横向隔墙迫使绕行，外侧留开阔空间
+  for (let z = -3; z <= 3; z += 1) {
+    setBlock(9, 65, z, 'stone_bricks');
+    setBlock(9, 66, z, 'stone_bricks');
+  }
+  const goal = { kind: 'exact', x: 18.5, y: 65, z: 0.5 };
+  const tightOptimal = planner.plan(bot, { x: 0.5, y: 65, z: 0.5 }, goal, {
+    allowDig: false,
+    allowPlace: false,
+    maxIterations: 120,
+    timeoutMs: 1200,
+  });
+  assert.ok(
+    tightOptimal.status === 'partial' || tightOptimal.status === 'timeout',
+    `严格 1.0 权重在 120 节点预算下应搜不穿，实际=${tightOptimal.status} (${tightOptimal.nodesVisited})`,
+  );
+
+  const weighted = planner.plan(bot, { x: 0.5, y: 65, z: 0.5 }, goal, {
+    allowDig: false,
+    allowPlace: false,
+    heuristicWeight: 1.5,
+    maxIterations: 120,
+    timeoutMs: 1200,
+  });
+  assert.equal(weighted.status, 'success', `Weighted A* (1.5) 应在同等 120 节点预算内找到完整路径，实际=${weighted.status} (${weighted.nodesVisited})`);
+  assert.ok(weighted.nodesVisited < tightOptimal.nodesVisited || tightOptimal.status !== 'success');
+});
+
 console.log('');
 if (failed > 0) {
   console.error(`FAIL ${failed} / ${passed + failed}`);
