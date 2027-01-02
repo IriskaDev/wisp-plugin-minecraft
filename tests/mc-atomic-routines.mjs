@@ -16104,6 +16104,231 @@ export async function run(api) {
 });
 
 // -------------------------------------------------------------------------
+// 76. 梯子悬停抓稳（placeBlock/useItemOnBlock/CharacterRuntime）、分段攀爬与 use_item_on_block 眼高/贴面目标
+// -------------------------------------------------------------------------
+await test('76. 梯子悬停 sneak 抓稳、move_direction 分段爬越 16 格、use_item_on_block 眼高测距与贴面寻路', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+
+  // 76a. placeBlock & useItemOnBlock 在梯子悬空时保持 sneak=true 且完事后不松开；在地面/脚手架则释放
+  {
+    const mkLadderPlaceBot = ({ feetName, onGround }) => {
+      const blocks = new Map([
+        ['866,91,-130', makeBlock(feetName, 866, 91, -130, { facing: 'south', waterlogged: false })],
+        ['866,90,-130', makeBlock(feetName, 866, 90, -130, { facing: 'south', waterlogged: false })],
+        ['866,92,-130', makeBlock('air', 866, 92, -130)],
+        ['866,92,-131', makeBlock('stone', 866, 92, -131)],
+      ]);
+      const ctrl = { sneak: false };
+      const sneakTrace = [];
+      const bot = makeFakeBot({ position: { x: 866.5, y: 91.0, z: -129.5 }, blocks });
+      bot.entity.onGround = onGround;
+      bot.heldItem = { name: 'ladder', count: 4 };
+      bot.setControlState = (k, v) => {
+        if (k === 'sneak') {
+          ctrl.sneak = Boolean(v);
+          sneakTrace.push(Boolean(v));
+        }
+      };
+      bot.clearControlStates = () => {
+        ctrl.sneak = false;
+        sneakTrace.push(false);
+      };
+      bot.look = async () => {};
+      bot.lookAt = async () => {};
+      bot.placeBlock = async () => {
+        assert.equal(ctrl.sneak, feetName === 'ladder' && !onGround, `placeBlock 期间 sneak 状态异常 (feet=${feetName}, onGround=${onGround})`);
+        blocks.set('866,92,-130', makeBlock('ladder', 866, 92, -130, { facing: 'south', waterlogged: false }));
+      };
+      bot.equip = async () => {};
+      bot.itemByName = () => ({ name: 'ladder', count: 4 });
+      return { bot, ctrl, sneakTrace };
+    };
+
+    const ladderHang = mkLadderPlaceBot({ feetName: 'ladder', onGround: false });
+    const pbRes = await placeBlock(ladderHang.bot)(
+      { placePos: { x: 866, y: 92, z: -130 }, facing: 'south' },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000 },
+    );
+    assert.equal(pbRes.outcome, 'success', JSON.stringify(pbRes));
+    assert.equal(ladderHang.ctrl.sneak, true, '悬空梯子上 placeBlock 结束后必须保持 sneak=true');
+
+    const useHang = mkLadderPlaceBot({ feetName: 'ladder', onGround: false });
+    const ubRes = await useItemOnBlock(useHang.bot)(
+      { position: { x: 866, y: 92, z: -131 }, face: 'south', itemName: 'ladder' },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000 },
+    );
+    assert.equal(ubRes.outcome, 'success', JSON.stringify(ubRes));
+    assert.equal(useHang.ctrl.sneak, true, '悬空梯子上 useItemOnBlock 结束后必须保持 sneak=true');
+
+    const scafHang = mkLadderPlaceBot({ feetName: 'scaffolding', onGround: false });
+    const sbRes = await placeBlock(scafHang.bot)(
+      { placePos: { x: 866, y: 92, z: -130 }, facing: 'south' },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000 },
+    );
+    assert.equal(sbRes.outcome, 'success', JSON.stringify(sbRes));
+    assert.equal(scafHang.ctrl.sneak, false, '脚手架上 placeBlock 不得保留 sneak=true');
+
+    const groundedBot = mkLadderPlaceBot({ feetName: 'ladder', onGround: true });
+    const gbRes = await useItemOnBlock(groundedBot.bot)(
+      { position: { x: 866, y: 92, z: -131 }, face: 'south', itemName: 'ladder' },
+      { checkAlive: () => ({ ok: true }), remainingMs: 5000 },
+    );
+    assert.equal(gbRes.outcome, 'success', JSON.stringify(gbRes));
+    assert.equal(groundedBot.ctrl.sneak, false, '已着地时 useItemOnBlock 不得设置 sneak=true');
+  }
+
+  // 76b. move_direction up 在 inspectBlock 16 格截断(out_of_range)时应分段爬完 72->91
+  {
+    const moveDirCode = builtins.get('move_direction').code;
+    let curPos = { x: 866.5, y: 72, z: -129.5 };
+    const upCalls = [];
+    const upRes = await runner.start(
+      moveDirCode,
+      { direction: 'up', steps: 20 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos }, health: 20 }),
+          inspectBlock: async ({ position }) => {
+            const d = Math.hypot(position.x + 0.5 - curPos.x, position.y + 0.5 - curPos.y, position.z + 0.5 - curPos.z);
+            if (d > 16) return { found: false, reason: 'out_of_range' };
+            if (position.x === 866 && position.z === -130 && position.y >= 72 && position.y <= 91) {
+              return { found: true, name: 'ladder', boundingBox: 'empty' };
+            }
+            return { found: true, name: 'air', boundingBox: 'empty' };
+          },
+        },
+        actions: {
+          moveNear: async (args) => {
+            upCalls.push(args);
+            curPos = { x: args.position.x, y: args.position.y, z: args.position.z };
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 5000 },
+    ).done;
+    assert.equal(upRes.output?.ok, true, JSON.stringify(upRes.output));
+    assert.ok(upCalls.length >= 2, `超过 16 格梯子应分段攀爬 >=2 段，实际=${JSON.stringify(upCalls)}`);
+    assert.equal(upCalls[0].precisionFirst, true, 'up 梯子爬升应启用 precisionFirst');
+    assert.ok(upCalls[0].verticalTolerance <= 0.6, `up 梯子爬升 verticalTolerance 应 <=0.6，实际=${upCalls[0].verticalTolerance}`);
+    assert.equal(curPos.y, 91, `应分段爬抵真实梯顶 y=91，实际=${curPos.y}`);
+  }
+
+  // 76c. use_item_on_block 按眼高测距（脚距>4.0 但眼距<=4.0 时跳过 moveNear）；超距时对 face=south 目标 y=92, z=-129.5
+  {
+    const useCode = builtins.get('use_item_on_block').code;
+    const movesNear = [];
+    const resSkip = await runner.start(
+      useCode,
+      { itemName: 'ladder', position: { x: 866, y: 92, z: -131 }, face: 'south' },
+      {
+        sense: {
+          // 脚 (866.5, 88.2, -129.5) -> 目标中心 (866.5, 92.5, -130.5): 脚距≈4.41>4.0，眼高 89.82 -> 眼距≈2.86<=4.0
+          vitals: async () => ({ position: { x: 866.5, y: 88.2, z: -129.5 }, health: 20 }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            movesNear.push(args);
+            return { ok: true, outcome: 'success' };
+          },
+          useItemOnBlock: async () => ({ ok: true, outcome: 'success', usedItem: 'ladder' }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(resSkip.output?.ok, true, JSON.stringify(resSkip.output));
+    assert.equal(movesNear.length, 0, `眼距<=4.0 时不应多此一举调 moveNear，实际=${JSON.stringify(movesNear)}`);
+
+    const movesFar = [];
+    const resFar = await runner.start(
+      useCode,
+      { itemName: 'ladder', position: { x: 866, y: 92, z: -131 }, face: 'south' },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 866.5, y: 82, z: -129.5 }, health: 20 }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            movesFar.push(args);
+            return { ok: true, outcome: 'success' };
+          },
+          useItemOnBlock: async () => ({ ok: true, outcome: 'success', usedItem: 'ladder' }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(resFar.output?.ok, true, JSON.stringify(resFar.output));
+    assert.equal(movesFar.length, 1);
+    assert.deepEqual(movesFar[0].position, { x: 866.5, y: 92, z: -129.5 }, `face=south 目标应贴南面 (866.5,92,-129.5)，实际=${JSON.stringify(movesFar[0].position)}`);
+  }
+
+  // 76d. CharacterRuntime 被动抓梯：空闲悬空挂梯 sneak=true，脚手架/着地/halt 均 sneak=false
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-ladder-hold-'));
+    const blocks = new Map([
+      ['0,70,0', makeBlock('ladder', 0, 70, 0, { facing: 'south', waterlogged: false })],
+      ['0,69,0', makeBlock('ladder', 0, 69, 0, { facing: 'south', waterlogged: false })],
+      ['0,71,0', makeBlock('air', 0, 71, 0)],
+    ]);
+    const ctrl = { sneak: false };
+    const bot = makeFakeBot({ position: { x: 0.5, y: 70.0, z: 0.5 }, blocks });
+    bot.entity.onGround = false;
+    bot.health = 20;
+    bot.setControlState = (k, v) => { if (k === 'sneak') ctrl.sneak = Boolean(v); };
+    bot.clearControlStates = () => { ctrl.sneak = false; };
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'miao', offlineMode: true, viewDistance: 32 },
+      async () => bot,
+    );
+    await conn.connect();
+    const haltBarrier = new PerEntityHaltBarrier('ent-ladder-hold');
+    const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+    const rt = new CharacterRuntime({
+      entityId: 'ent-ladder-hold',
+      username: 'miao',
+      connection: conn,
+      haltBarrier,
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner,
+      scriptStore: store,
+      defaultViewDistance: 32,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 5000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      now: () => 1_796_800_000_000,
+      onObservation: () => {},
+    });
+    try {
+      await rt.pumpReflexNow();
+      assert.equal(ctrl.sneak, true, '空闲悬空挂梯时 pumpReflexNow 应保持 sneak=true');
+
+      bot.entity.onGround = true;
+      await rt.pumpReflexNow();
+      assert.equal(ctrl.sneak, false, '着地后 pumpReflexNow 应释放 sneak=false');
+
+      bot.entity.onGround = false;
+      blocks.set('0,70,0', makeBlock('scaffolding', 0, 70, 0, { waterlogged: false, distance: 0, bottom: false }));
+      await rt.pumpReflexNow();
+      assert.equal(ctrl.sneak, false, '脚手架上 pumpReflexNow 绝不得设置 sneak=true');
+
+      blocks.set('0,70,0', makeBlock('ladder', 0, 70, 0, { facing: 'south', waterlogged: false }));
+      await rt.pumpReflexNow();
+      assert.equal(ctrl.sneak, true, '回到悬空梯子后应重新抓稳 sneak=true');
+
+      await rt.halt('test-halt');
+      assert.equal(ctrl.sneak, false, 'halt() 必须无条件释放 sneak=false');
+    } finally {
+      await rt.dispose();
+      await conn.disconnect();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+// -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------
 const failed = results.filter((r) => !r.ok);

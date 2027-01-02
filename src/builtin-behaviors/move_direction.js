@@ -146,186 +146,291 @@ export async function run(api, params) {
   };
 
   if (rawDir === 'up' || rawDir === '上' || rawDir === '上去' || rawDir === 'climb' || rawDir === 'ascend') {
-    const cols = await findNearbyClimbableColumns('up');
-    if (api.aborted) {
-      return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: 0, position: fl(startPos) };
-    }
-    if (cols.length === 0) {
-      return {
-        ok: false,
-        outcome: 'failure',
-        status: 'move_failed',
-        reason: 'no_climbable_up',
-        detail: '身边没有梯子、藤蔓或脚手架可向上攀爬，可先放脚手架或梯子再向上',
-        direction: 'up',
-        movedBlocks: 0,
-        position: fl(startPos),
-      };
-    }
     const maxClimb = hasStepParam ? totalSteps : 24;
-    const fy = Math.floor(startPos.y);
-    const upwardCols = [];
-    for (const c of cols) {
-      if (api.aborted) break;
-      const baseScanY = Math.max(fy, c.y);
-      let topY = c.y;
-      let hitClimbableAtOrAboveBase = false;
-      const startBlk = await inspectAt(c.x, baseScanY, c.z);
-      const startName = String(startBlk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
-      if (startBlk?.found === true && CLIMBABLE_NAMES.has(startName)) {
-        topY = baseScanY;
-        hitClimbableAtOrAboveBase = true;
-      }
-      if (hitClimbableAtOrAboveBase) {
-        for (let dy = 1; dy <= maxClimb; dy += 1) {
+    let curPos = startPos;
+    let remainingClimb = maxClimb;
+    let activeCol = null;
+    let lastUpMv = null;
+    for (let seg = 0; seg < 4 && remainingClimb > 0 && !api.aborted; seg += 1) {
+      const fy = Math.floor(curPos.y);
+      let col = null;
+      let topY = fy;
+      let effectiveTopY = fy;
+      let hitOutOfRange = false;
+      if (seg === 0) {
+        const cols = await findNearbyClimbableColumns('up');
+        if (api.aborted) {
+          return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: Number(Math.max(0, curPos.y - startPos.y).toFixed(1)), position: fl(curPos) };
+        }
+        if (cols.length === 0) {
+          return {
+            ok: false,
+            outcome: 'failure',
+            status: 'move_failed',
+            reason: 'no_climbable_up',
+            detail: '身边没有梯子、藤蔓或脚手架可向上攀爬，可先放脚手架或梯子再向上',
+            direction: 'up',
+            movedBlocks: 0,
+            position: fl(startPos),
+          };
+        }
+        const upwardCols = [];
+        for (const c of cols) {
           if (api.aborted) break;
-          const blk = await inspectAt(c.x, baseScanY + dy, c.z);
+          const baseScanY = Math.max(fy, c.y);
+          let colTopY = c.y;
+          let colHitOor = false;
+          let hitClimbableAtOrAboveBase = false;
+          const startBlk = await inspectAt(c.x, baseScanY, c.z);
+          const startName = String(startBlk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
+          if (startBlk?.found === true && CLIMBABLE_NAMES.has(startName)) {
+            colTopY = baseScanY;
+            hitClimbableAtOrAboveBase = true;
+          } else if (startBlk?.found !== true && startBlk?.reason === 'out_of_range') {
+            colHitOor = true;
+          }
+          if (hitClimbableAtOrAboveBase) {
+            for (let dy = 1; dy <= remainingClimb; dy += 1) {
+              if (api.aborted) break;
+              const blk = await inspectAt(c.x, baseScanY + dy, c.z);
+              const n = String(blk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
+              if (blk?.found === true && CLIMBABLE_NAMES.has(n)) {
+                colTopY = baseScanY + dy;
+              } else {
+                if (blk?.found !== true && blk?.reason === 'out_of_range') {
+                  colHitOor = true;
+                }
+                break;
+              }
+            }
+          }
+          let colEffTopY = colTopY;
+          if (!colHitOor && c.name === 'scaffolding' && colTopY >= fy) {
+            const aboveFeet = await inspectAt(c.x, colTopY + 1, c.z);
+            const aboveHead = await inspectAt(c.x, colTopY + 2, c.z);
+            if (isAirLike(aboveFeet) && isAirLike(aboveHead)) {
+              colEffTopY = colTopY + 1;
+            }
+          }
+          if (colEffTopY > fy) {
+            upwardCols.push({
+              ...c,
+              topY: colTopY,
+              effectiveTopY: colEffTopY,
+              hitOutOfRange: colHitOor,
+              horizDist: Math.hypot(c.x + 0.5 - curPos.x, c.z + 0.5 - curPos.z),
+            });
+          }
+        }
+        if (api.aborted) {
+          return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: Number(Math.max(0, curPos.y - startPos.y).toFixed(1)), position: fl(curPos) };
+        }
+        if (upwardCols.length === 0) {
+          return {
+            ok: false,
+            outcome: 'failure',
+            status: 'move_failed',
+            reason: 'no_climbable_up',
+            detail: '身边梯子/脚手架已到顶端，上方没有可继续攀爬的格位',
+            direction: 'up',
+            movedBlocks: 0,
+            position: fl(startPos),
+          };
+        }
+        upwardCols.sort((a, b) => a.horizDist - b.horizDist || b.effectiveTopY - a.effectiveTopY || a.orderIndex - b.orderIndex);
+        col = upwardCols[0];
+        topY = col.topY;
+        effectiveTopY = col.effectiveTopY;
+        hitOutOfRange = col.hitOutOfRange;
+        activeCol = { x: col.x, z: col.z, name: col.name };
+      } else {
+        col = activeCol;
+        if (!col) break;
+        const curBlk = await inspectAt(col.x, fy, col.z);
+        const curName = String(curBlk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
+        if (!(curBlk?.found === true && CLIMBABLE_NAMES.has(curName))) break;
+        for (let dy = 1; dy <= remainingClimb; dy += 1) {
+          if (api.aborted) break;
+          const blk = await inspectAt(col.x, fy + dy, col.z);
           const n = String(blk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
           if (blk?.found === true && CLIMBABLE_NAMES.has(n)) {
-            topY = baseScanY + dy;
+            topY = fy + dy;
           } else {
+            if (blk?.found !== true && blk?.reason === 'out_of_range') {
+              hitOutOfRange = true;
+            }
             break;
           }
         }
-      }
-      let effectiveTopY = topY;
-      if (c.name === 'scaffolding' && topY >= fy) {
-        const aboveFeet = await inspectAt(c.x, topY + 1, c.z);
-        const aboveHead = await inspectAt(c.x, topY + 2, c.z);
-        if (isAirLike(aboveFeet) && isAirLike(aboveHead)) {
-          effectiveTopY = topY + 1;
-        }
-      }
-      if (effectiveTopY > fy) {
-        upwardCols.push({
-          ...c,
-          topY,
-          effectiveTopY,
-          horizDist: Math.hypot(c.x + 0.5 - startPos.x, c.z + 0.5 - startPos.z),
-        });
-      }
-    }
-    if (api.aborted) {
-      return { ok: false, outcome: 'aborted', reason: 'aborted', movedBlocks: 0, position: fl(startPos) };
-    }
-    if (upwardCols.length === 0) {
-      return {
-        ok: false,
-        outcome: 'failure',
-        status: 'move_failed',
-        reason: 'no_climbable_up',
-        detail: '身边梯子/脚手架已到顶端，上方没有可继续攀爬的格位',
-        direction: 'up',
-        movedBlocks: 0,
-        position: fl(startPos),
-      };
-    }
-    upwardCols.sort((a, b) => a.horizDist - b.horizDist || b.effectiveTopY - a.effectiveTopY || a.orderIndex - b.orderIndex);
-    const col = upwardCols[0];
-    const topY = col.topY;
-    let targetUpPos = { x: col.x + 0.5, y: col.effectiveTopY, z: col.z + 0.5 };
-    if (col.name === 'ladder') {
-      let exitFound = null;
-      for (const ey of [topY + 1, topY]) {
-        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-          const ex = col.x + dx;
-          const ez = col.z + dz;
-          const flr = await inspectAt(ex, ey - 1, ez);
-          const feet = await inspectAt(ex, ey, ez);
-          const head = await inspectAt(ex, ey + 1, ez);
-          if (flr?.found === true && flr.boundingBox === 'block' && isAirLike(feet) && isAirLike(head)) {
-            exitFound = { x: ex + 0.5, y: ey, z: ez + 0.5 };
-            break;
+        effectiveTopY = topY;
+        if (!hitOutOfRange && col.name === 'scaffolding' && topY >= fy) {
+          const aboveFeet = await inspectAt(col.x, topY + 1, col.z);
+          const aboveHead = await inspectAt(col.x, topY + 2, col.z);
+          if (isAirLike(aboveFeet) && isAirLike(aboveHead)) {
+            effectiveTopY = topY + 1;
           }
         }
-        if (exitFound) break;
+        if (effectiveTopY <= fy) break;
       }
-      if (exitFound) targetUpPos = exitFound;
+
+      let targetUpPos = { x: col.x + 0.5, y: effectiveTopY, z: col.z + 0.5 };
+      if (!hitOutOfRange && col.name === 'ladder') {
+        let exitFound = null;
+        for (const ey of [topY + 1, topY]) {
+          for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const ex = col.x + dx;
+            const ez = col.z + dz;
+            const flr = await inspectAt(ex, ey - 1, ez);
+            const feet = await inspectAt(ex, ey, ez);
+            const head = await inspectAt(ex, ey + 1, ez);
+            if (flr?.found === true && flr.boundingBox === 'block' && isAirLike(feet) && isAirLike(head)) {
+              exitFound = { x: ex + 0.5, y: ey, z: ez + 0.5 };
+              break;
+            }
+          }
+          if (exitFound) break;
+        }
+        if (exitFound) targetUpPos = exitFound;
+      }
+      lastUpMv = await api.actions.moveNear({
+        position: targetUpPos,
+        distance: 0.9,
+        verticalTolerance: 0.6,
+        precisionFirst: true,
+        allowOpenDoors,
+        ...(explicitAllowDig === true ? { allowDig: true } : {}),
+        ...(explicitAllowPlace === true ? { allowPlace: true, maxScaffoldBlocks: 6 } : {}),
+        bypassBlacklist: true,
+        timeoutMs: 15000,
+      });
+      const vAfterSeg = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
+      const afterPos = vAfterSeg?.position ?? curPos;
+      const segClimbed = afterPos.y - curPos.y;
+      if (segClimbed < 0.8) {
+        curPos = afterPos;
+        break;
+      }
+      remainingClimb -= Math.round(segClimbed);
+      curPos = afterPos;
+      if (!hitOutOfRange || remainingClimb <= 0) break;
     }
-    const upMv = await api.actions.moveNear({
-      position: targetUpPos,
-      distance: 0.9,
-      verticalTolerance: 1.0,
-      allowOpenDoors,
-      ...(explicitAllowDig === true ? { allowDig: true } : {}),
-      ...(explicitAllowPlace === true ? { allowPlace: true, maxScaffoldBlocks: 6 } : {}),
-      bypassBlacklist: true,
-      timeoutMs: 15000,
-    });
-    const vAfter = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
-    const endPos = vAfter?.position ?? startPos;
-    const climbed = endPos.y - startPos.y;
+    const climbed = curPos.y - startPos.y;
     const upOk = climbed >= 0.8;
     return {
       ok: upOk,
       outcome: upOk ? 'success' : 'failure',
       status: upOk ? 'moved' : 'move_failed',
-      ...(upOk ? {} : { reason: upMv?.reason || 'no_path', detail: upMv?.detail || '沿梯子或脚手架向上攀爬受阻' }),
+      ...(upOk ? {} : { reason: lastUpMv?.reason || 'no_path', detail: lastUpMv?.detail || '沿梯子或脚手架向上攀爬受阻' }),
       direction: 'up',
       movedBlocks: Number(Math.max(0, climbed).toFixed(1)),
-      position: fl(endPos),
+      position: fl(curPos),
     };
   }
 
   if (rawDir === 'down' || rawDir === '下' || rawDir === '下来' || rawDir === 'descend') {
     const cols = await findNearbyClimbableColumns('down');
     if (cols.length > 0 && !api.aborted) {
-      const fy = Math.floor(startPos.y);
       const maxDesc = hasStepParam ? totalSteps : 24;
-      const downCols = [];
-      for (const c of cols) {
-        if (api.aborted) break;
+      let curDownPos = startPos;
+      let remainingDesc = maxDesc;
+      let activeDownCol = null;
+      let lastDownMv = null;
+      for (let seg = 0; seg < 4 && remainingDesc > 0 && !api.aborted; seg += 1) {
+        const fy = Math.floor(curDownPos.y);
+        let col = null;
         let bottomY = fy;
-        let sawClimbableInCol = c.y === fy || c.y === fy - 1;
-        for (let dy = 1; dy <= maxDesc; dy += 1) {
-          if (api.aborted) break;
-          const probeY = fy - dy;
-          const blk = await inspectAt(c.x, probeY, c.z);
-          const n = String(blk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
-          if (blk?.found === true && CLIMBABLE_NAMES.has(n)) {
-            sawClimbableInCol = true;
-            bottomY = probeY;
-          } else if (blk?.found === true && isAirLike(blk)) {
-            bottomY = probeY;
-          } else {
-            break;
+        let hitOutOfRange = false;
+        if (seg === 0) {
+          const downCols = [];
+          for (const c of cols) {
+            if (api.aborted) break;
+            let colBottomY = fy;
+            let colHitOor = false;
+            let sawClimbableInCol = c.y === fy || c.y === fy - 1;
+            for (let dy = 1; dy <= remainingDesc; dy += 1) {
+              if (api.aborted) break;
+              const probeY = fy - dy;
+              const blk = await inspectAt(c.x, probeY, c.z);
+              const n = String(blk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
+              if (blk?.found === true && CLIMBABLE_NAMES.has(n)) {
+                sawClimbableInCol = true;
+                colBottomY = probeY;
+              } else if (blk?.found === true && isAirLike(blk)) {
+                colBottomY = probeY;
+              } else {
+                if (blk?.found !== true && blk?.reason === 'out_of_range') {
+                  colHitOor = true;
+                }
+                break;
+              }
+            }
+            if (colBottomY < fy && sawClimbableInCol) {
+              downCols.push({
+                ...c,
+                bottomY: colBottomY,
+                hitOutOfRange: colHitOor,
+                horizDist: Math.hypot(c.x + 0.5 - curDownPos.x, c.z + 0.5 - curDownPos.z),
+              });
+            }
           }
+          downCols.sort((a, b) => a.horizDist - b.horizDist || a.bottomY - b.bottomY || a.orderIndex - b.orderIndex);
+          if (downCols.length === 0) break;
+          col = downCols[0];
+          bottomY = col.bottomY;
+          hitOutOfRange = col.hitOutOfRange;
+          activeDownCol = { x: col.x, z: col.z };
+        } else {
+          col = activeDownCol;
+          if (!col) break;
+          let sawClimbableInCol = false;
+          for (let dy = 1; dy <= remainingDesc; dy += 1) {
+            if (api.aborted) break;
+            const probeY = fy - dy;
+            const blk = await inspectAt(col.x, probeY, col.z);
+            const n = String(blk?.name ?? '').toLowerCase().replace(/^minecraft:/, '');
+            if (blk?.found === true && CLIMBABLE_NAMES.has(n)) {
+              sawClimbableInCol = true;
+              bottomY = probeY;
+            } else if (blk?.found === true && isAirLike(blk)) {
+              bottomY = probeY;
+            } else {
+              if (blk?.found !== true && blk?.reason === 'out_of_range') {
+                hitOutOfRange = true;
+              }
+              break;
+            }
+          }
+          if (!(bottomY < fy && sawClimbableInCol)) break;
         }
-        if (bottomY < fy && sawClimbableInCol) {
-          downCols.push({
-            ...c,
-            bottomY,
-            horizDist: Math.hypot(c.x + 0.5 - startPos.x, c.z + 0.5 - startPos.z),
-          });
-        }
-      }
-      downCols.sort((a, b) => a.horizDist - b.horizDist || a.bottomY - b.bottomY || a.orderIndex - b.orderIndex);
-      if (downCols.length > 0 && !api.aborted) {
-        const col = downCols[0];
-        const climbDownMv = await api.actions.moveNear({
-          position: { x: col.x + 0.5, y: col.bottomY, z: col.z + 0.5 },
+        lastDownMv = await api.actions.moveNear({
+          position: { x: col.x + 0.5, y: bottomY, z: col.z + 0.5 },
           distance: 0.85,
-          verticalTolerance: 1.0,
+          verticalTolerance: seg === 0 && !hitOutOfRange ? 1.0 : 0.6,
           allowOpenDoors,
           bypassBlacklist: true,
           timeoutMs: 12000,
         });
         const vAfterCol = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
-        const endPosCol = vAfterCol?.position ?? startPos;
-        const droppedCol = startPos.y - endPosCol.y;
-        if (droppedCol >= 0.8) {
-          return {
-            ok: true,
-            outcome: 'success',
-            status: 'moved',
-            direction: 'down',
-            movedBlocks: Number(Math.max(0, droppedCol).toFixed(1)),
-            position: fl(endPosCol),
-          };
-        }
-        if (isOk(climbDownMv) && droppedCol < 0.8) {
-          // 零位移假成功不直接返回 ok，继续走下方安全低处兜底
-        }
+        const endPosCol = vAfterCol?.position ?? curDownPos;
+        const segDropped = curDownPos.y - endPosCol.y;
+        curDownPos = endPosCol;
+        if (segDropped < 0.8) break;
+        remainingDesc -= Math.round(segDropped);
+        if (!hitOutOfRange || remainingDesc <= 0) break;
+      }
+      const droppedCol = startPos.y - curDownPos.y;
+      if (droppedCol >= 0.8) {
+        return {
+          ok: true,
+          outcome: 'success',
+          status: 'moved',
+          direction: 'down',
+          movedBlocks: Number(Math.max(0, droppedCol).toFixed(1)),
+          position: fl(curDownPos),
+        };
+      }
+      if (isOk(lastDownMv) && droppedCol < 0.8) {
+        // 零位移假成功不直接返回 ok，继续走下方安全低处兜底
       }
     }
     const dropCap =

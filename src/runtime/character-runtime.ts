@@ -303,6 +303,7 @@ import {
   findSafeSpotAround,
   hasClearWalkSight,
   HAZARDOUS_MOVE_BLOCKS,
+  isBotSuspendedOnLadder,
   isDoorBlockName,
   isFenceGateBlockName,
   isPositionEnclosedShelter,
@@ -1607,10 +1608,10 @@ function safeWakeQuietly(bot: McBotLike | BotLike | null): void {
   }
 }
 
-/** 立即停止 bot 移动与 pathfinder 寻路并复位 `stopPathing` 锁存；默认同时释放右键激活状态，仅移动抢占时可通过 `{ deactivateItem: false }` 保留手部动作。 */
+/** 立即停止 bot 移动与 pathfinder 寻路并复位 `stopPathing` 锁存；默认同时释放右键激活状态，仅移动抢占时可通过 `{ deactivateItem: false }` 保留手部动作，正常停步时可通过 `{ preserveLadderHold: true }` 保留梯子 `sneak` 抓稳。 */
 function stopBotMovement(
   bot: McBotLike | BotLike | null,
-  options?: { readonly deactivateItem?: boolean },
+  options?: { readonly deactivateItem?: boolean; readonly preserveLadderHold?: boolean },
 ): void {
   if (bot === null) return;
   if (options?.deactivateItem !== false) {
@@ -1624,6 +1625,7 @@ function stopBotMovement(
       goal?: unknown;
     } | null;
     clearControlStates?: () => void;
+    setControlState?: (control: string, state: boolean) => void;
   };
   const pf = b.pathfinder;
   if (pf !== undefined && pf !== null) {
@@ -1649,10 +1651,34 @@ function stopBotMovement(
       }
     }
   }
+  const holdLadder =
+    options?.preserveLadderHold === true && isBotSuspendedOnLadder(bot as McBotLike);
+  if (holdLadder && typeof b.setControlState === 'function') {
+    for (const ctrl of ['forward', 'back', 'left', 'right', 'jump', 'sprint'] as const) {
+      try {
+        b.setControlState(ctrl, false);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      b.setControlState('sneak', true);
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
   try {
     b.clearControlStates?.();
   } catch {
     /* ignore */
+  }
+  if (holdLadder) {
+    try {
+      b.setControlState?.('sneak', true);
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -2637,6 +2663,7 @@ export class CharacterRuntime {
   #taskLease: ArbiterLease | null = null;
   #inWaterEscape = false;
   #passiveWaterTreading = false;
+  #passiveLadderHolding = false;
   #isBreakingBlock = false;
   #breakingBlockKey: string | null = null;
   #breakingTargetChangedPending = false;
@@ -3109,6 +3136,7 @@ export class CharacterRuntime {
             this.#postRespawnSelfActivityObserved = true;
           }
           this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+          this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
           return { ok: true, expectedGen: this.#idleSlotSpec !== null ? this.#idleGeneration : null };
         }
         prev.runToken.active = false;
@@ -3118,6 +3146,7 @@ export class CharacterRuntime {
         }
         this.#abortWatchdogRecovery();
         this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+        this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
         stopBotMovement(this.#adaptedBot ?? this.#connection.bot);
         this.#finishSlotRun(prev.slot, prev.runId, 'aborted');
         await this.#trackStop(prev.handle.stop({ hard: true, reason: 'preempted-by-combat-assist' }));
@@ -3425,6 +3454,7 @@ export class CharacterRuntime {
     this.#resetScriptNoteProgress(null);
     this.#inWaterEscape = false;
     this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
     this.#isBreakingBlock = false;
     this.#breakingBlockKey = null;
     this.#breakingTargetChangedPending = false;
@@ -5805,7 +5835,18 @@ export class CharacterRuntime {
       }
 
       // 遇空闲小动作运行中立即 0ms 抢占硬终止；旧 Task 直接替换终止。
-      this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+      const startCtrlBot = this.#adaptedBot ?? this.#connection.bot;
+      this.#setPassiveWaterTreading(startCtrlBot, false);
+      if (
+        isBotSuspendedOnLadder(
+          this.#adaptedBot ??
+            (this.#connection.bot !== null ? createSafeMcBotView(this.#connection.bot) : null),
+        )
+      ) {
+        this.#passiveLadderHolding = false;
+      } else {
+        this.#setPassiveLadderHolding(startCtrlBot, false);
+      }
       if (this.#activeBehavior?.slot === 'idle') {
         this.#preemptIdleSlotSync('preempted-by-task');
       }
@@ -6576,7 +6617,18 @@ export class CharacterRuntime {
     readonly idleGeneration?: number;
     readonly ignoreDanger?: boolean;
   }): ActiveBehaviorEntry {
-    this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    const workerCtrlBot = this.#adaptedBot ?? this.#connection.bot;
+    this.#setPassiveWaterTreading(workerCtrlBot, false);
+    if (
+      isBotSuspendedOnLadder(
+        this.#adaptedBot ??
+          (this.#connection.bot !== null ? createSafeMcBotView(this.#connection.bot) : null),
+      )
+    ) {
+      this.#passiveLadderHolding = false;
+    } else {
+      this.#setPassiveLadderHolding(workerCtrlBot, false);
+    }
     const runToken: BehaviorRunToken = { active: true };
     const bridge =
       input.slot === 'idle'
@@ -10315,6 +10367,7 @@ export class CharacterRuntime {
     this.#blueprintCoBuild?.unregisterCompanion(this.entityId);
     this.#activeReflexAbortController?.abort();
     this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
     this.#clearActionQueueOnly('cancelled');
     this.#abortWatchdogRecovery();
     this.#clearActionQueueOnly('cancelled');
@@ -10324,6 +10377,7 @@ export class CharacterRuntime {
     this.#recentReflexEvents = [];
     this.#inWaterEscape = false;
     this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
     this.#isBreakingBlock = false;
     this.#breakingBlockKey = null;
     this.#breakingTargetChangedPending = false;
@@ -10680,6 +10734,7 @@ export class CharacterRuntime {
       this.#state = 'halted';
       this.#reflexEngine.setHalted(true);
       this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+      this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
       this.#sleepPermitted = false;
       this.#clearIdleSlotState({ cancel: true });
       this.#inWaterEscape = false;
@@ -12487,6 +12542,51 @@ export class CharacterRuntime {
     this.#setPassiveWaterTreading(ctrlBot, shouldTread);
   }
 
+  #setPassiveLadderHolding(
+    bot:
+      | BotLike
+      | McBotLike
+      | { setControlState?: (control: string, state: boolean) => void }
+      | null
+      | undefined,
+    active: boolean,
+  ): void {
+    if (!active && !this.#passiveLadderHolding) return;
+    const setter =
+      bot !== null && bot !== undefined
+        ? Reflect.get(bot as object, 'setControlState')
+        : undefined;
+    if (typeof setter === 'function') {
+      try {
+        (setter as (control: string, state: boolean) => void).call(bot, 'sneak', active);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.#passiveLadderHolding = active;
+  }
+
+  #syncPassiveLadderHolding(): void {
+    const rawBot = this.#connection.bot;
+    const ctrlBot = this.#adaptedBot ?? rawBot;
+    const mcBot = this.#adaptedBot ?? (rawBot !== null ? createSafeMcBotView(rawBot) : null);
+    if (
+      this.#disposed ||
+      this.#bodyLostReported ||
+      this.#deadRespawning ||
+      this.#haltBarrier.isHalted ||
+      !this.isLive() ||
+      this.#activeBehavior !== null ||
+      this.#isReflexActive() ||
+      this.#combat.isRuntimeCombatActive()
+    ) {
+      this.#setPassiveLadderHolding(ctrlBot, false);
+      return;
+    }
+    const shouldHold = mcBot !== null && isBotSuspendedOnLadder(mcBot);
+    this.#setPassiveLadderHolding(ctrlBot, shouldHold);
+  }
+
   async #pumpReflexInternal(): Promise<void> {
     if (
       this.#disposed ||
@@ -12496,6 +12596,7 @@ export class CharacterRuntime {
       this.#haltBarrier.isHalted
     ) {
       this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+      this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
       return;
     }
 
@@ -12581,6 +12682,7 @@ export class CharacterRuntime {
       this.#haltBarrier.isHalted
     ) {
       this.#syncPassiveWaterTreading();
+      this.#syncPassiveLadderHolding();
       return;
     }
 
@@ -12679,6 +12781,7 @@ export class CharacterRuntime {
     }
     if (!executedReflexThisPump) {
       this.#syncPassiveWaterTreading();
+      this.#syncPassiveLadderHolding();
     }
   }
 
@@ -12846,6 +12949,7 @@ export class CharacterRuntime {
 
     if (isPreemptive && !this.#haltBarrier.isHalted) {
       this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+      this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
       if (this.#activeBehavior?.slot === 'idle') {
         const preemptedIdle = this.#preemptIdleSlotSync(`reflex:${decision.channel.id}`);
         if (preemptedIdle !== null) {
@@ -13795,7 +13899,11 @@ export class CharacterRuntime {
       this.#finishSlotRun(entry.slot, entry.runId, prelimStatus);
     }
     if (wasActive || this.#activeBehavior === null) {
-      stopBotMovement(this.#adaptedBot ?? this.#connection.bot);
+      const preserveLadder =
+        result.status !== 'stopped' && !this.#haltBarrier.isHalted && this.isLive();
+      stopBotMovement(this.#adaptedBot ?? this.#connection.bot, {
+        preserveLadderHold: preserveLadder,
+      });
       if (wasActive) {
         this.#activeBehavior = null;
         this.#activeBehaviorStatusHint = null;
@@ -13803,6 +13911,7 @@ export class CharacterRuntime {
       if (!this.#disposed && this.#state === 'running-script' && this.#activeBehavior === null) {
         this.#state = this.#haltBarrier.isHalted ? 'halted' : 'idle';
       }
+      this.#syncPassiveLadderHolding();
     }
 
     const matchedQueue =
@@ -16545,7 +16654,9 @@ export class CharacterRuntime {
     };
 
     const stopMoveAction = async (): Promise<SandboxJson> => {
-      stopBotMovement(this.#adaptedBot ?? this.#connection.bot);
+      stopBotMovement(this.#adaptedBot ?? this.#connection.bot, {
+        preserveLadderHold: true,
+      });
       return { ok: true, outcome: 'success' };
     };
 
@@ -23163,6 +23274,7 @@ export class CharacterRuntime {
         : hasItemsAtDeath || hadObservedBeforeDeath;
     this.#lastDeathPos = deathPos !== null ? { ...deathPos } : null;
     this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
     this.#deadRespawning = true;
     this.#awaitingPostRespawnAnchor = true;
     this.#postRespawnAnchorRefPos = deathPos !== null ? { ...deathPos } : null;
@@ -23383,6 +23495,7 @@ export class CharacterRuntime {
     this.#recentReflexEvents = [];
     this.#inWaterEscape = false;
     this.#setPassiveWaterTreading(this.#adaptedBot ?? this.#connection.bot, false);
+    this.#setPassiveLadderHolding(this.#adaptedBot ?? this.#connection.bot, false);
     this.#isBreakingBlock = false;
     this.#breakingBlockKey = null;
     this.#breakingTargetChangedPending = false;

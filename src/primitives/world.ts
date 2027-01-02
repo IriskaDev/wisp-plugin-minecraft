@@ -35,6 +35,8 @@ import {
   classifyBlockOrientation,
   classifyHalfCompareMode,
   isAxisBlockName,
+  isBlockWaterlogged,
+  isSneakHoldClimbableBlockName,
   readRawBlockProps,
   type BlockAxis,
   type BlockAttachFace,
@@ -53,6 +55,104 @@ import {
 } from './types.js';
 
 export { runWithTimeoutAndAbort, type TimeoutGuardResult } from './timeout-guard.js';
+
+const NON_SNEAK_CONTROLS = ['forward', 'back', 'left', 'right', 'jump', 'sprint'] as const;
+
+/**
+ * 判断 Bot 当前是否悬空挂在非脚手架的可攀爬方块（梯子/藤蔓等）上，需要保持 `sneak=true` 防止滑落。
+ * 严格排除：脚手架、水体/岩浆、载具中、已着地（`onGround === true`）、含水梯子与脚下为脚手架的场景。
+ */
+export function isBotSuspendedOnLadder(bot: McBotLike | null | undefined): boolean {
+  if (bot === null || bot === undefined || typeof bot.blockAt !== 'function') return false;
+  const ent = bot.entity;
+  const pos = ent?.position;
+  if (
+    ent === null ||
+    ent === undefined ||
+    pos === undefined ||
+    pos === null ||
+    !Number.isFinite(pos.x) ||
+    !Number.isFinite(pos.y) ||
+    !Number.isFinite(pos.z)
+  ) {
+    return false;
+  }
+  if (Reflect.get(bot as object, 'vehicle') != null) return false;
+  if (
+    Reflect.get(bot as object, 'isInWater') === true ||
+    Reflect.get(ent as object, 'isInWater') === true ||
+    Reflect.get(ent as object, 'isInLava') === true
+  ) {
+    return false;
+  }
+  const rawOnGround = Reflect.get(ent as object, 'onGround');
+  if (rawOnGround === true) return false;
+
+  const fx = Math.floor(pos.x);
+  const fy = Math.floor(pos.y);
+  const fz = Math.floor(pos.z);
+  let feetBlk: McBlockView | null = null;
+  let belowBlk: McBlockView | null = null;
+  try {
+    feetBlk = bot.blockAt(toVec3(bot, { x: fx, y: fy, z: fz })) ?? null;
+    belowBlk = bot.blockAt(toVec3(bot, { x: fx, y: fy - 1, z: fz })) ?? null;
+  } catch {
+    return false;
+  }
+  if (feetBlk === null) return false;
+  if (
+    rawOnGround === undefined &&
+    pos.y - fy <= 0.12 &&
+    belowBlk !== null &&
+    belowBlk.boundingBox === 'block'
+  ) {
+    return false;
+  }
+  if (belowBlk !== null && normalizeMcBlockName(belowBlk.name) === 'scaffolding') {
+    return false;
+  }
+  return isSneakHoldClimbableBlockName(feetBlk.name) && !isBlockWaterlogged(feetBlk);
+}
+
+/**
+ * 清理 Bot 移动控制按键；若正悬空挂在梯子/藤蔓上，保留 `sneak=true` 防滑落。
+ * 返回本次是否保留了梯子抓稳状态。
+ */
+export function clearControlsPreservingLadderHold(bot: McBotLike | null | undefined): boolean {
+  if (bot === null || bot === undefined) return false;
+  const holdLadder = isBotSuspendedOnLadder(bot);
+  if (typeof bot.setControlState === 'function') {
+    for (const ctrl of NON_SNEAK_CONTROLS) {
+      try {
+        bot.setControlState(ctrl, false);
+      } catch {
+        /* 忽略底层控制异常 */
+      }
+    }
+    if (!holdLadder) {
+      try {
+        bot.setControlState('sneak', false);
+      } catch {
+        /* 忽略底层控制异常 */
+      }
+    }
+  }
+  if (!holdLadder && typeof bot.clearControlStates === 'function') {
+    try {
+      bot.clearControlStates();
+    } catch {
+      /* 忽略底层断线异常 */
+    }
+  }
+  if (holdLadder && typeof bot.setControlState === 'function') {
+    try {
+      bot.setControlState('sneak', true);
+    } catch {
+      /* 忽略底层控制异常 */
+    }
+  }
+  return holdLadder;
+}
 
 /** 方块坐标。 */
 export interface BlockPos {
@@ -2596,127 +2696,146 @@ export function digBlock(
       return outcomeUnknown('挖掘前方块已卸载，无法发起挖掘');
     }
 
-    // 挖掘前先将视线对准目标方块中心
-    const blockCenter: BlockPos = {
-      x: resolved.pos.x + 0.5,
-      y: resolved.pos.y + 0.5,
-      z: resolved.pos.z + 0.5,
-    };
-    if (typeof bot.lookAt === 'function') {
-      const lookRes = await lookAtWithTimeoutGuard(bot, toVec3(bot, blockCenter), ctx, 1_000);
-      if (lookRes.interruptedReason !== null) {
-        return interrupted(lookRes.interruptedReason);
+    // 挖掘前先将视线对准目标方块中心；若正悬空挂在梯子/藤蔓上则先潜行抓稳
+    const holdLadderForDig =
+      isBotSuspendedOnLadder(bot) && typeof bot.setControlState === 'function';
+    if (holdLadderForDig) {
+      try {
+        bot.setControlState!('sneak', true);
+      } catch {
+        /* ignore */
       }
-    } else {
-      await faceBlock(bot, resolved.pos);
     }
-
-    const afterLook = ctx.checkAlive();
-    if (!afterLook.ok) {
-      return interrupted(afterLook.reason);
-    }
-
-    // 陆地刚落脚/踩台阶瞬间可能短暂 onGround=false（触发 5x 滞空惩罚），最多等 250ms 等着地稳定
-    const digEnt = bot.entity;
-    const isDryLandAirborne =
-      digEnt !== undefined &&
-      digEnt !== null &&
-      Reflect.get(digEnt, 'onGround') === false &&
-      Reflect.get(bot as object, 'isInWater') !== true &&
-      Reflect.get(digEnt, 'isInWater') !== true &&
-      Reflect.get(bot as object, 'vehicle') == null &&
-      (!Number.isFinite(ctx.remainingMs) || ctx.remainingMs > 600);
-    if (isDryLandAirborne && digEnt.position !== undefined) {
-      const feetPos = {
-        x: Math.floor(digEnt.position.x),
-        y: Math.floor(digEnt.position.y),
-        z: Math.floor(digEnt.position.z),
+    try {
+      const blockCenter: BlockPos = {
+        x: resolved.pos.x + 0.5,
+        y: resolved.pos.y + 0.5,
+        z: resolved.pos.z + 0.5,
       };
-      const feetName = normalizeMcBlockName(bot.blockAt(toVec3(bot, feetPos))?.name);
-      const isNonGroundMedium =
-        feetName === 'water' ||
-        feetName === 'flowing_water' ||
-        feetName === 'lava' ||
-        feetName === 'flowing_lava' ||
-        feetName === 'ladder' ||
-        feetName === 'vine' ||
-        feetName === 'scaffolding' ||
-        feetName === 'weeping_vines' ||
-        feetName === 'twisting_vines';
-      if (!isNonGroundMedium) {
-        const settleDeadline = Date.now() + 250;
-        while (Date.now() < settleDeadline) {
-          if (Reflect.get(digEnt, 'onGround') !== false) break;
-          if (!ctx.checkAlive().ok || ctx.signal?.aborted) break;
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          });
+      if (typeof bot.lookAt === 'function') {
+        const lookRes = await lookAtWithTimeoutGuard(bot, toVec3(bot, blockCenter), ctx, 1_000);
+        if (lookRes.interruptedReason !== null) {
+          return interrupted(lookRes.interruptedReason);
         }
-        const afterSettle = ctx.checkAlive();
-        if (!afterSettle.ok) {
-          return interrupted(afterSettle.reason);
-        }
-        if (ctx.signal?.aborted) {
-          const reason =
-            typeof ctx.signal.reason === 'string' && ctx.signal.reason.trim() !== ''
-              ? ctx.signal.reason
-              : 'interrupted';
-          return interrupted(reason);
-        }
+      } else {
+        await faceBlock(bot, resolved.pos);
       }
-    }
 
-    const digBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 35_000) : 12_000;
-    const digRes = await runWithTimeoutAndAbort(
-      () => bot.dig(digBlockObj, true),
-      digBudgetMs,
-      ctx,
-      () => {
-        if (typeof bot.stopDigging === 'function') {
-          try {
-            bot.stopDigging();
-          } catch {
-            // ignore
+      const afterLook = ctx.checkAlive();
+      if (!afterLook.ok) {
+        return interrupted(afterLook.reason);
+      }
+
+      // 陆地刚落脚/踩台阶瞬间可能短暂 onGround=false（触发 5x 滞空惩罚），最多等 250ms 等着地稳定
+      const digEnt = bot.entity;
+      const isDryLandAirborne =
+        digEnt !== undefined &&
+        digEnt !== null &&
+        Reflect.get(digEnt, 'onGround') === false &&
+        Reflect.get(bot as object, 'isInWater') !== true &&
+        Reflect.get(digEnt, 'isInWater') !== true &&
+        Reflect.get(bot as object, 'vehicle') == null &&
+        (!Number.isFinite(ctx.remainingMs) || ctx.remainingMs > 600);
+      if (isDryLandAirborne && digEnt.position !== undefined) {
+        const feetPos = {
+          x: Math.floor(digEnt.position.x),
+          y: Math.floor(digEnt.position.y),
+          z: Math.floor(digEnt.position.z),
+        };
+        const feetName = normalizeMcBlockName(bot.blockAt(toVec3(bot, feetPos))?.name);
+        const isNonGroundMedium =
+          feetName === 'water' ||
+          feetName === 'flowing_water' ||
+          feetName === 'lava' ||
+          feetName === 'flowing_lava' ||
+          feetName === 'ladder' ||
+          feetName === 'vine' ||
+          feetName === 'scaffolding' ||
+          feetName === 'weeping_vines' ||
+          feetName === 'twisting_vines';
+        if (!isNonGroundMedium) {
+          const settleDeadline = Date.now() + 250;
+          while (Date.now() < settleDeadline) {
+            if (Reflect.get(digEnt, 'onGround') !== false) break;
+            if (!ctx.checkAlive().ok || ctx.signal?.aborted) break;
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 50);
+            });
+          }
+          const afterSettle = ctx.checkAlive();
+          if (!afterSettle.ok) {
+            return interrupted(afterSettle.reason);
+          }
+          if (ctx.signal?.aborted) {
+            const reason =
+              typeof ctx.signal.reason === 'string' && ctx.signal.reason.trim() !== ''
+                ? ctx.signal.reason
+                : 'interrupted';
+            return interrupted(reason);
           }
         }
-      },
-    );
-    if (!digRes.ok) {
-      const afterErr = bot.blockAt(toVec3(bot, resolved.pos));
-      if (digRes.kind === 'interrupted') {
-        if (afterErr !== null && afterErr.name !== beforeName) {
-          return success({ handle, before: beforeName, after: afterErr.name, note: '中断但方块已变化' });
-        }
-        return interrupted(digRes.reason);
       }
-      if (digRes.kind === 'timeout') {
+
+      const digBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 35_000) : 12_000;
+      const digRes = await runWithTimeoutAndAbort(
+        () => bot.dig(digBlockObj, true),
+        digBudgetMs,
+        ctx,
+        () => {
+          if (typeof bot.stopDigging === 'function') {
+            try {
+              bot.stopDigging();
+            } catch {
+              // ignore
+            }
+          }
+        },
+      );
+      if (!digRes.ok) {
+        const afterErr = bot.blockAt(toVec3(bot, resolved.pos));
+        if (digRes.kind === 'interrupted') {
+          if (afterErr !== null && afterErr.name !== beforeName) {
+            return success({ handle, before: beforeName, after: afterErr.name, note: '中断但方块已变化' });
+          }
+          return interrupted(digRes.reason);
+        }
+        if (digRes.kind === 'timeout') {
+          if (afterErr === null) {
+            return outcomeUnknown(`挖掘超时且区块已卸载：${digRes.reason}`);
+          }
+          if (afterErr.name !== beforeName) {
+            return success({ handle, before: beforeName, after: afterErr.name, note: '超时但方块已变化' });
+          }
+          return timedOut('挖掘超时: ' + digRes.reason);
+        }
         if (afterErr === null) {
-          return outcomeUnknown(`挖掘超时且区块已卸载：${digRes.reason}`);
+          return outcomeUnknown(`挖掘抛错且区块已卸载：${digRes.reason}`);
         }
         if (afterErr.name !== beforeName) {
-          return success({ handle, before: beforeName, after: afterErr.name, note: '超时但方块已变化' });
+          return success({ handle, before: beforeName, after: afterErr.name, note: '抛错但方块已变化' });
         }
-        return timedOut('挖掘超时: ' + digRes.reason);
+        return failure(digRes.reason);
       }
-      if (afterErr === null) {
-        return outcomeUnknown(`挖掘抛错且区块已卸载：${digRes.reason}`);
+
+      const after = bot.blockAt(toVec3(bot, resolved.pos));
+      if (after === null) {
+        return outcomeUnknown('挖掘后区块卸载，无法确认结果');
       }
-      if (afterErr.name !== beforeName) {
-        return success({ handle, before: beforeName, after: afterErr.name, note: '抛错但方块已变化' });
+
+      if (after.name === beforeName) {
+        return outcomeUnknown(`dig 返回但方块仍是 ${beforeName}（可能服务器尚未处理）`);
       }
-      return failure(digRes.reason);
-    }
 
-    const after = bot.blockAt(toVec3(bot, resolved.pos));
-    if (after === null) {
-      return outcomeUnknown('挖掘后区块卸载，无法确认结果');
+      return success({ handle, before: beforeName, after: after.name });
+    } finally {
+      if (holdLadderForDig && !isBotSuspendedOnLadder(bot)) {
+        try {
+          bot.setControlState!('sneak', false);
+        } catch {
+          /* ignore */
+        }
+      }
     }
-
-    if (after.name === beforeName) {
-      return outcomeUnknown(`dig 返回但方块仍是 ${beforeName}（可能服务器尚未处理）`);
-    }
-
-    return success({ handle, before: beforeName, after: after.name });
   };
 }
 
@@ -3293,114 +3412,126 @@ export function placeBlock(
     const isStillReplaceable = (name: string): boolean =>
       isAirBlockName(name) || isReplaceableFluidBlockName(name) || isStillUnchangedCover(name);
 
-    let lastFailure: PrimitiveResult | null = null;
-    for (let candIdx = 0; candIdx < candidates.length; candIdx += 1) {
-      const support = candidates[candIdx]!;
-      const hasMoreCandidates = candIdx + 1 < candidates.length;
-
-      const refBeforeBlock = bot.blockAt(toVec3(bot, support.refPos));
-      const refBeforeName =
-        refBeforeBlock !== null ? normalizeMcBlockName(refBeforeBlock.name) : '';
-      const detectMisplacedAtSupport = (): {
-        readonly misplacedPosition: BlockPos;
-        readonly misplacedBlock: string;
-      } | null => {
-        if (snapshotName === null) return null;
-        const refAfter = bot.blockAt(toVec3(bot, support.refPos));
-        if (refAfter === null) return null;
-        const refAfterNorm = normalizeMcBlockName(refAfter.name);
-        if (refAfterNorm === refBeforeName) return null;
-        if (!isPlacedBlockMatch(snapshotName, refAfter.name)) return null;
-        return {
-          misplacedPosition: {
-            x: support.refPos.x,
-            y: support.refPos.y,
-            z: support.refPos.z,
-          },
-          misplacedBlock: refAfter.name,
-        };
-      };
-
-      const lookTarget = facing !== null ? resolvePlacementLook(held.name, facing, support.faceVector) : null;
-      if (lookTarget !== null && typeof bot.look === 'function') {
-        await bot.look(lookTarget.yaw, lookTarget.pitch, true).catch(() => {});
-        if (typeof bot.waitForTicks === 'function') {
-          await bot.waitForTicks(1).catch(() => {});
-        }
-        const afterDirLook = ctx.checkAlive();
-        if (!afterDirLook.ok) return interrupted(afterDirLook.reason);
-      }
-
-      const heldNorm = normalizeMcBlockName(held.name);
-      const isInteractiveSupport = refBeforeBlock !== null && isInteractiveSupportBlock(refBeforeBlock);
-      const isScaffoldingOnScaffolding =
-        heldNorm === 'scaffolding' && refBeforeName === 'scaffolding';
-      if (isScaffoldingOnScaffolding && lookTarget === null && typeof bot.lookAt === 'function') {
-        await bot
-          .lookAt(
-            toVec3(bot, {
-              x: support.refPos.x + 0.5 + support.faceVector.x * 0.5,
-              y: support.refPos.y + 0.5 + support.faceVector.y * 0.5,
-              z: support.refPos.z + 0.5 + support.faceVector.z * 0.5,
-            }),
-            true,
-          )
-          .catch(() => {});
-        const afterScafLook = ctx.checkAlive();
-        if (!afterScafLook.ok) return interrupted(afterScafLook.reason);
-      }
-
-      const placeBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 10_000) : 10_000;
-      const useOptionsPlace =
-        (lookTarget !== null || effectiveHalf !== null || isScaffoldingOnScaffolding) &&
-        typeof bot._placeBlockWithOptions === 'function';
-      const needSneakForPlace =
-        (isInteractiveSupport || isScaffoldingOnScaffolding) &&
-        typeof bot.setControlState === 'function';
-      if (needSneakForPlace) {
-        try {
-          bot.setControlState!('sneak', true);
-        } catch {
-          /* ignore */
-        }
-        if (isInteractiveSupport && typeof bot.waitForTicks === 'function') {
-          await bot.waitForTicks(1).catch(() => {});
-        }
-        const afterSneak = ctx.checkAlive();
-        if (!afterSneak.ok) {
-          try {
-            bot.setControlState!('sneak', false);
-          } catch {
-            /* ignore */
-          }
-          return interrupted(afterSneak.reason);
-        }
-      }
-      let placeRes: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
+    const suspendedOnLadder =
+      isBotSuspendedOnLadder(bot) && typeof bot.setControlState === 'function';
+    if (suspendedOnLadder) {
       try {
-        placeRes = await runWithTimeoutAndAbort(
-          () =>
-            useOptionsPlace
-              ? bot._placeBlockWithOptions!(support.referenceBlock, support.faceVector, {
-                  swingArm: 'right',
-                  ...(lookTarget !== null || isScaffoldingOnScaffolding
-                    ? { forceLook: 'ignore' as const }
-                    : {}),
-                  ...(effectiveHalf !== null ? { half: effectiveHalf } : {}),
-                })
-              : bot.placeBlock(support.referenceBlock, support.faceVector),
-          placeBudgetMs,
-          ctx,
-        );
-      } finally {
+        bot.setControlState!('sneak', true);
+      } catch {
+        /* ignore */
+      }
+    }
+    let lastFailure: PrimitiveResult | null = null;
+    try {
+      for (let candIdx = 0; candIdx < candidates.length; candIdx += 1) {
+        const support = candidates[candIdx]!;
+        const hasMoreCandidates = candIdx + 1 < candidates.length;
+
+        const refBeforeBlock = bot.blockAt(toVec3(bot, support.refPos));
+        const refBeforeName =
+          refBeforeBlock !== null ? normalizeMcBlockName(refBeforeBlock.name) : '';
+        const detectMisplacedAtSupport = (): {
+          readonly misplacedPosition: BlockPos;
+          readonly misplacedBlock: string;
+        } | null => {
+          if (snapshotName === null) return null;
+          const refAfter = bot.blockAt(toVec3(bot, support.refPos));
+          if (refAfter === null) return null;
+          const refAfterNorm = normalizeMcBlockName(refAfter.name);
+          if (refAfterNorm === refBeforeName) return null;
+          if (!isPlacedBlockMatch(snapshotName, refAfter.name)) return null;
+          return {
+            misplacedPosition: {
+              x: support.refPos.x,
+              y: support.refPos.y,
+              z: support.refPos.z,
+            },
+            misplacedBlock: refAfter.name,
+          };
+        };
+
+        const lookTarget = facing !== null ? resolvePlacementLook(held.name, facing, support.faceVector) : null;
+        if (lookTarget !== null && typeof bot.look === 'function') {
+          await bot.look(lookTarget.yaw, lookTarget.pitch, true).catch(() => {});
+          if (typeof bot.waitForTicks === 'function') {
+            await bot.waitForTicks(1).catch(() => {});
+          }
+          const afterDirLook = ctx.checkAlive();
+          if (!afterDirLook.ok) return interrupted(afterDirLook.reason);
+        }
+
+        const heldNorm = normalizeMcBlockName(held.name);
+        const isInteractiveSupport = refBeforeBlock !== null && isInteractiveSupportBlock(refBeforeBlock);
+        const isScaffoldingOnScaffolding =
+          heldNorm === 'scaffolding' && refBeforeName === 'scaffolding';
+        if (isScaffoldingOnScaffolding && lookTarget === null && typeof bot.lookAt === 'function') {
+          await bot
+            .lookAt(
+              toVec3(bot, {
+                x: support.refPos.x + 0.5 + support.faceVector.x * 0.5,
+                y: support.refPos.y + 0.5 + support.faceVector.y * 0.5,
+                z: support.refPos.z + 0.5 + support.faceVector.z * 0.5,
+              }),
+              true,
+            )
+            .catch(() => {});
+          const afterScafLook = ctx.checkAlive();
+          if (!afterScafLook.ok) return interrupted(afterScafLook.reason);
+        }
+
+        const placeBudgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 10_000) : 10_000;
+        const useOptionsPlace =
+          (lookTarget !== null || effectiveHalf !== null || isScaffoldingOnScaffolding) &&
+          typeof bot._placeBlockWithOptions === 'function';
+        const needSneakForPlace =
+          (suspendedOnLadder || isInteractiveSupport || isScaffoldingOnScaffolding) &&
+          typeof bot.setControlState === 'function';
         if (needSneakForPlace) {
           try {
-            bot.setControlState!('sneak', false);
+            bot.setControlState!('sneak', true);
           } catch {
             /* ignore */
           }
+          if (isInteractiveSupport && typeof bot.waitForTicks === 'function') {
+            await bot.waitForTicks(1).catch(() => {});
+          }
+          const afterSneak = ctx.checkAlive();
+          if (!afterSneak.ok) {
+            if (!isBotSuspendedOnLadder(bot)) {
+              try {
+                bot.setControlState!('sneak', false);
+              } catch {
+                /* ignore */
+              }
+            }
+            return interrupted(afterSneak.reason);
+          }
         }
-      }
+        let placeRes: Awaited<ReturnType<typeof runWithTimeoutAndAbort>>;
+        try {
+          placeRes = await runWithTimeoutAndAbort(
+            () =>
+              useOptionsPlace
+                ? bot._placeBlockWithOptions!(support.referenceBlock, support.faceVector, {
+                    swingArm: 'right',
+                    ...(lookTarget !== null || isScaffoldingOnScaffolding
+                      ? { forceLook: 'ignore' as const }
+                      : {}),
+                    ...(effectiveHalf !== null ? { half: effectiveHalf } : {}),
+                  })
+                : bot.placeBlock(support.referenceBlock, support.faceVector),
+            placeBudgetMs,
+            ctx,
+          );
+        } finally {
+          if (needSneakForPlace && !isBotSuspendedOnLadder(bot)) {
+            try {
+              bot.setControlState!('sneak', false);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
 
       if (!placeRes.ok) {
         if (placeRes.kind === 'interrupted') {
@@ -3550,7 +3681,16 @@ export function placeBlock(
       });
     }
 
-    return lastFailure ?? failure('放置失败：所有候选依附面均未生效');
+      return lastFailure ?? failure('放置失败：所有候选依附面均未生效');
+    } finally {
+      if (suspendedOnLadder && !isBotSuspendedOnLadder(bot)) {
+        try {
+          bot.setControlState!('sneak', false);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   };
 }
 

@@ -27,8 +27,9 @@ const { AStarPlanner } = await importDist('cerebellum/planner/index.js');
 const { normalizeStartBlockPos } = await importDist('cerebellum/planner/moves.js');
 const { VirtualWorldReader } = await importDist('cerebellum/planner/virtual-world.js');
 const { DigSafetyEvaluator, ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
-const { buildDefaultExecutorActions } = await importDist('primitives/movement.js');
-const { installScaffoldingPhysicsPatch } = await importDist('index.js');
+const { buildDefaultExecutorActions, navigateTo } = await importDist('primitives/movement.js');
+const { clearControlsPreservingLadderHold } = await importDist('primitives/world.js');
+const { createDefaultCerebellumMovementBackend, installScaffoldingPhysicsPatch } = await importDist('index.js');
 
 const minecraftData = require('minecraft-data');
 const prismarineBlock = require('prismarine-block');
@@ -3187,6 +3188,90 @@ await test('26. 1x1 梯子竖井顶沿防卡死：normalizeStartBlockPos 保留�
   const repDown = await executor.execute(shaftBot, planDown, goalBottom, defaultActions(), { maxReplans: 0, timeoutMs: 10000 });
   assert.equal(repDown.outcome, 'success', `站在梯子顶沿时应主动挪离 0.1875 凸沿并顺利下滑到底: ${JSON.stringify(repDown)}`);
   assert.ok(shaftBot.entity.position.y <= 71.2, `终态 y 应降到井底 <=71.2，实际=${shaftBot.entity.position.y}`);
+});
+
+// -------------------------------------------------------------------------
+// 27. 1x1 梯子竖井攀爬防滑落（sneak 抓稳）与终步高度齐平（根治 0.08 格假 no_path）
+// -------------------------------------------------------------------------
+await test('27. 1x1 梯子竖井攀爬终步到位且保持 sneak 防滑落（绝不对脚手架误按 sneak）', async () => {
+  const planner = new AStarPlanner();
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+  const buildShaftBot = (startPos) =>
+    createPhysicsBot({
+      position: startPos,
+      yaw: 0,
+      blockResolver: (x, y, z) => {
+        if (y <= 71) return makeBlock121('cobblestone', { x, y, z });
+        if (x === 0 && z === 0 && y >= 72 && y <= 91) {
+          return makeBlock121('ladder', { x, y, z }, { facing: 'south', waterlogged: false });
+        }
+        if (x === 0 && z === 0 && y >= 92 && y <= 94) {
+          return makeBlock121('air', { x, y, z });
+        }
+        if (Math.abs(x) <= 1 && Math.abs(z) <= 1 && y >= 72 && y <= 95) {
+          return makeBlock121('cobblestone', { x, y, z });
+        }
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+
+  // 1) AStarPlanner + MovementExecutor 爬向 y=93(vt=2) -> 终步达 y>=90.99、sneak=true、静止 30 ticks 不下滑
+  {
+    const bot = buildShaftBot({ x: 0.5, y: 72, z: 0.6 });
+    const goal = { kind: 'near', x: 0.5, y: 93, z: -0.5, tolerance: 2.8, verticalTolerance: 2 };
+    const plan = planner.plan(bot, bot.entity.position, goal, { allowDig: false, allowPlace: false });
+    assert.equal(plan.status, 'success', `梯子竖井规划失败: ${plan.failureReason ?? ''}`);
+    const rep = await executor.execute(bot, plan, goal, defaultActions(), { maxReplans: 0, timeoutMs: 20000 });
+    assert.equal(rep.outcome, 'success', `梯子竖井爬升失败: ${JSON.stringify(rep)}`);
+    assert.ok(bot.entity.position.y >= 90.99, `终步爬梯应真正到达 >=90.99，实际=${bot.entity.position.y}`);
+    assert.equal(bot.controlState.sneak, true, '悬空停在梯子上时应保持 sneak=true 抓稳');
+    const yHold = bot.entity.position.y;
+    await bot.waitForTicks(30);
+    assert.ok(bot.entity.position.y >= yHold - 0.05 && bot.entity.position.y >= 90.95, `空闲 30 ticks 后不应滑落，yHold=${yHold}, yAfter=${bot.entity.position.y}`);
+  }
+
+  // 2) navigateTo 同样应对 y=93(vt=2, tol=2.8) 与 y=91(vt=1, tol=2, precisionFirst=true) 一次成功并保持 sneak=true
+  {
+    const backend = createDefaultCerebellumMovementBackend();
+    const bot1 = buildShaftBot({ x: 0.5, y: 83, z: 0.6 });
+    const res1 = await navigateTo(bot1)(
+      { position: { x: 0.5, y: 93, z: -0.5 }, tolerance: 2.8, verticalTolerance: 2, timeoutMs: 15000 },
+      { checkAlive: () => ({ ok: true }), remainingMs: 15000, cerebellumBackend: backend, plannerOptions: { allowDig: false, allowPlace: false } },
+    );
+    assert.equal(res1.outcome, 'success', `navigateTo(y=93,vt=2) 不应误报 no_path: ${JSON.stringify(res1)}`);
+    assert.ok(bot1.entity.position.y >= 90.95, `navigateTo(y=93,vt=2) 终态 y 应 >=90.95，实际=${bot1.entity.position.y}`);
+    assert.equal(bot1.controlState.sneak, true, 'navigateTo 悬停梯子结束时应保持 sneak=true');
+
+    const bot2 = buildShaftBot({ x: 0.5, y: 83, z: 0.6 });
+    const res2 = await navigateTo(bot2)(
+      { position: { x: 0.5, y: 91, z: 0.5 }, tolerance: 2, verticalTolerance: 1, precisionFirst: true, timeoutMs: 15000 },
+      { checkAlive: () => ({ ok: true }), remainingMs: 15000, cerebellumBackend: backend, plannerOptions: { allowDig: false, allowPlace: false } },
+    );
+    assert.equal(res2.outcome, 'success', `navigateTo(y=91,precisionFirst) 应命中精确档一次成功: ${JSON.stringify(res2)}`);
+    assert.equal(res2.output?.precisionTier, 'exact', `梯子目标格应命中 exact 精确档，实际=${JSON.stringify(res2.output)}`);
+    assert.ok(bot2.entity.position.y >= 90.95, `navigateTo(y=91) 终态 y 应 >=90.95，实际=${bot2.entity.position.y}`);
+    assert.equal(bot2.controlState.sneak, true, 'navigateTo(y=91) 结束时应保持 sneak=true');
+  }
+
+  // 3) 脚手架上调用 clearControlsPreservingLadderHold 绝不得保留 sneak=true
+  {
+    const scafBot = createPhysicsBot({
+      position: { x: 0.5, y: 74, z: 0.5 },
+      yaw: 0,
+      blockResolver: (x, y, z) => {
+        if (y <= 71) return makeBlock121('stone', { x, y, z });
+        if (x === 0 && z === 0 && y >= 72 && y <= 76) {
+          return makeBlock121('scaffolding', { x, y, z }, { waterlogged: false, distance: 0, bottom: false });
+        }
+        return makeBlock121('air', { x, y, z });
+      },
+    });
+    scafBot.entity.onGround = false;
+    scafBot.setControlState('sneak', true);
+    const held = clearControlsPreservingLadderHold(scafBot);
+    assert.equal(held, false, '脚手架绝不得判定为需要 sneak 抓稳');
+    assert.equal(scafBot.controlState.sneak, false, '脚手架清键后必须释放 sneak=false');
+  }
 });
 
 console.log(`\n汇总：${totalChecks} 项，失败 ${failedChecks} 项`);

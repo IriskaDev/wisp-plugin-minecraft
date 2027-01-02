@@ -69,11 +69,25 @@ export async function run(api, params) {
     if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
     const vNow = typeof api.sense.vitals === 'function' ? await api.sense.vitals() : null;
     if (vNow?.position && typeof api.actions.moveNear === 'function') {
-      const d = Math.hypot(vNow.position.x - (pos.x + 0.5), vNow.position.y - (pos.y + 0.5), vNow.position.z - (pos.z + 0.5));
+      const feetD = Math.hypot(vNow.position.x - (pos.x + 0.5), vNow.position.y - (pos.y + 0.5), vNow.position.z - (pos.z + 0.5));
+      const eyeD = Math.hypot(vNow.position.x - (pos.x + 0.5), vNow.position.y + 1.62 - (pos.y + 0.5), vNow.position.z - (pos.z + 0.5));
+      const d = Math.min(feetD, eyeD);
       if (d > 4.0) {
         const allowExplicitGates = p.allowFenceGates === true;
+        const moveTarget =
+          face === 'north'
+            ? { x: pos.x + 0.5, y: pos.y, z: pos.z - 0.5 }
+            : face === 'south'
+              ? { x: pos.x + 0.5, y: pos.y, z: pos.z + 1.5 }
+              : face === 'west'
+                ? { x: pos.x - 0.5, y: pos.y, z: pos.z + 0.5 }
+                : face === 'east'
+                  ? { x: pos.x + 1.5, y: pos.y, z: pos.z + 0.5 }
+                  : face === 'bottom'
+                    ? { x: pos.x + 0.5, y: pos.y - 1, z: pos.z + 0.5 }
+                    : { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 };
         let mv = await api.actions.moveNear({
-          position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 },
+          position: moveTarget,
           distance: 2.8,
           ...(allowExplicitGates ? { allowFenceGates: true } : {}),
           timeoutMs: 7000,
@@ -86,7 +100,7 @@ export async function run(api, params) {
           (mv?.reason === 'fence_gate_blocked' || mv?.reason === 'no_path')
         ) {
           mv = await api.actions.moveNear({
-            position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 },
+            position: moveTarget,
             distance: 2.8,
             allowFenceGates: true,
             timeoutMs: 7000,

@@ -21,6 +21,7 @@
 
 import { waitAbortable } from '../../primitives/types.js';
 import {
+  clearControlsPreservingLadderHold,
   isDoorBlockName,
   isFenceGateBlockName,
   readBlockProperties,
@@ -691,7 +692,11 @@ function isStepSatisfied(input: {
       if (isVerticalClimbUpStep(step)) {
         const exitingScaffoldingTop =
           isScaffoldingBlockAt(bot, step.from, adapter) && !isScaffoldingBlockAt(bot, step.to, adapter);
-        const minY = exitingScaffoldingTop ? step.to.y - 1e-5 : step.to.y - 0.08;
+        const minY = exitingScaffoldingTop
+          ? step.to.y - 1e-5
+          : isFinalStep
+            ? step.to.y - 1e-3
+            : step.to.y - 0.08;
         if (exitingScaffoldingTop && isFinalStep) {
           return pos.y >= minY && pos.y <= step.to.y + 0.85 && (onGround || vel.y <= 0.05);
         }
@@ -2401,6 +2406,7 @@ export class MovementExecutor implements MovementExecutorLike {
       return { ok: true };
     };
 
+    let preserveLadderOnExit = false;
     try {
       while (true) {
         while (stepIdx < activeMoves.length) {
@@ -2411,14 +2417,15 @@ export class MovementExecutor implements MovementExecutorLike {
           }
 
           if (actions.canPause?.() === true) {
-            clearAllControls(bot);
+            clearControlsPreservingLadderHold(bot);
             await waitOneSlice();
             prevPos = readPosition(bot);
             continue;
           }
 
           if (activeElapsedMs >= timeoutMs) {
-            clearAllControls(bot);
+            preserveLadderOnExit = true;
+            clearControlsPreservingLadderHold(bot);
             await flushPendingGateCloses({ isFinalFlush: true });
             const curStep = activeMoves[stepIdx];
             return buildReport('timeout', {
@@ -2434,7 +2441,7 @@ export class MovementExecutor implements MovementExecutorLike {
           if (!blockOpsDone) {
             let replannedInOp = false;
             if (step.blockOps.length > 0) {
-              clearAllControls(bot);
+              clearControlsPreservingLadderHold(bot);
               for (const op of step.blockOps) {
                 const opRes = await runBlockOp(step, op);
                 if (!opRes.ok) {
@@ -2491,7 +2498,8 @@ export class MovementExecutor implements MovementExecutorLike {
                 totalMoves = completedMoves;
                 await flushPendingPatchBacks();
                 await flushPendingGateCloses({ isFinalFlush: true });
-                clearAllControls(bot);
+                preserveLadderOnExit = true;
+                clearControlsPreservingLadderHold(bot);
                 return buildReport('success');
               }
               activeMoves = shifted.plan.moves;
@@ -2738,10 +2746,15 @@ export class MovementExecutor implements MovementExecutorLike {
 
       await flushPendingPatchBacks();
       await flushPendingGateCloses({ isFinalFlush: true });
-      clearAllControls(bot);
+      preserveLadderOnExit = true;
+      clearControlsPreservingLadderHold(bot);
       return buildReport('success');
     } finally {
-      clearAllControls(bot);
+      if (preserveLadderOnExit) {
+        clearControlsPreservingLadderHold(bot);
+      } else {
+        clearAllControls(bot);
+      }
     }
   }
 }

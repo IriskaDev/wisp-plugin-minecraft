@@ -24,6 +24,7 @@ import {
   distanceTo,
   equipItem,
   findWornEquipmentSlot,
+  isBotSuspendedOnLadder,
   isDoorBlockName,
   isFenceGateBlockName,
   isRedstoneOnlyDoorName,
@@ -1833,115 +1834,135 @@ export function useItemOnBlock(
       bucketAim = aimCheck.aim;
     }
 
-    if (typeof bot.lookAt === 'function') {
-      const aim: BlockPos =
-        bucketAim ??
-        (usedItem === 'bucket' && isLiquidTarget
-          ? {
-              x: pos.x + 0.5,
-              y: pos.y + 0.5,
-              z: pos.z + 0.5,
-            }
-          : {
-              x: pos.x + 0.5 + faceVec.x * 0.5,
-              y: pos.y + 0.5 + faceVec.y * 0.5,
-              z: pos.z + 0.5 + faceVec.z * 0.5,
-            });
-      // 放置方向性方块（木门/楼梯/熔炉等）前必须等待旋转包真正发给服务端（force=false）
-      const lookRes = await lookAtWithTimeoutGuard(bot, new Vec3(aim.x, aim.y, aim.z), ctx, 1_000, { force: false });
-      if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
-    }
-
     const budgetMs = Number.isFinite(ctx.remainingMs) ? Math.min(ctx.remainingMs, 4_000) : 4_000;
     const heldCountBefore =
       typeof bot.heldItem?.count === 'number' && Number.isFinite(bot.heldItem.count)
         ? bot.heldItem.count
         : 1;
-    const isInPlaceTool =
-      usedItem.endsWith('_hoe') ||
-      usedItem === 'bone_meal' ||
-      usedItem.endsWith('_shovel') ||
-      usedItem.endsWith('_axe') ||
-      usedItem === 'shears' ||
-      usedItem === 'flint_and_steel' ||
-      usedItem === 'fire_charge' ||
-      usedItem === 'honeycomb' ||
-      usedItem === 'brush' ||
-      usedItem === 'glass_bottle' ||
-      usedItem === 'ender_eye' ||
-      usedItem === 'potion' ||
-      usedItem === 'water_bottle' ||
-      usedItem === 'glow_ink_sac' ||
-      usedItem === 'ink_sac' ||
-      usedItem.endsWith('_dye') ||
-      usedItem === 'name_tag' ||
-      usedItem === 'lead' ||
-      usedItem === 'firework_rocket' ||
-      usedItem === 'writable_book' ||
-      usedItem === 'written_book' ||
-      usedItem === 'music_disc' ||
-      usedItem.startsWith('music_disc_') ||
-      isCauldronTarget ||
-      isComposterTarget ||
-      (isJukeboxTarget && (usedItem === 'hand' || usedItem.startsWith('music_disc_'))) ||
-      (isFenceTarget && usedItem === 'lead');
-
-    if (isBucket && typeof bot.activateItem === 'function') {
-      const actItemRes = await runWithTimeoutAndAbort(
-        async () => {
-          bot.activateItem!(false);
-        },
-        Math.min(1_500, budgetMs),
-        ctx,
-      );
-      if (!actItemRes.ok) {
-        return actItemRes.kind === 'interrupted'
-          ? interrupted(actItemRes.reason)
-          : failure(actItemRes.reason);
+    const holdLadderForUse =
+      isBotSuspendedOnLadder(bot) && typeof bot.setControlState === 'function';
+    if (holdLadderForUse) {
+      try {
+        bot.setControlState!('sneak', true);
+      } catch {
+        /* ignore */
       }
-      if (typeof bot.waitForTicks === 'function') {
+    }
+    let destPos: BlockPos;
+    try {
+      if (typeof bot.lookAt === 'function') {
+        const aim: BlockPos =
+          bucketAim ??
+          (usedItem === 'bucket' && isLiquidTarget
+            ? {
+                x: pos.x + 0.5,
+                y: pos.y + 0.5,
+                z: pos.z + 0.5,
+              }
+            : {
+                x: pos.x + 0.5 + faceVec.x * 0.5,
+                y: pos.y + 0.5 + faceVec.y * 0.5,
+                z: pos.z + 0.5 + faceVec.z * 0.5,
+              });
+        // 放置方向性方块（木门/楼梯/熔炉等）前必须等待旋转包真正发给服务端（force=false）
+        const lookRes = await lookAtWithTimeoutGuard(bot, new Vec3(aim.x, aim.y, aim.z), ctx, 1_000, { force: false });
+        if (lookRes.interruptedReason !== null) return interrupted(lookRes.interruptedReason);
+      }
+
+      const isInPlaceTool =
+        usedItem.endsWith('_hoe') ||
+        usedItem === 'bone_meal' ||
+        usedItem.endsWith('_shovel') ||
+        usedItem.endsWith('_axe') ||
+        usedItem === 'shears' ||
+        usedItem === 'flint_and_steel' ||
+        usedItem === 'fire_charge' ||
+        usedItem === 'honeycomb' ||
+        usedItem === 'brush' ||
+        usedItem === 'glass_bottle' ||
+        usedItem === 'ender_eye' ||
+        usedItem === 'potion' ||
+        usedItem === 'water_bottle' ||
+        usedItem === 'glow_ink_sac' ||
+        usedItem === 'ink_sac' ||
+        usedItem.endsWith('_dye') ||
+        usedItem === 'name_tag' ||
+        usedItem === 'lead' ||
+        usedItem === 'firework_rocket' ||
+        usedItem === 'writable_book' ||
+        usedItem === 'written_book' ||
+        usedItem === 'music_disc' ||
+        usedItem.startsWith('music_disc_') ||
+        isCauldronTarget ||
+        isComposterTarget ||
+        (isJukeboxTarget && (usedItem === 'hand' || usedItem.startsWith('music_disc_'))) ||
+        (isFenceTarget && usedItem === 'lead');
+
+      if (isBucket && typeof bot.activateItem === 'function') {
+        const actItemRes = await runWithTimeoutAndAbort(
+          async () => {
+            bot.activateItem!(false);
+          },
+          Math.min(1_500, budgetMs),
+          ctx,
+        );
+        if (!actItemRes.ok) {
+          return actItemRes.kind === 'interrupted'
+            ? interrupted(actItemRes.reason)
+            : failure(actItemRes.reason);
+        }
+        if (typeof bot.waitForTicks === 'function') {
+          try {
+            await bot.waitForTicks(2);
+          } catch {
+            /* ignore */
+          }
+        }
+      } else if (isInPlaceTool && typeof bot.activateBlock === 'function') {
+        const actBlkRes = await runWithTimeoutAndAbort(
+          () => bot.activateBlock!(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
+          budgetMs,
+          ctx,
+        );
+        if (!actBlkRes.ok) {
+          return actBlkRes.kind === 'interrupted'
+            ? interrupted(actBlkRes.reason)
+            : actBlkRes.kind === 'timeout'
+              ? timedOut('use_item_timeout')
+              : failure(actBlkRes.reason);
+        }
+      } else {
+        const placeRes = await runWithTimeoutAndAbort(
+          () => bot.placeBlock(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
+          budgetMs,
+          ctx,
+        );
+        if (!placeRes.ok) {
+          return placeRes.kind === 'interrupted'
+            ? interrupted(placeRes.reason)
+            : placeRes.kind === 'timeout'
+              ? timedOut('use_item_timeout')
+              : failure(placeRes.reason);
+        }
+      }
+
+      const postUseAlive = ctx.checkAlive();
+      if (!postUseAlive.ok) return interrupted(postUseAlive.reason ?? 'interrupted');
+
+      destPos = {
+        x: pos.x + faceVec.x,
+        y: pos.y + faceVec.y,
+        z: pos.z + faceVec.z,
+      };
+    } finally {
+      if (holdLadderForUse && !isBotSuspendedOnLadder(bot)) {
         try {
-          await bot.waitForTicks(2);
+          bot.setControlState!('sneak', false);
         } catch {
           /* ignore */
         }
       }
-    } else if (isInPlaceTool && typeof bot.activateBlock === 'function') {
-      const actBlkRes = await runWithTimeoutAndAbort(
-        () => bot.activateBlock!(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
-        budgetMs,
-        ctx,
-      );
-      if (!actBlkRes.ok) {
-        return actBlkRes.kind === 'interrupted'
-          ? interrupted(actBlkRes.reason)
-          : actBlkRes.kind === 'timeout'
-            ? timedOut('use_item_timeout')
-            : failure(actBlkRes.reason);
-      }
-    } else {
-      const placeRes = await runWithTimeoutAndAbort(
-        () => bot.placeBlock(rawTarget, new Vec3(faceVec.x, faceVec.y, faceVec.z)),
-        budgetMs,
-        ctx,
-      );
-      if (!placeRes.ok) {
-        return placeRes.kind === 'interrupted'
-          ? interrupted(placeRes.reason)
-          : placeRes.kind === 'timeout'
-            ? timedOut('use_item_timeout')
-            : failure(placeRes.reason);
-      }
     }
-
-    const postUseAlive = ctx.checkAlive();
-    if (!postUseAlive.ok) return interrupted(postUseAlive.reason ?? 'interrupted');
-
-    const destPos: BlockPos = {
-      x: pos.x + faceVec.x,
-      y: pos.y + faceVec.y,
-      z: pos.z + faceVec.z,
-    };
     const afterRaw = bot.blockAt(toVec3(bot, pos));
     const aboveRaw = bot.blockAt(toVec3(bot, destPos));
     const afterBlock = afterRaw !== null ? normalizeName(afterRaw.name) : null;

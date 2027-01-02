@@ -33,10 +33,12 @@ import type {
 import { runWithTimeoutAndAbort } from './timeout-guard.js';
 import { waitAbortable, type Json, type PrimitiveContext, type PrimitiveResult, type ResolvedEntityPosition } from './types.js';
 import {
+  clearControlsPreservingLadderHold,
   digBlock,
   equipItem,
   extractMisplacedPlacement,
   hasClearWalkSight,
+  isBotSuspendedOnLadder,
   isDoorBlockName,
   isFenceGateBlockName,
   isRedstoneOnlyDoorName,
@@ -957,7 +959,7 @@ function isExactCellPotentiallyStandable(
   }
   return (
     below.semantics.isStandable ||
-    (!opts.requireDryLand && below.semantics.isSwimmableWater) ||
+    (!opts.requireDryLand && (below.semantics.isSwimmableWater || feet.semantics.isClimbable)) ||
     opts.allowPlace
   );
 }
@@ -1127,7 +1129,8 @@ async function navigateByCerebellum(
     tier: PrecisionTier,
   ): boolean => {
     const dy = Math.abs(pos.y - ty);
-    if (dy > tier.checkVertTol) return false;
+    const vertMargin = isBotSuspendedOnLadder(mcBot) ? 0.12 : 1e-3;
+    if (dy > tier.checkVertTol + vertMargin) return false;
     if (tier.isExact) {
       if (Math.floor(pos.x) !== tier.bx || Math.floor(pos.z) !== tier.bz) {
         return false;
@@ -1187,6 +1190,7 @@ async function navigateByCerebellum(
     };
   };
 
+  let preserveLadderOnExit = false;
   try {
     let partialAttempts = 0;
     let lastAttemptPos = start;
@@ -1238,7 +1242,8 @@ async function navigateByCerebellum(
       }
 
       if (isTierSatisfiedAt(curPos, activeTier)) {
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         return buildSuccessOutput(curPos, activeTier);
       }
 
@@ -1246,7 +1251,8 @@ async function navigateByCerebellum(
       if (remBudget < 50) {
         const moved = horizontalDistance(start, curPos);
         const rem = horizontalDistance(curPos, { x: tx, z: tz });
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         return {
           outcome: 'failure',
           reason: 'path_timeout',
@@ -1267,8 +1273,8 @@ async function navigateByCerebellum(
       const dynamicMaxIterations =
         basePlannerOpts.maxIterations ??
         Math.min(14_000, Math.max(minVertIterFloor, Math.round(horizontalDistance(curPos, { x: tx, z: tz }) * 180)));
-      // 同步 A* 规划前清零控制状态，防止规划耗时期间仍保持 forward/sprint 盲目冲刺或冲出脚手架边缘
-      bot.clearControlStates?.();
+      // 同步 A* 规划前清零控制状态（悬空挂梯时保留 sneak 防规划间隙下滑）
+      clearControlsPreservingLadderHold(mcBot);
       let plan: MovePlan = planner.plan(mcBot, curPos, goal, {
         ...basePlannerOpts,
         maxIterations: dynamicMaxIterations,
@@ -1282,7 +1288,7 @@ async function navigateByCerebellum(
         tierIdx + 1 < tiers.length &&
         (plan.status === 'partial' || plan.status === 'timeout')
       ) {
-        bot.clearControlStates?.();
+        clearControlsPreservingLadderHold(mcBot);
         if (tryAdvanceTier(curPos)) {
           continue;
         }
@@ -1322,7 +1328,8 @@ async function navigateByCerebellum(
       }
 
       if (plan.status === 'no_path' || (plan.moves.length === 0 && plan.status !== 'success')) {
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         const remAfterPlan = Math.min(ctx.remainingMs, deadlineMs - (Date.now() - started));
         if (
           (plan.status === 'no_path' ||
@@ -1353,7 +1360,8 @@ async function navigateByCerebellum(
       if (execBudget < 50) {
         const moved = horizontalDistance(start, curPos);
         const rem = horizontalDistance(curPos, { x: tx, z: tz });
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         return {
           outcome: 'failure',
           reason: 'path_timeout',
@@ -1499,7 +1507,8 @@ async function navigateByCerebellum(
         }
 
         if (isTierSatisfiedAt(settledPos, activeTier)) {
-          bot.clearControlStates?.();
+          preserveLadderOnExit = true;
+          clearControlsPreservingLadderHold(mcBot);
           return buildSuccessOutput(settledPos, activeTier);
         }
 
@@ -1510,7 +1519,8 @@ async function navigateByCerebellum(
           if (tryAdvanceTier(settledPos)) {
             continue;
           }
-          bot.clearControlStates?.();
+          preserveLadderOnExit = true;
+          clearControlsPreservingLadderHold(mcBot);
           return {
             outcome: 'failure',
             reason: 'target_not_dry_land',
@@ -1550,7 +1560,8 @@ async function navigateByCerebellum(
         if (tryAdvanceTier(settledPos)) {
           continue;
         }
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         if (effectivePlanStatus === 'timeout') {
           const moved = horizontalDistance(start, settledPos);
           return {
@@ -1569,7 +1580,8 @@ async function navigateByCerebellum(
       }
 
       if (report.outcome === 'timeout') {
-        bot.clearControlStates?.();
+        preserveLadderOnExit = true;
+        clearControlsPreservingLadderHold(mcBot);
         const moved = horizontalDistance(start, endPos);
         const rem = horizontalDistance(endPos, { x: tx, z: tz });
         return {
@@ -1593,7 +1605,8 @@ async function navigateByCerebellum(
         continue;
       }
 
-      bot.clearControlStates?.();
+      preserveLadderOnExit = true;
+      clearControlsPreservingLadderHold(mcBot);
       const moved = horizontalDistance(start, endPos);
       const rem = horizontalDistance(endPos, { x: tx, z: tz });
       const isTimeoutReason =
@@ -1622,7 +1635,11 @@ async function navigateByCerebellum(
       };
     }
   } finally {
-    bot.clearControlStates?.();
+    if (preserveLadderOnExit && !ctx.signal?.aborted && ctx.checkAlive().ok) {
+      clearControlsPreservingLadderHold(mcBot);
+    } else {
+      bot.clearControlStates?.();
+    }
   }
 }
 

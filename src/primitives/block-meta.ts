@@ -391,6 +391,12 @@ export function isClimbableBlockName(rawName: string | null | undefined): boolea
   return CLIMBABLE_EXACT.has(normalizeMcBlockName(rawName));
 }
 
+/** 是否需要按住潜行（`sneak`）抓稳防滑落的可攀爬方块（严格排除脚手架——脚手架按潜行会下沉）。 */
+export function isSneakHoldClimbableBlockName(rawName: string | null | undefined): boolean {
+  const n = normalizeMcBlockName(rawName);
+  return n !== 'scaffolding' && CLIMBABLE_EXACT.has(n);
+}
+
 /** 是否为 1.5 格高、正常步行不可直接迈上的栅栏/石墙。 */
 export function isFenceOrWallTallName(rawName: string | null | undefined): boolean {
   const n = normalizeMcBlockName(rawName);
