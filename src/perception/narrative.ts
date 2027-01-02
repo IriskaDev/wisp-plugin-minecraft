@@ -1346,7 +1346,11 @@ export function formatMcOutcomeReason(
     cleanDetail !== '' &&
     (cleanDetail.includes('ignoreDanger') ||
       cleanReason === 'item_not_in_chest' ||
-      cleanReason === 'unknown_item')
+      cleanReason === 'unknown_item' ||
+      ((cleanReason === 'out_of_reach' ||
+        cleanReason === 'no_scaffold_blocks' ||
+        cleanReason === 'ceiling_blocked') &&
+        /[\u4e00-\u9fff]/.test(cleanDetail)))
   ) {
     return sanitizeMcHumanText(cleanDetail);
   }

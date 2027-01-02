@@ -14072,6 +14072,305 @@ await test('68. CharacterRuntime 常规寻路默认禁过围栏/栅栏门、find
 });
 
 // -------------------------------------------------------------------------
+// 69. build_blueprint 高塔/悬挑建筑改进：诚实原因优先、禁跨塔沿摔落、多层平台逐级攀爬与可达层不被高处错块饿死
+// -------------------------------------------------------------------------
+await test('69. build_blueprint 高塔悬挑：诚实原因与高程指引、中层禁摔落/禁超远跳、高层平台攀爬与高处错块不饿死可达施工', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const bbCode = builtins.get('build_blueprint').code;
+
+  // 69a. 模拟 spider_dark_tower (y=70..106)：地面 y=72 背包充足但有少量后续楼梯缺口，高处 y=92..99 错块 + y=102..106 缺块
+  {
+    const towerBlocks = [];
+    for (let x = 863; x <= 867; x += 1) {
+      for (let z = -133; z <= -129; z += 1) {
+        towerBlocks.push({ x, y: 70, z, role: 'floor', itemName: 'cobblestone' });
+      }
+    }
+    for (let x = 859; x <= 871; x += 1) {
+      for (let z = -137; z <= -125; z += 1) {
+        towerBlocks.push({ x, y: 91, z, role: 'floor', itemName: 'stone' });
+      }
+    }
+    const wrongHigh = [
+      { x: 866, y: 92, z: -134, expected: 'cobblestone_stairs', actual: 'cobblestone', clearable: true },
+      { x: 860, y: 96, z: -136, expected: 'stone', actual: 'dirt', clearable: true },
+      { x: 860, y: 97, z: -131, expected: 'stone', actual: 'cobblestone', clearable: true },
+      { x: 861, y: 98, z: -132, expected: 'stone', actual: 'cobblestone', clearable: true },
+      { x: 862, y: 99, z: -133, expected: 'stone', actual: 'cobblestone', clearable: true },
+    ];
+    const missHigh = [];
+    for (let i = 0; i < 20; i += 1) {
+      const y = 102 + Math.floor(i / 4);
+      missHigh.push({ x: 860 + (i % 4), y, z: -130, role: y >= 105 ? 'roof' : 'wall', itemName: y >= 105 ? 'cobblestone_stairs' : 'stone' });
+    }
+    const bpObj = {
+      id: 'spider_dark_tower_sim',
+      label: '北原蜘蛛暗塔模拟',
+      bounds: { min: { x: 859, y: 70, z: -137 }, max: { x: 871, y: 106, z: -125 } },
+      doorOutside: { x: 865, y: 72, z: -127 },
+      blocks: [...towerBlocks, ...missHigh],
+    };
+    const makeRep = () => ({
+      summary: {
+        state: 'in_progress',
+        intactCount: towerBlocks.length,
+        checkedBlocks: towerBlocks.length + wrongHigh.length + missHigh.length,
+        missingCount: missHigh.length,
+        wrongCount: wrongHigh.length,
+      },
+      missing: missHigh,
+      wrongBlocks: wrongHigh,
+      blockedAir: [],
+      materialShortfall: { cobblestone_stairs: 14 },
+    });
+    let mvCalls = 0;
+    let scafCalls = 0;
+    const res = await runner.start(
+      bbCode,
+      { id: 'spider_dark_tower_sim', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 865.5, y: 72, z: -127.5 } }),
+          inventory: async () => ({
+            readable: true,
+            items: [
+              { name: 'stone', count: 64 },
+              { name: 'cobblestone', count: 64 },
+              { name: 'cobblestone_stairs', count: 64 },
+            ],
+          }),
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          moveNear: async () => { mvCalls += 1; return { ok: false, outcome: 'failure', reason: 'no_path' }; },
+          pillarScaffold: async () => { scafCalls += 1; return { ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }; },
+          dig: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          place: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.status, 'completed', `高塔不可达应快速结构化返回而非超时: ${JSON.stringify(res)}`);
+    assert.equal(res.output?.ok, false);
+    assert.ok(mvCalls <= 8, `高塔不可达应迅速熔断，实测 moveNear 调用过多: ${mvCalls}`);
+    assert.equal(scafCalls, 0, '无竹脚手架且高差>=20格时禁止在地面徒劳垫圆石柱');
+    assert.equal(res.output?.reason, 'out_of_reach', `不得被后续少量缺料掩盖为 insufficient_materials: ${JSON.stringify(res.output)}`);
+    assert.deepEqual(res.output?.materialShortfall, { cobblestone_stairs: 14 }, 'materialShortfall 字段仍须保留供主脑查看');
+    assert.equal(res.output?.unreachableHeight?.selfY, 72);
+    assert.equal(res.output?.unreachableHeight?.minY, 92);
+    assert.ok(String(res.output?.detail || '').includes('y=72') && String(res.output?.detail || '').includes('y=92'));
+    assert.ok(String(res.output?.detail || '').includes('scaffolding'));
+    const narrated = formatMcOutcomeReason(res.output?.reason, res.output?.detail);
+    assert.ok(narrated && narrated.includes('y=72') && narrated.includes('y=92'), `叙事层应透传具体高程中文指引: ${narrated}`);
+  }
+
+  // 69b. 中层窄塔身 (y=78) 面对高处悬挑大仓 (y=91..102)：严禁套用全局 bounds 外缘跨出塔沿摔落，严禁非 allowPlace:false 直跳 y>=90
+  {
+    const shaftBlocks = [];
+    for (let x = 863; x <= 867; x += 1) {
+      for (let z = -133; z <= -129; z += 1) {
+        shaftBlocks.push({ x, y: 77, z, role: 'floor', itemName: 'cobblestone' });
+      }
+    }
+    const upperChamber = [];
+    for (let x = 859; x <= 871; x += 1) {
+      for (let z = -137; z <= -125; z += 1) {
+        upperChamber.push({ x, y: 91, z, role: 'floor', itemName: 'stone' });
+      }
+    }
+    const highMiss = [
+      { x: 865, y: 96, z: -131, role: 'wall', itemName: 'stone' },
+      { x: 866, y: 100, z: -131, role: 'wall', itemName: 'stone' },
+    ];
+    const bpObj = {
+      id: 'shaft_no_fall',
+      label: '塔身防摔测试',
+      bounds: { min: { x: 859, y: 70, z: -137 }, max: { x: 871, y: 102, z: -125 } },
+      doorOutside: { x: 865, y: 72, z: -127 },
+      blocks: [...shaftBlocks, ...upperChamber, ...highMiss],
+    };
+    const makeRep = () => ({
+      summary: { state: 'in_progress', intactCount: shaftBlocks.length + upperChamber.length, checkedBlocks: bpObj.blocks.length, missingCount: highMiss.length },
+      missing: highMiss,
+      wrongBlocks: [],
+      blockedAir: [],
+      materialShortfall: {},
+    });
+    const moves = [];
+    const res = await runner.start(
+      bbCode,
+      { id: 'shaft_no_fall', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 865.5, y: 78, z: -131.5 } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'stone', count: 32 }, { name: 'cobblestone', count: 32 }] }),
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            moves.push({ ...args.position, allowPlace: args.allowPlace });
+            return { ok: false, outcome: 'failure', reason: 'no_path' };
+          },
+          pillarScaffold: async () => ({ ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }),
+          place: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, false);
+    assert.equal(
+      moves.some((m) => m.y <= 80 && (m.x < 863 || m.x > 867 || m.z < -133 || m.z > -129)),
+      false,
+      `塔身 y=78 严禁被 moveOutsideForScaffold 赶出窄塔沿外坠落: ${JSON.stringify(moves)}`,
+    );
+    assert.equal(
+      moves.some((m) => m.y >= 90 && m.allowPlace !== false),
+      false,
+      `禁止 findBuiltRoofStep 从 y=78 直跳 y>=90 (仅允许 allowPlace:false 探路): ${JSON.stringify(moves)}`,
+    );
+  }
+
+  // 69c. 多层退台攀爬 (cur.y=76 > bounds.min.y + 4=74)：沿局部层边在已支撑的露台格 (2,76,3) 搭柱登上 y=80 并放好 (4,81,3)
+  {
+    let cur = { x: 2.5, y: 76, z: 3.5 };
+    const terraceBlocks = [];
+    for (let x = 1; x <= 6; x += 1) {
+      terraceBlocks.push({ x, y: 75, z: 3, role: 'floor', itemName: 'stone' });
+    }
+    const upperLedge = [
+      { x: 3, y: 79, z: 3, role: 'floor', itemName: 'stone' },
+      { x: 4, y: 79, z: 3, role: 'floor', itemName: 'stone' },
+      { x: 5, y: 79, z: 3, role: 'floor', itemName: 'stone' },
+    ];
+    const targetBlock = { x: 4, y: 82, z: 3, role: 'wall', itemName: 'stone' };
+    let placedTarget = false;
+    let pillarCalls = 0;
+    const bpObj = {
+      id: 'stepped_terrace',
+      label: '多层退台攀爬测试',
+      bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 8, y: 84, z: 8 } },
+      doorOutside: { x: 4, y: 70, z: -2 },
+      blocks: [...terraceBlocks, ...upperLedge, targetBlock],
+    };
+    const makeRep = () => ({
+      summary: {
+        state: placedTarget ? 'intact' : 'in_progress',
+        intactCount: terraceBlocks.length + upperLedge.length + (placedTarget ? 1 : 0),
+        checkedBlocks: bpObj.blocks.length,
+        missingCount: placedTarget ? 0 : 1,
+      },
+      missing: placedTarget ? [] : [targetBlock],
+      wrongBlocks: [],
+      blockedAir: [],
+      materialShortfall: {},
+    });
+    const res = await runner.start(
+      bbCode,
+      { id: 'stepped_terrace', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...cur } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'stone', count: 16 }, { name: 'cobblestone', count: 16 }] }),
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          moveNear: async ({ position, allowPlace }) => {
+            if (allowPlace === false && position.y >= 79) {
+              return { ok: false, outcome: 'failure', reason: 'no_path' };
+            }
+            cur = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          pillarScaffold: async ({ count }) => {
+            pillarCalls += 1;
+            const ps = [];
+            for (let i = 0; i < count; i += 1) {
+              ps.push({ x: Math.floor(cur.x), y: Math.floor(cur.y) + i, z: Math.floor(cur.z) });
+            }
+            cur = { ...cur, y: Math.floor(cur.y) + ps.length };
+            return { ok: true, outcome: 'success', placedPositions: ps, heightGained: ps.length, itemName: 'cobblestone' };
+          },
+          place: async ({ position }) => {
+            assert.ok(cur.y >= 79, `必须先攀上露台高处再放 (4,82,3), cur.y=${cur.y}`);
+            if (position.x === 4 && position.y === 82 && position.z === 3) placedTarget = true;
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, `高于 bounds.min.y+4 的退台仍应能逐级搭柱上爬施工: ${JSON.stringify(res.output)}`);
+    assert.equal(placedTarget, true);
+    assert.ok(pillarCalls >= 1, '无现成楼梯时应通过局部层边搭柱攀上 y=80');
+  }
+
+  // 69d. 高处不可达 wrongBlocks (y=96..99) 不得饿死低处可达 missing (y=73)
+  {
+    const cur = { x: 2.5, y: 72, z: 4.5 };
+    const lowMiss = [
+      { x: 2, y: 73, z: 2, role: 'wall', itemName: 'stone' },
+      { x: 3, y: 73, z: 2, role: 'wall', itemName: 'stone' },
+    ];
+    const wrongHigh = [
+      { x: 2, y: 96, z: 2, expected: 'stone', actual: 'cobblestone', clearable: true },
+      { x: 3, y: 97, z: 2, expected: 'stone', actual: 'cobblestone', clearable: true },
+      { x: 4, y: 98, z: 2, expected: 'stone', actual: 'dirt', clearable: true },
+      { x: 5, y: 99, z: 2, expected: 'stone', actual: 'dirt', clearable: true },
+    ];
+    const placedLow = new Set();
+    const bpObj = {
+      id: 'no_starve_low',
+      label: '低处可达优先测试',
+      bounds: { min: { x: 0, y: 70, z: 0 }, max: { x: 8, y: 100, z: 8 } },
+      doorOutside: { x: 2, y: 72, z: 6 },
+      blocks: lowMiss,
+    };
+    const makeRep = () => {
+      const rem = lowMiss.filter((b) => !placedLow.has(`${b.x},${b.y},${b.z}`));
+      return {
+        summary: { state: 'in_progress', intactCount: placedLow.size, checkedBlocks: lowMiss.length + wrongHigh.length, missingCount: rem.length, wrongCount: wrongHigh.length },
+        missing: rem,
+        wrongBlocks: wrongHigh,
+        blockedAir: [],
+        materialShortfall: {},
+      };
+    };
+    const res = await runner.start(
+      bbCode,
+      { id: 'no_starve_low', maxPasses: 1 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...cur } }),
+          inventory: async () => ({ readable: true, items: [{ name: 'stone', count: 16 }] }),
+          blueprintStore: async () => ({ ok: true, blueprint: bpObj, report: makeRep() }),
+        },
+        actions: {
+          moveNear: async () => ({ ok: false, outcome: 'failure', reason: 'no_path' }),
+          pillarScaffold: async () => ({ ok: false, outcome: 'failure', reason: 'ceiling_blocked', placedPositions: [], heightGained: 0 }),
+          dig: async () => ({ ok: false, outcome: 'failure', reason: 'out_of_reach' }),
+          place: async ({ position }) => {
+            placedLow.add(`${position.x},${position.y},${position.z}`);
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async () => ({ ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] }),
+          manageBlueprint: async () => ({ ok: true, report: makeRep() }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.placedCount, 2, `高处 y=96..99 错块熔断后必须继续放完可达的 2 块低处方块: ${JSON.stringify(res.output)}`);
+    assert.equal(placedLow.size, 2);
+  }
+});
+
+// -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------
 const failed = results.filter((r) => !r.ok);
