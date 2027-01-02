@@ -60,7 +60,28 @@ export async function run(api, params) {
     if (!seen.has(k)) { seen.add(k); excludePositions.push(c.position); }
 
     const standSpot = c.standPosition || { x: c.position.x + 0.5, y: c.position.y, z: c.position.z + 0.5 };
-    const mv = await api.actions.moveNear({ position: standSpot, distance: c.kind === 'berry_bush' ? 1.2 : 1.8, timeoutMs: 6500 });
+    const cropDist = c.kind === 'berry_bush' ? 1.2 : 1.8;
+    const allowExplicitGates = p.allowFenceGates === true;
+    let mv = await api.actions.moveNear({
+      position: standSpot,
+      distance: cropDist,
+      ...(allowExplicitGates ? { allowFenceGates: true } : {}),
+      timeoutMs: 6500,
+    });
+    if (
+      !isOk(mv) &&
+      !api.aborted &&
+      p.allowFenceGates !== false &&
+      !allowExplicitGates &&
+      (mv?.reason === 'fence_gate_blocked' || mv?.reason === 'no_path')
+    ) {
+      mv = await api.actions.moveNear({
+        position: standSpot,
+        distance: cropDist,
+        allowFenceGates: true,
+        timeoutMs: 6500,
+      });
+    }
     if (api.aborted) break;
     if (!isOk(mv)) {
       lastReason = mv?.reason || 'move_failed';

@@ -2699,6 +2699,7 @@ export class CharacterRuntime {
       tolerance: number;
       maxDropDown: number;
       allowParkour: boolean;
+      allowFenceGates: boolean;
     }
   >();
   readonly #recentSelfOpenedFenceGates = new Map<string, number>();
@@ -7121,6 +7122,22 @@ export class CharacterRuntime {
     return true;
   }
 
+  #collectRecentSelfOpenedFenceGateKeys(): ReadonlySet<string> {
+    const now = this.#now();
+    const prefix = `${this.#currentDimension()}:`;
+    const result = new Set<string>();
+    for (const [k, exp] of this.#recentSelfOpenedFenceGates) {
+      if (exp <= now) {
+        this.#recentSelfOpenedFenceGates.delete(k);
+        continue;
+      }
+      if (k.startsWith(prefix)) {
+        result.add(k.slice(prefix.length));
+      }
+    }
+    return result;
+  }
+
   #buildCerebellumMoveContext(input: {
     readonly bot: McBotLike;
     readonly basePrimCtx: PrimitiveContext;
@@ -7128,12 +7145,14 @@ export class CharacterRuntime {
     readonly allowDig?: boolean;
     readonly allowPlace?: boolean;
     readonly allowOpenDoors?: boolean;
+    readonly allowFenceGates?: boolean;
     readonly allowFragileIceBreak?: boolean;
     readonly extraPlannerOptions?: Partial<PlannerOptions>;
   }): PrimitiveContext & MoveContext {
     const { bot, basePrimCtx, startEpoch } = input;
     const dim = this.#currentDimension();
     const anchor = this.#getAutonomyAnchor();
+    const selfOpenedGateKeys = this.#collectRecentSelfOpenedFenceGateKeys();
     const cereBackend = this.#resolveEntityCerebellumBackend();
     const actionsCtx: PrimitiveContext & {
       readonly cerebellumBackend?: CerebellumMovementBackend | null;
@@ -7173,6 +7192,8 @@ export class CharacterRuntime {
       getRecoveryEpoch: () => this.#watchdogRecoveryEpoch,
       plannerOptions: {
         allowOpenDoors: input.allowOpenDoors ?? true,
+        allowFenceGates: input.allowFenceGates === true,
+        ...(selfOpenedGateKeys.size > 0 ? { allowedFenceGateKeys: selfOpenedGateKeys } : {}),
         ...(input.allowDig !== undefined ? { allowDig: input.allowDig } : {}),
         ...(input.allowPlace !== undefined ? { allowPlace: input.allowPlace } : {}),
         ...(input.allowFragileIceBreak !== undefined
@@ -7321,10 +7342,10 @@ export class CharacterRuntime {
           return { ok: false, reason: pRes.reason };
         },
         openDoor: async (pos: BlockPos, openOpts?: { readonly desiredOpen?: boolean }) => {
-          if (input.allowOpenDoors === false) {
+          const wantOpen = openOpts?.desiredOpen !== false;
+          if (wantOpen && input.allowOpenDoors === false) {
             return { ok: false, reason: 'open_door_disabled_in_context' };
           }
-          const wantOpen = openOpts?.desiredOpen !== false;
           const blk = bot.blockAt(toVec3(bot, pos));
           if (blk === null) return { ok: false, reason: 'block_unloaded' };
           const beforeOpen = readBlockOpenState(blk);
@@ -15048,6 +15069,7 @@ export class CharacterRuntime {
               onlyClosed: a['onlyClosed'] === true,
               onlyInteractable: a['onlyInteractable'] === true,
               onlyUnoccupied: a['onlyUnoccupied'] === true,
+              ...(a['includeFenceGates'] === false ? { includeFenceGates: false } : {}),
               excludePositions,
               ...(preferNear !== null ? { preferNear } : {}),
             }),
@@ -15992,6 +16014,9 @@ export class CharacterRuntime {
           : typeof a['allowOpenDoors'] === 'boolean'
             ? a['allowOpenDoors']
             : undefined;
+        const allowFenceGates = options.readOnlyMovement
+          ? false
+          : a['allowFenceGates'] === true;
         const maxDropDown =
           a['maxDropDown'] !== undefined && a['maxDropDown'] !== null
             ? Math.floor(clampFinite(a['maxDropDown'], 3, 1, 12))
@@ -16052,7 +16077,8 @@ export class CharacterRuntime {
               (allowPlace === true && !prevMeta.allowPlace) ||
               tolerance > prevMeta.tolerance + 0.4 ||
               effectiveMaxDropDown > prevMeta.maxDropDown ||
-              (allowParkour === true && !prevMeta.allowParkour);
+              (allowParkour === true && !prevMeta.allowParkour) ||
+              (allowFenceGates && !prevMeta.allowFenceGates);
             if (originShifted || capabilityUpgraded) {
               this.#cerebellum.blacklist.clearTarget(dim, targetBlockPos);
               this.#moveBlacklistMeta.delete(blMetaKey);
@@ -16085,6 +16111,7 @@ export class CharacterRuntime {
           ...(allowDig !== undefined ? { allowDig } : {}),
           ...(allowPlace !== undefined ? { allowPlace } : {}),
           ...(allowOpenDoors !== undefined ? { allowOpenDoors } : {}),
+          allowFenceGates,
           ...(allowFragileIceBreak !== undefined ? { allowFragileIceBreak } : {}),
           extraPlannerOptions: {
             maxDropDown: effectiveMaxDropDown,
@@ -16120,7 +16147,8 @@ export class CharacterRuntime {
             moveFailReason === 'step_timeout' ||
             moveFailReason === 'timeout' ||
             moveFailReason === 'recovering' ||
-            moveFailReason === 'aborted';
+            moveFailReason === 'aborted' ||
+            moveFailReason === 'fence_gate_blocked';
           if (!isTransientMoveTimeout) {
             const distSq = this.#computeTargetDistSq(targetBlockPos);
             this.#cerebellum.blacklist.recordFailure({
@@ -16141,6 +16169,7 @@ export class CharacterRuntime {
                 tolerance,
                 maxDropDown: effectiveMaxDropDown,
                 allowParkour: allowParkour !== false,
+                allowFenceGates,
               });
             }
           }
@@ -16522,6 +16551,7 @@ export class CharacterRuntime {
             const verticalTolerance =
               a['verticalTolerance'] !== undefined ? clampFinite(a['verticalTolerance'], 2, 0.5, 32) : undefined;
             const requireLineOfSight = a['requireLineOfSight'] === true;
+            const allowFenceGates = a['allowFenceGates'] === true;
             const targetRef =
               typeof a['handle'] === 'string' && a['handle'] !== ''
                 ? a['handle']
@@ -16563,6 +16593,7 @@ export class CharacterRuntime {
                 bot,
                 basePrimCtx: baseFollowPrimCtx,
                 startEpoch,
+                allowFenceGates,
               });
               const res = await followEntity(bot, (ref) => this.#resolveEntityByHandleOrName(ref, followMaxDist))(
                 {
@@ -16600,6 +16631,7 @@ export class CharacterRuntime {
                     : { ok: true },
                 ),
                 startEpoch,
+                allowFenceGates,
               });
               const res = await navigateTo(bot)(
                 {
@@ -21153,6 +21185,7 @@ export class CharacterRuntime {
       readonly onlyClosed?: boolean;
       readonly onlyInteractable?: boolean;
       readonly onlyUnoccupied?: boolean;
+      readonly includeFenceGates?: boolean;
       readonly excludePositions?: ReadonlySet<string>;
       readonly preferNear?: BodyPosition | null;
     },
@@ -21201,7 +21234,10 @@ export class CharacterRuntime {
         case 'bed':
           return n === 'bed' || n.endsWith('_bed');
         case 'door':
-          return isDoorBlockName(n) || isFenceGateBlockName(n);
+          return (
+            isDoorBlockName(n) ||
+            (options?.includeFenceGates !== false && isFenceGateBlockName(n))
+          );
         case 'anvil':
           return n === 'anvil' || n === 'chipped_anvil' || n === 'damaged_anvil';
         case 'cauldron':
@@ -21354,6 +21390,7 @@ export class CharacterRuntime {
       readonly onlyClosed?: boolean;
       readonly onlyInteractable?: boolean;
       readonly onlyUnoccupied?: boolean;
+      readonly includeFenceGates?: boolean;
       readonly excludePositions?: ReadonlySet<string>;
       readonly preferNear?: BodyPosition | null;
     },
@@ -21403,6 +21440,9 @@ export class CharacterRuntime {
 
     const liveBlk = bot !== null ? bot.blockAt(toVec3(bot, match.position)) : null;
     const resolvedName = liveBlk?.name ?? match.kind;
+    if (kind === 'door' && options?.includeFenceGates === false && isFenceGateBlockName(resolvedName)) {
+      return local;
+    }
     if (kind === 'door' && liveBlk !== null) {
       const open = readBlockOpenState(liveBlk);
       const interactable = isActivatableBlockName(liveBlk.name);

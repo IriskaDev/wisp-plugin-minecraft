@@ -37,6 +37,7 @@ import {
 } from './costs.js';
 import {
   MoveGenerator,
+  detectContainingFenceEnclosureGates,
   foldWaterPillarMoves,
   isDryPassableCell,
   isDryStandableFloor,
@@ -492,6 +493,109 @@ export class AStarPlanner implements PathPlannerLike {
       options?.timeoutMs ?? this.#defaultTimeoutMs,
     );
 
+    const pass1 = this.#runAStarSearch(
+      bot,
+      startWorld,
+      startPos,
+      goal,
+      options,
+      maxIterations,
+      timeoutMs,
+      t0,
+    );
+
+    if (options?.allowFenceGates !== true && pass1.blockedFenceGates.size > 0) {
+      const checkGoalFenceBlocked = (res: {
+        readonly plan: MovePlan;
+        readonly blockedFenceGates: Set<string>;
+      }): MovePlan | null => {
+        if (
+          res.blockedFenceGates.size > 0 &&
+          (res.plan.status === 'timeout' || res.plan.status === 'partial') &&
+          (goal.kind === 'near' || goal.kind === 'exact')
+        ) {
+          const goalGates = detectContainingFenceEnclosureGates(startWorld, {
+            x: Math.floor(goal.x),
+            y: Math.floor(goal.y),
+            z: Math.floor(goal.z),
+          });
+          if (goalGates !== null) {
+            for (const gk of goalGates) {
+              if (res.blockedFenceGates.has(gk)) {
+                return {
+                  status: 'no_path',
+                  moves: [],
+                  totalCost: 0,
+                  nodesVisited: res.plan.nodesVisited,
+                  elapsedMs: Date.now() - t0,
+                  failureReason: 'fence_gate_blocked',
+                };
+              }
+            }
+          }
+        }
+        return null;
+      };
+
+      if (pass1.plan.status === 'no_path') {
+        const startGates = detectContainingFenceEnclosureGates(startWorld, startPos);
+        if (startGates !== null) {
+          const mergedKeys = new Set<string>();
+          if (options?.allowedFenceGateKeys !== undefined) {
+            for (const k of options.allowedFenceGateKeys) mergedKeys.add(k);
+          }
+          for (const k of startGates) mergedKeys.add(k);
+          const retry = this.#runAStarSearch(
+            bot,
+            startWorld,
+            startPos,
+            goal,
+            { ...(options ?? {}), allowedFenceGateKeys: mergedKeys },
+            maxIterations,
+            timeoutMs,
+            t0,
+          );
+          if (retry.plan.status === 'no_path' && retry.blockedFenceGates.size > 0) {
+            return {
+              ...retry.plan,
+              failureReason: 'fence_gate_blocked',
+            };
+          }
+          const retryGoalBlocked = checkGoalFenceBlocked(retry);
+          if (retryGoalBlocked !== null) {
+            return retryGoalBlocked;
+          }
+          return retry.plan;
+        }
+        return {
+          ...pass1.plan,
+          failureReason: 'fence_gate_blocked',
+        };
+      }
+      const goalBlocked = checkGoalFenceBlocked(pass1);
+      if (goalBlocked !== null) {
+        return goalBlocked;
+      }
+    }
+
+    return pass1.plan;
+  }
+
+  #runAStarSearch(
+    bot: McBotLike,
+    startWorld: VirtualWorldReader,
+    startPos: BlockPos,
+    goal: PathGoal,
+    options: PlannerOptions | undefined,
+    maxIterations: number,
+    timeoutMs: number,
+    t0: number,
+  ): {
+    readonly plan: MovePlan;
+    readonly blockedFenceGates: Set<string>;
+    readonly bestIsStart: boolean;
+  } {
+    const blockedFenceGates = new Set<string>();
     const openHeap = new BinaryMinHeap<AStarNode>(compareNodes);
     const statesByPos = new Map<string, AStarNode[]>();
 
@@ -527,12 +631,16 @@ export class AStarPlanner implements PathPlannerLike {
           this.#waterPillarFoldChunk,
         );
         return {
-          status: bestNode === startNode ? 'timeout' : 'partial',
-          moves,
-          totalCost: bestNode.g,
-          nodesVisited,
-          elapsedMs,
-          failureReason: 'max_iterations_exceeded',
+          plan: {
+            status: bestNode === startNode ? 'timeout' : 'partial',
+            moves,
+            totalCost: bestNode.g,
+            nodesVisited,
+            elapsedMs,
+            failureReason: 'max_iterations_exceeded',
+          },
+          blockedFenceGates,
+          bestIsStart: bestNode === startNode,
         };
       }
 
@@ -543,12 +651,16 @@ export class AStarPlanner implements PathPlannerLike {
           this.#waterPillarFoldChunk,
         );
         return {
-          status: 'timeout',
-          moves,
-          totalCost: bestNode.g,
-          nodesVisited,
-          elapsedMs,
-          failureReason: 'planner_timeout',
+          plan: {
+            status: 'timeout',
+            moves,
+            totalCost: bestNode.g,
+            nodesVisited,
+            elapsedMs,
+            failureReason: 'planner_timeout',
+          },
+          blockedFenceGates,
+          bestIsStart: bestNode === startNode,
         };
       }
 
@@ -584,11 +696,15 @@ export class AStarPlanner implements PathPlannerLike {
           this.#waterPillarFoldChunk,
         );
         return {
-          status: 'success',
-          moves,
-          totalCost: cur.g,
-          nodesVisited,
-          elapsedMs: Date.now() - t0,
+          plan: {
+            status: 'success',
+            moves,
+            totalCost: cur.g,
+            nodesVisited,
+            elapsedMs: Date.now() - t0,
+          },
+          blockedFenceGates,
+          bestIsStart: cur === startNode,
         };
       }
 
@@ -607,6 +723,9 @@ export class AStarPlanner implements PathPlannerLike {
         goal,
         options,
         cur === startNode,
+        (gatePos) => {
+          blockedFenceGates.add(`${gatePos.x},${gatePos.y},${gatePos.z}`);
+        },
       );
 
       for (const edge of edges) {
@@ -665,12 +784,16 @@ export class AStarPlanner implements PathPlannerLike {
     }
 
     return {
-      status: 'no_path',
-      moves: [],
-      totalCost: 0,
-      nodesVisited,
-      elapsedMs: Date.now() - t0,
-      failureReason: 'no_path',
+      plan: {
+        status: 'no_path',
+        moves: [],
+        totalCost: 0,
+        nodesVisited,
+        elapsedMs: Date.now() - t0,
+        failureReason: 'no_path',
+      },
+      blockedFenceGates,
+      bestIsStart: bestNode === startNode,
     };
   }
 }

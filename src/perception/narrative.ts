@@ -1047,6 +1047,7 @@ const OUTCOME_REASON_CN: Readonly<Record<string, string>> = {
   step_timeout: '移动单步推进超时，暂时没能继续往前走',
   obstacle_in_path: '前方路径上被障碍挡住了，暂时过不去',
   iron_door_blocked: '前方被无法手动推开的铁门挡住了',
+  fence_gate_blocked: '目标位于围栏或栅栏门内，常规寻路默认不经过围栏（如需明确进入请传 allowFenceGates: true 或先用 interact_block 开门）',
   inventory_full: '背包装满了',
   inventory_low: '背包空位不够了',
   no_drops_nearby: '附近地上没有可拾取的掉落物',
@@ -3067,7 +3068,9 @@ export class McNarrativeTracker {
               ? '那个位置超出当前活动安全范围了，没法直接走过去。'
               : reason === 'invalid_position'
                 ? '目标坐标参数无效，没法开始前往。'
-                : reason === 'protected_player_structure' ||
+                : reason === 'fence_gate_blocked'
+                  ? '目标在围栏或栅栏门内，常规寻路默认不经过围栏（如明确要进去请传 allowFenceGates: true 或先用 interact_block 开门）。'
+                  : reason === 'protected_player_structure' ||
                     reason === 'protected_zone' ||
                     reason === 'functional_anchor' ||
                     reason === 'artificial_building' ||
@@ -3103,7 +3106,9 @@ export class McNarrativeTracker {
                   ? `附近暂时找不到要递给他的玩家，没能把${item}交出去。`
                   : reason === 'player_moved_too_far'
                     ? `走过去时你移动离远了，没把${item}递过去。`
-                    : reason === 'out_of_autonomy_radius'
+                    : reason === 'fence_gate_blocked'
+                      ? `对方在围栏或栅栏门内，常规寻路默认不经过围栏，没把${item}递过去（如需进去请传 allowFenceGates: true）。`
+                      : reason === 'out_of_autonomy_radius'
                       ? `对方超出了当前安全活动范围，没法过去递交${item}。`
                       : reason.startsWith('drop_') || reason === 'toss_primitive_unavailable'
                         ? `走到你身边了但把${item}丢出来时没成功，稍后再试一下。`
@@ -3155,6 +3160,8 @@ export class McNarrativeTracker {
             text = '目标床位坐标无效，没法前往入睡。';
           } else if (reason === 'iron_door_blocked') {
             text = '前往床铺的路上被铁门挡住了，没法手动推开。';
+          } else if (reason === 'fence_gate_blocked') {
+            text = '床铺在围栏或栅栏门内，常规寻路默认不经过围栏。';
           } else if (reason === 'out_of_autonomy_radius') {
             text = '床铺超出了当前安全活动范围，没法走过去。';
           } else if (reason === 'bed_unreachable' || reason === 'no_path' || reason === 'obstacle_in_path') {

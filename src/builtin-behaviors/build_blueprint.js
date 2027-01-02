@@ -304,6 +304,7 @@ if (!vRes?.ok || !vRes.blueprint || !vRes.report) {
 return { ok: false, outcome: 'failure', reason: vRes?.reason || 'blueprint_not_found', detail: vRes?.detail || `未找到蓝图 "${id}"，请先用 mc_blueprint(op="design") 生成` };
 }
 let bp = vRes.blueprint, report = vRes.report;
+const hasFenceGateInBp = Array.isArray(bp?.blocks) && bp.blocks.some((b) => b && (b.role === 'fence_gate' || isFenceGateName(cleanName(b.itemName))));
 const allowAnyWoodTone = p.allowAnyWoodTone === true || bp.allowAnyWoodTone === true;
 if (report.summary?.state === 'demolished' && vRes.demolishedRebuildAllowed !== true) {
 return {
@@ -355,6 +356,7 @@ integrity: report.summary,
       verticalTolerance: 3,
       maxDropDown: 3,
       timeoutMs,
+      ...(hasFenceGateInBp ? { allowFenceGates: true } : {}),
       ...(extra && typeof extra === 'object' ? extra : {}),
     });
     if (api.aborted) return { res: mv, cur: prevCur };

@@ -320,11 +320,27 @@ export async function run(api, params) {
 
       const d = dist3(selfPos, targetPos);
       if (targetPos && d > (attempt === 0 ? 3.2 : 3.5) && typeof api.actions.moveNear === 'function') {
-        const mv = await api.actions.moveNear({
+        const allowExplicitGates = p.allowFenceGates === true;
+        let mv = await api.actions.moveNear({
           position: { x: targetPos.x, y: targetPos.y, z: targetPos.z },
           distance: 2.2,
+          ...(allowExplicitGates ? { allowFenceGates: true } : {}),
           timeoutMs: 7000,
         });
+        if (
+          !isOk(mv) &&
+          !api.aborted &&
+          p.allowFenceGates !== false &&
+          !allowExplicitGates &&
+          (mv?.reason === 'fence_gate_blocked' || mv?.reason === 'no_path')
+        ) {
+          mv = await api.actions.moveNear({
+            position: { x: targetPos.x, y: targetPos.y, z: targetPos.z },
+            distance: 2.2,
+            allowFenceGates: true,
+            timeoutMs: 7000,
+          });
+        }
         if (api.aborted) {
           return {
             ok: false,

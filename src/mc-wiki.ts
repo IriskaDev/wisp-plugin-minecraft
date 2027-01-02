@@ -287,7 +287,7 @@ const CURATED_MC_WIKI: readonly CuratedWikiDoc[] = [
     summary: '6 块同色木板在工作台合出 3 扇木门；木门/栅栏门可用系统受控通过，铁门只能红石开启禁止强拆。',
     content: [
       '配方：同种木板 ×6（2 列 × 3 行）-> 木门 ×3（3×3 工作台）。',
-      '通行规范：寻路经过木门/铜门/栅栏门时可直接开关；铁门 (iron_door) 无法手开且禁止翻墙破墙。',
+      '通行规范：寻路经过木门/铜门时可直接开关；围栏与栅栏门默认绕行不进入（明确要进入围栏内请传 allowFenceGates: true 或先用 interact_block 开门）；铁门 (iron_door) 无法手开且禁止翻墙破墙。',
     ].join('\n'),
     aliases: ['门', '木门', '铁门', '栅栏门', 'door', 'oak_door', 'iron_door'],
     relatedSections: ['collaboration_navigation_and_sleep'],

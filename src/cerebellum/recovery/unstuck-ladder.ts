@@ -110,6 +110,7 @@ export interface UnstuckStepInput {
     readonly reason?: string;
   } | null;
   readonly allowWorldMutation?: boolean;
+  readonly allowFenceGates?: boolean;
   readonly dimension?: string;
   readonly isSelfPlaced?: (pos: BlockPos, blockName?: string | null) => boolean;
 }
@@ -494,7 +495,8 @@ export class ProgressiveUnstuck {
             const blk = safeBlockAt(bot, p);
             if (blk === null) continue;
             const norm = normalizeMcBlockName(blk.name);
-            if (!isDoorBlockName(norm) && !isFenceGateBlockName(norm)) continue;
+            const isGate = isFenceGateBlockName(norm);
+            if (!isDoorBlockName(norm) && !(isGate && input.allowFenceGates === true)) continue;
             if (isRedstoneOnlyDoorName(norm)) continue;
             if (readBlockOpenState(blk) === true) continue;
             const dist = Math.hypot(dx, dy, dz);

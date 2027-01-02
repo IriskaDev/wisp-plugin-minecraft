@@ -13916,6 +13916,161 @@ await test('67. CharacterRuntime 防 queue/多回合分批手拼建筑 + scanNat
   assert.equal(mvDug.length, 0, 'not_natural_ground 原木严禁被 mine_visible_block 降级硬挖');
 });
 
+await test('68. CharacterRuntime 常规寻路默认禁过围栏/栅栏门、findUtilityBlock includeFenceGates、allowFenceGates 与 interact_block 自开门联动', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-fence-guard-'));
+  const blocks = new Map();
+  for (let x = -8; x <= 10; x += 1) {
+    for (let z = -8; z <= 8; z += 1) {
+      blocks.set(`${x},63,${z}`, makeBlock('grass_block', x, 63, z));
+    }
+  }
+  // 闭合围栏圈 x=2..6, z=-2..2，正西门 (2,64,0) 关闭；另在 (-2,64,0) 放一扇普通木门
+  for (let x = 2; x <= 6; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      const onEdge = x === 2 || x === 6 || z === -2 || z === 2;
+      if (!onEdge) continue;
+      if (x === 2 && z === 0) {
+        blocks.set('2,64,0', makeBlock('oak_fence_gate', 2, 64, 0, {
+          boundingBox: 'block',
+          props: { facing: 'east', open: false },
+        }));
+      } else {
+        blocks.set(`${x},64,${z}`, makeBlock('oak_fence', x, 64, z, {
+          boundingBox: 'block',
+        }));
+      }
+    }
+  }
+  blocks.set('-3,64,0', makeBlock('oak_door', -3, 64, 0, {
+    boundingBox: 'block',
+    props: { facing: 'east', half: 'lower', open: false },
+  }));
+  blocks.set('-3,65,0', makeBlock('oak_door', -3, 65, 0, {
+    boundingBox: 'block',
+    props: { facing: 'east', half: 'upper', open: false },
+  }));
+
+  const activated = [];
+  const fakeBot = makeFakeBot({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    blocks,
+    items: [],
+    timeOfDay: 2000,
+  });
+  fakeBot.activateBlock = async (blk) => {
+    const p = blk?.position;
+    activated.push({ name: blk?.name, x: p?.x, y: p?.y, z: p?.z });
+    if (p && blk?.name === 'oak_fence_gate') {
+      const curOpen = blk.getProperties?.().open === true;
+      const nextOpen = !curOpen;
+      blocks.set(`${p.x},${p.y},${p.z}`, makeBlock('oak_fence_gate', p.x, p.y, p.z, {
+        boundingBox: nextOpen ? 'empty' : 'block',
+        props: { facing: 'east', open: nextOpen },
+      }));
+    }
+  };
+  fakeBot.setControlState = () => {};
+  fakeBot.clearControlStates = () => {};
+  // 简化物理推进：仅用于触发 planner + openDoor 链路验证
+  const origBlockAt = fakeBot.blockAt.bind(fakeBot);
+  fakeBot.blockAt = (pos) => origBlockAt(pos);
+
+  const conn = new McConnection(
+    { host: '127.0.0.1', port: 25565, username: 'fence_guard_bot', offlineMode: true, viewDistance: 32 },
+    async () => fakeBot,
+  );
+  await conn.connect();
+  const runner = new WorkerScriptRunner();
+  const store = new BehaviorScriptStore({ dataDir: dir, validator: runner });
+  const observations = [];
+  const rt = new CharacterRuntime({
+    entityId: 'ent-fence-guard',
+    username: 'fence_guard_bot',
+    connection: conn,
+    haltBarrier: new PerEntityHaltBarrier('ent-fence-guard'),
+    reflexChannels: new McReflexChannels(),
+    narrative: new McNarrativeTracker(),
+    scriptRunner: runner,
+    scriptStore: store,
+    defaultViewDistance: 32,
+    speechMinIntervalMs: 0,
+    behaviorTimeoutMs: 6000,
+    perceptionIntervalMs: 0,
+    reflexIntervalMs: 0,
+    damageCoalesceMs: 10,
+    now: () => Date.now(),
+    onObservation: (ev) => observations.push(ev),
+  });
+
+  const waitTaskFinish = async (prevLen) => {
+    for (let i = 0; i < 120; i += 1) {
+      if (observations.slice(prevLen).some((o) => o.meta?.wakeReason === 'task-finished')) {
+        return observations.slice(prevLen).find((o) => o.meta?.wakeReason === 'task-finished');
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return null;
+  };
+
+  try {
+    // 1) findUtilityBlock includeFenceGates=false 应跳过 oak_fence_gate 而返回 oak_door
+    const findCode = `
+      export const meta = { name: 'tmp_check_door_filter', description: 'check includeFenceGates', params: {} };
+      export async function run(api) {
+        const noGate = await api.sense.findUtilityBlock({ kind: 'door', maxDistance: 6, onlyClosed: true, includeFenceGates: false });
+        const withGate = await api.sense.findUtilityBlock({ kind: 'door', maxDistance: 6, onlyClosed: true, includeFenceGates: true });
+        if (noGate?.name !== 'oak_door') {
+          return { ok: false, outcome: 'failure', reason: 'unexpected_no_gate_' + String(noGate?.name ?? 'null') };
+        }
+        if (withGate?.name !== 'oak_fence_gate') {
+          return { ok: false, outcome: 'failure', reason: 'unexpected_with_gate_' + String(withGate?.name ?? 'null') };
+        }
+        return { ok: true, outcome: 'success', noGateName: noGate.name, withGateName: withGate.name };
+      }
+    `;
+    await store.replace('ent-fence-guard', 'tmp_check_door_filter', findCode);
+    const len1 = observations.length;
+    const fRes = await rt.runBehavior('tmp_check_door_filter', {});
+    assert.equal(fRes.ok, true);
+    const fObs = await waitTaskFinish(len1);
+    assert.ok(fObs, 'tmp_check_door_filter 应完成并产生 task-finished 观测');
+    assert.equal(fObs.meta?.runStatus, 'completed', `findUtilityBlock 过滤栅栏门校验失败: ${JSON.stringify(fObs)}`);
+
+    // 2) goto_position 默认禁过栅栏门 -> 返回 fence_gate_blocked 且不误触发 activateBlock
+    const len2 = observations.length;
+    const gotoBlocked = await rt.runBehavior('goto_position', { x: 4.5, y: 64, z: 0.5, distance: 0.6, timeoutMs: 3000 });
+    assert.equal(gotoBlocked.ok, true);
+    const gObs = await waitTaskFinish(len2);
+    assert.ok(gObs, 'goto_position 应完成并产生 task-finished 观测');
+    assert.equal(gObs.meta?.runStatus, 'failed', `常规 goto_position 进入围栏内应失败: ${JSON.stringify(gObs)}`);
+    assert.equal(
+      String(gObs.content ?? '').includes('围栏'),
+      true,
+      `goto_position 失败叙事应明确提示围栏/栅栏门原因: ${JSON.stringify(gObs)}`,
+    );
+    assert.equal(
+      activated.some((c) => c.name === 'oak_fence_gate'),
+      false,
+      `常规 goto_position 不得擅自推开牧场栅栏门: ${JSON.stringify(activated)}`,
+    );
+
+    // 3) 通过 interact_block 显式打开栅栏门后，成功开门且激活列表包含 (2,64,0)
+    const len3 = observations.length;
+    const openRes = await rt.runBehavior('interact_block', { x: 2, y: 64, z: 0, desiredState: 'open' });
+    assert.equal(openRes.ok, true);
+    await waitTaskFinish(len3);
+    assert.equal(
+      activated.some((c) => c.name === 'oak_fence_gate' && c.x === 2 && c.z === 0),
+      true,
+      'interact_block 应成功打开指定栅栏门',
+    );
+  } finally {
+    await rt.dispose();
+    await conn.disconnect().catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 // -------------------------------------------------------------------------
 // 汇总
 // -------------------------------------------------------------------------

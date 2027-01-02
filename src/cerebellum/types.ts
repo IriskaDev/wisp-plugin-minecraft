@@ -260,6 +260,8 @@ export interface PlannerOptions {
   /** 当 `allowPlace === true` 时单次寻路最多允许放置的搭桥/垫脚方块数（默认 `DEFAULT_MAX_PATH_SCAFFOLD_BLOCKS = 4`）。 */
   readonly maxScaffoldBlocks?: number;
   readonly allowOpenDoors?: boolean;
+  readonly allowFenceGates?: boolean;
+  readonly allowedFenceGateKeys?: ReadonlySet<string>;
   readonly maxIterations?: number;
   readonly timeoutMs?: number;
   readonly maxDropDown?: number;

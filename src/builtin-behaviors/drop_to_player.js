@@ -34,7 +34,12 @@ export const meta = {
     allowOpenDoors: {
       type: 'boolean',
       default: true,
-      description: '走近玩家途中遇挡路关门时是否允许受控开门',
+      description: '走近玩家途中遇挡路关门时是否允许受控开门（常规寻路默认不经过围栏/栅栏门）',
+    },
+    allowFenceGates: {
+      type: 'boolean',
+      default: false,
+      description: '递物走近时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
     },
   },
 };
@@ -146,7 +151,7 @@ async function isRelevantIronDoor(api, doorPos, doorDist, preferNear) {
   return false;
 }
 
-async function tryOpenClosedDoor(api, triedDoors, preferNear) {
+async function tryOpenClosedDoor(api, triedDoors, preferNear, allowFenceGates = false) {
   if (
     typeof api.sense.findUtilityBlock !== 'function' ||
     typeof api.actions.activateBlock !== 'function'
@@ -163,6 +168,7 @@ async function tryOpenClosedDoor(api, triedDoors, preferNear) {
     maxDistance: 10,
     onlyClosed: true,
     onlyInteractable: true,
+    includeFenceGates: allowFenceGates,
     ...(preferNear ? { preferNear } : {}),
     excludePositions,
   });
@@ -172,6 +178,7 @@ async function tryOpenClosedDoor(api, triedDoors, preferNear) {
       maxDistance: 10,
       onlyClosed: true,
       onlyInteractable: false,
+      includeFenceGates: allowFenceGates,
       ...(preferNear ? { preferNear } : {}),
       excludePositions,
     });
@@ -197,6 +204,7 @@ async function tryOpenClosedDoor(api, triedDoors, preferNear) {
       position: doorTarget,
       distance: 2.8,
       verticalTolerance: 1.5,
+      ...(allowFenceGates ? { allowFenceGates: true } : {}),
       timeoutMs: 3000,
     });
     if (api.aborted) return { opened: false, ironBlocked: false };
@@ -224,6 +232,7 @@ export async function run(api, params) {
   const maxDistance = clamp(Number(params?.maxDistance ?? 24), 2, 32);
   const reachDistance = clamp(Number(params?.reachDistance ?? 2.5), 1.5, 4);
   const allowOpenDoors = params?.allowOpenDoors !== false;
+  const allowFenceGates = params?.allowFenceGates === true;
 
   const hasNonAscii = /[^\x00-\x7f]/.test(itemName);
   if (!hasNonAscii && typeof api.sense.inventory === 'function') {
@@ -300,6 +309,7 @@ export async function run(api, params) {
         distance: reachDistance,
         verticalTolerance: 2.0,
         ...(requireLos ? { requireLineOfSight: true } : {}),
+        ...(allowFenceGates ? { allowFenceGates: true } : {}),
         timeoutMs: 8000,
       });
       if (api.aborted) {
@@ -320,7 +330,7 @@ export async function run(api, params) {
             break;
           }
           if (!recheckLosOk && allowOpenDoors && doorsOpened < 3) {
-            const doorTry = await tryOpenClosedDoor(api, triedDoors, recheck.position);
+            const doorTry = await tryOpenClosedDoor(api, triedDoors, recheck.position, allowFenceGates);
             if (api.aborted) {
               return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
             }
@@ -345,6 +355,7 @@ export async function run(api, params) {
       const moveReason = String(moveRes?.reason ?? '');
       lastMoveReason = moveReason || 'approach_failed';
       if (
+        (moveReason === 'fence_gate_blocked' && !allowFenceGates) ||
         moveReason === 'out_of_autonomy_radius' ||
         moveReason === 'protected_player_structure' ||
         moveReason === 'protected_zone' ||
@@ -368,7 +379,7 @@ export async function run(api, params) {
       ) {
         let doorTry = { opened: false, ironBlocked: false };
         if (allowOpenDoors && doorsOpened < 3) {
-          doorTry = await tryOpenClosedDoor(api, triedDoors, player.position);
+          doorTry = await tryOpenClosedDoor(api, triedDoors, player.position, allowFenceGates);
           if (api.aborted) {
             return { ok: false, outcome: 'aborted', reason: 'aborted', itemName };
           }

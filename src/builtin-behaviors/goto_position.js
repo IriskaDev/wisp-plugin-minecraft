@@ -34,7 +34,12 @@ export const meta = {
     allowOpenDoors: {
       type: 'boolean',
       default: true,
-      description: '遇无路时是否允许受控开启前方挡路木门或栅栏门',
+      description: '遇无路时是否允许受控开启前方挡路木门（常规寻路默认不经过围栏/栅栏门）',
+    },
+    allowFenceGates: {
+      type: 'boolean',
+      default: false,
+      description: '是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
     },
     allowEscapePit: {
       type: 'boolean',
@@ -217,7 +222,7 @@ async function isRelevantIronDoor(api, doorPos, doorDist, preferNear) {
   return false;
 }
 
-async function tryOpenBlockingDoor(api, triedDoors, preferNear) {
+async function tryOpenBlockingDoor(api, triedDoors, preferNear, allowFenceGates = false) {
   if (
     typeof api.sense.findUtilityBlock !== 'function' ||
     typeof api.actions.activateBlock !== 'function'
@@ -236,6 +241,7 @@ async function tryOpenBlockingDoor(api, triedDoors, preferNear) {
     maxDistance: 10,
     onlyClosed: true,
     onlyInteractable: true,
+    includeFenceGates: allowFenceGates,
     ...(preferNear ? { preferNear } : {}),
     excludePositions,
   });
@@ -245,6 +251,7 @@ async function tryOpenBlockingDoor(api, triedDoors, preferNear) {
       maxDistance: 10,
       onlyClosed: true,
       onlyInteractable: false,
+      includeFenceGates: allowFenceGates,
       ...(preferNear ? { preferNear } : {}),
       excludePositions,
     });
@@ -270,6 +277,7 @@ async function tryOpenBlockingDoor(api, triedDoors, preferNear) {
       position: doorTarget,
       distance: 2.8,
       verticalTolerance: 1.5,
+      ...(allowFenceGates ? { allowFenceGates: true } : {}),
       timeoutMs: 3000,
       bypassBlacklist: true,
     });
@@ -289,7 +297,7 @@ async function tryOpenBlockingDoor(api, triedDoors, preferNear) {
 
 async function tryRecoverBlockedHop(api, state, hopPosition, preVitals = null) {
   if (state.allowOpenDoors) {
-    const doorTry = await tryOpenBlockingDoor(api, state.triedDoors, hopPosition);
+    const doorTry = await tryOpenBlockingDoor(api, state.triedDoors, hopPosition, state.allowFenceGates);
     if (api.aborted) return { status: 'aborted' };
     if (doorTry.opened) {
       state.doorsOpened += 1;
@@ -383,6 +391,7 @@ export async function run(api, params) {
       : computeFinalVerticalTolerance(distance);
   const timeoutMs = clampFinite(params?.timeoutMs, 45000, 1000, 55000);
   const allowOpenDoors = params?.allowOpenDoors !== false;
+  const allowFenceGates = params?.allowFenceGates === true;
   const allowEscapePit = params?.allowEscapePit !== false;
   const explicitAllowDig = typeof params?.allowDig === 'boolean' ? params.allowDig : null;
   const explicitAllowPlace =
@@ -403,6 +412,7 @@ export async function run(api, params) {
   const deadline = Date.now() + timeoutMs;
   const recoveryState = {
     allowOpenDoors,
+    allowFenceGates,
     allowEscapePit,
     triedDoors: {},
     doorsOpened: 0,
@@ -752,6 +762,7 @@ export async function run(api, params) {
         position: hopTargetPos,
         distance: hopDistance,
         allowOpenDoors,
+        ...(allowFenceGates ? { allowFenceGates: true } : {}),
         bypassBlacklist: true,
         ...(isFinalTargetHop
           ? {
@@ -889,6 +900,16 @@ export async function run(api, params) {
         return failOut(reason, { detail: stepRes?.detail ?? null });
       }
 
+      if (
+        reason === 'fence_gate_blocked' &&
+        isFinalTargetHop &&
+        !allowFenceGates
+      ) {
+        return failOut('fence_gate_blocked', {
+          detail:
+            '目标位于围栏/栅栏门内，常规寻路默认不经过围栏；若明确要进去请传 allowFenceGates: true 或先用 interact_block 打开栅栏门',
+        });
+      }
       if (
         reason === 'protected_player_structure' ||
         reason === 'protected_zone' ||

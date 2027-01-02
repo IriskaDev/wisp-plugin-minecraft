@@ -56,13 +56,15 @@ const {
 } = await importDist('cerebellum/planner/index.js');
 
 const { BlockSemanticsAdapter } = await importDist('cerebellum/adapter/index.js');
-const { ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
+const { BuildingProtectionClassifier, ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
 const {
   BREAK_BASE_PENALTY,
   BREAK_INTERACTION_OVERHEAD_TICKS,
+  FENCE_GATE_TRANSIT_PENALTY,
   OWN_BLUEPRINT_BREAK_PENALTY,
   computeBreakCost,
 } = await importDist('cerebellum/planner/costs.js');
+const { ProgressiveUnstuck } = await importDist('cerebellum/recovery/unstuck-ladder.js');
 const { SpatialTargetBlacklist } = await importDist('cerebellum/recovery/spatial-blacklist.js');
 const {
   createDoorAwareMovements,
@@ -2372,6 +2374,217 @@ await test('23. 防高空长架桥/垫柱上限 (DEFAULT_MAX_PATH_SCAFFOLD_BLOCK
       planDirt.totalCost - planStairs.totalCost >= UPHILL_ASCEND_EXTRA_PENALTY - 1e-6,
       `自然泥土上爬代价 (${planDirt.totalCost}) 应高于人工阶梯 (${planStairs.totalCost}) 至少 UPHILL_ASCEND_EXTRA_PENALTY=${UPHILL_ASCEND_EXTRA_PENALTY}`,
     );
+  }
+});
+
+await test('24. 常规寻路避让围栏/栅栏门（绕行、禁止翻越、禁止自拆围栏、脱困不误开门、进圈需显式放行、圈内自动走出）', async () => {
+  const planner = new AStarPlanner();
+
+  const buildPen = (setBlock, minX, maxX, minZ, maxZ, gatePos, gateFacing = 'north', gateOpen = false) => {
+    for (let x = minX; x <= maxX; x += 1) {
+      for (let z = minZ; z <= maxZ; z += 1) {
+        const onEdge = x === minX || x === maxX || z === minZ || z === maxZ;
+        if (!onEdge) continue;
+        if (x === gatePos.x && z === gatePos.z) {
+          setBlock(x, 65, z, 'oak_fence_gate', { facing: gateFacing, open: gateOpen });
+        } else {
+          setBlock(x, 65, z, 'oak_fence');
+        }
+      }
+    }
+  };
+
+  // 24a. 穿过路径正中有牧场围栏（无论栅栏门关闭还是已打开）：默认绕行，绝不穿越栅栏门
+  for (const gateOpen of [false, true]) {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    buildPen(setBlock, 2, 6, -2, 2, { x: 2, z: 0 }, 'east', gateOpen);
+    setBlock(6, 65, 0, 'oak_fence_gate', { facing: 'east', open: gateOpen });
+    const detourPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 8.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, timeoutMs: 1500 },
+    );
+    assert.equal(detourPlan.status, 'success', `gateOpen=${gateOpen} 应绕行围栏抵达对面: ${detourPlan.failureReason ?? ''}`);
+    assert.equal(
+      detourPlan.moves.some((m) => (m.to.x === 2 || m.to.x === 6) && m.to.z === 0 && m.to.y === 65),
+      false,
+      `gateOpen=${gateOpen} 常规寻路不得穿过栅栏门穿圈`,
+    );
+  }
+
+  // 24b. 目标在闭合围栏圈内：默认返回 fence_gate_blocked；allowFenceGates=true 则开门进入
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    buildPen(setBlock, 2, 6, -2, 2, { x: 2, z: 0 }, 'east', false);
+    const blockedPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 4.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, timeoutMs: 1500 },
+    );
+    assert.equal(blockedPlan.status, 'no_path');
+    assert.equal(blockedPlan.failureReason, 'fence_gate_blocked', `应明确返回 fence_gate_blocked，实际=${blockedPlan.failureReason}`);
+
+    const enterPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 4.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, allowFenceGates: true, timeoutMs: 1500 },
+    );
+    assert.equal(enterPlan.status, 'success', `allowFenceGates=true 应允许开门进圈: ${enterPlan.failureReason ?? ''}`);
+    assert.equal(
+      enterPlan.moves.some((m) => m.blockOps.some((op) => op.kind === 'open_door' && op.pos.x === 2 && op.pos.z === 0)),
+      true,
+      'allowFenceGates=true 应生成开栅栏门步骤',
+    );
+  }
+
+  // 24c. 即使 allowFenceGates=true，绕开无关围栏圈仍优于穿过双门（FENCE_GATE_TRANSIT_PENALTY）
+  {
+    assert.ok(FENCE_GATE_TRANSIT_PENALTY >= 15);
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    buildPen(setBlock, 2, 5, -1, 1, { x: 2, z: 0 }, 'east', true);
+    setBlock(5, 65, 0, 'oak_fence_gate', { facing: 'east', open: true });
+    const aroundPlan = planner.plan(
+      bot,
+      { x: 0.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 7.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, allowFenceGates: true, timeoutMs: 1500 },
+    );
+    assert.equal(aroundPlan.status, 'success');
+    assert.equal(
+      aroundPlan.moves.some((m) => m.to.x === 2 && m.to.z === 0 && m.to.y === 65),
+      false,
+      'allowFenceGates=true 时仍应优先绕开无关牧场而非穿双门',
+    );
+  }
+
+  // 24d. 角色出生在围栏圈内，默认 allowFenceGates=false 自动走出自身所在圈，但绝不进入旁边第二个圈
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(4.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    buildPen(setBlock, 2, 6, -2, 2, { x: 2, z: 0 }, 'east', false);
+    buildPen(setBlock, 8, 12, -2, 2, { x: 8, z: 0 }, 'east', false);
+
+    const exitPlan = planner.plan(
+      bot,
+      { x: 4.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, timeoutMs: 1500 },
+    );
+    assert.equal(exitPlan.status, 'success', `身处围栏圈内应自动允许开门走出: ${exitPlan.failureReason ?? ''}`);
+    assert.equal(
+      exitPlan.moves.some((m) => m.blockOps.some((op) => op.kind === 'open_door' && op.pos.x === 2 && op.pos.z === 0)),
+      true,
+    );
+
+    const enterOtherPlan = planner.plan(
+      bot,
+      { x: 4.5, y: 65, z: 0.5 },
+      { kind: 'exact', x: 10.5, y: 65, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowOpenDoors: true, timeoutMs: 1500 },
+    );
+    assert.equal(enterOtherPlan.status, 'no_path', '走出自身圈后仍不得擅自进入旁边第二个围栏圈');
+    assert.equal(enterOtherPlan.failureReason, 'fence_gate_blocked');
+  }
+
+  // 24e. 禁止从邻近高 1 格坡面跑酷/斜切翻越 1.5 格高围栏或栅栏门
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 66, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    setBlock(0, 65, 0, 'dirt');
+    setBlock(1, 65, 0, 'oak_fence');
+    setBlock(2, 65, 0, 'dirt');
+    // 阻断绕行，验证无法 parkour 跨过 oak_fence
+    for (let z = -3; z <= 3; z += 1) {
+      if (z !== 0) setBlock(1, 65, z, 'oak_fence');
+      setBlock(1, 66, z, 'air');
+    }
+    const noVault = planner.plan(
+      bot,
+      { x: 0.5, y: 66, z: 0.5 },
+      { kind: 'exact', x: 2.5, y: 66, z: 0.5 },
+      { allowDig: false, allowPlace: false, allowParkour: true, timeoutMs: 1000 },
+    );
+    assert.equal(
+      noVault.moves.some((m) => m.kind === 'parkour' && m.from.x === 0 && m.to.x === 2 && m.from.z === 0 && m.to.z === 0),
+      false,
+      `不得从高 1 格处 parkour 翻越 1.5 格高围栏，实际 moves=${JSON.stringify(noVault.moves.map((m) => `${m.kind}:${m.from.x},${m.from.y},${m.from.z}->${m.to.x},${m.to.y},${m.to.z}`))}`,
+    );
+
+    // 对角翻越检验：侧翼角放 oak_fence，目标 (1,66,1) 为高 1 格泥土
+    const { bot: dBot, setBlock: dSet } = createRealBlockWorldBot(new Vec3(0.5, 66, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    dSet(0, 65, 0, 'dirt');
+    dSet(1, 65, 1, 'dirt');
+    dSet(1, 65, 0, 'oak_fence');
+    dSet(0, 65, 1, 'oak_fence');
+    const noDiag = planner.plan(
+      dBot,
+      { x: 0.5, y: 66, z: 0.5 },
+      { kind: 'exact', x: 1.5, y: 66, z: 1.5 },
+      { allowDig: false, allowPlace: false, allowParkour: false, timeoutMs: 1000 },
+    );
+    assert.equal(
+      noDiag.moves.some((m) => m.kind === 'diagonal' && m.from.x === 0 && m.from.z === 0 && m.to.x === 1 && m.to.z === 1),
+      false,
+      `不得从对角侧翼翻越 oak_fence，实际 moves=${JSON.stringify(noDiag.moves.map((m) => `${m.kind}:${m.from.x},${m.from.y},${m.from.z}->${m.to.x},${m.to.y},${m.to.z}`))}`,
+    );
+  }
+
+  // 24f. BuildingProtectionClassifier 在 pathing 模式下拒绝拆毁自放围栏
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    setBlock(1, 65, 0, 'oak_fence');
+    const classifier = new BuildingProtectionClassifier();
+    const res = classifier.evaluate(
+      bot,
+      { x: 1, y: 65, z: 0 },
+      { mode: 'pathing', isSelfPlaced: () => true },
+    );
+    assert.equal(res.allowed, false, 'pathing 模式即使自放围栏也必须禁拆');
+    assert.equal(res.reason, 'artificial_building');
+  }
+
+  // 24g. ProgressiveUnstuck door_or_blacklist_retry 默认忽略栅栏门（不擅自推开）
+  {
+    const { bot, setBlock } = createRealBlockWorldBot(new Vec3(0.5, 65, 0.5), {
+      defaultFloorY: 64,
+      defaultFloorName: 'grass_block',
+    });
+    let activated = 0;
+    bot.activateBlock = async () => { activated += 1; };
+    setBlock(1, 65, 0, 'oak_fence_gate', { facing: 'east', open: false });
+    const unstuck = new ProgressiveUnstuck({
+      blacklist: new SpatialTargetBlacklist(),
+    });
+    const step = await unstuck.runTier(
+      'door_or_blacklist_retry',
+      bot,
+      { checkAlive: () => ({ ok: true }), remainingMs: 1000 },
+      { allowFenceGates: false },
+    );
+    assert.equal(activated, 0, 'ProgressiveUnstuck 默认不得推开栅栏门');
+    assert.notEqual(step.action, 'opened_blocking_door');
   }
 });
 

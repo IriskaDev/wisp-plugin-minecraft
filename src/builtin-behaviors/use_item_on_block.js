@@ -71,7 +71,27 @@ export async function run(api, params) {
     if (vNow?.position && typeof api.actions.moveNear === 'function') {
       const d = Math.hypot(vNow.position.x - (pos.x + 0.5), vNow.position.y - (pos.y + 0.5), vNow.position.z - (pos.z + 0.5));
       if (d > 4.0) {
-        const mv = await api.actions.moveNear({ position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 }, distance: 2.8, timeoutMs: 7000 });
+        const allowExplicitGates = p.allowFenceGates === true;
+        let mv = await api.actions.moveNear({
+          position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 },
+          distance: 2.8,
+          ...(allowExplicitGates ? { allowFenceGates: true } : {}),
+          timeoutMs: 7000,
+        });
+        if (
+          !isOk(mv) &&
+          !api.aborted &&
+          p.allowFenceGates !== false &&
+          !allowExplicitGates &&
+          (mv?.reason === 'fence_gate_blocked' || mv?.reason === 'no_path')
+        ) {
+          mv = await api.actions.moveNear({
+            position: { x: pos.x + 0.5, y: pos.y + 1, z: pos.z + 0.5 },
+            distance: 2.8,
+            allowFenceGates: true,
+            timeoutMs: 7000,
+          });
+        }
         if (api.aborted) return { ok: false, outcome: 'aborted', reason: 'aborted', usedCount: results.length, totalRequested: capped.length };
         if (!isOk(mv)) {
           lastReason = mv?.reason || 'move_failed';

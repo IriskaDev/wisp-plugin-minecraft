@@ -38,7 +38,12 @@ export const meta = {
     allowOpenDoors: {
       type: 'boolean',
       default: true,
-      description: '追赶玩家遇无路时是否允许受控开启挡路木门或栅栏门',
+      description: '追赶玩家遇无路时是否允许受控开启挡路木门（常规寻路默认不经过围栏/栅栏门）',
+    },
+    allowFenceGates: {
+      type: 'boolean',
+      default: false,
+      description: '追赶玩家时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
     },
   },
 };
@@ -212,7 +217,7 @@ async function isRelevantIronDoor(api, doorPos, doorDist, preferNear, passedSelf
   return false;
 }
 
-async function tryOpenDoorForChase(api, failedDoors, now, preferNear, selfPos) {
+async function tryOpenDoorForChase(api, failedDoors, now, preferNear, selfPos, allowFenceGates = false) {
   if (
     typeof api.sense.findUtilityBlock !== 'function' ||
     typeof api.actions.activateBlock !== 'function'
@@ -233,6 +238,7 @@ async function tryOpenDoorForChase(api, failedDoors, now, preferNear, selfPos) {
     maxDistance: 10,
     onlyClosed: true,
     onlyInteractable: true,
+    includeFenceGates: allowFenceGates,
     ...(preferNear ? { preferNear } : {}),
     excludePositions,
   });
@@ -242,6 +248,7 @@ async function tryOpenDoorForChase(api, failedDoors, now, preferNear, selfPos) {
       maxDistance: 10,
       onlyClosed: true,
       onlyInteractable: false,
+      includeFenceGates: allowFenceGates,
       ...(preferNear ? { preferNear } : {}),
       excludePositions,
     });
@@ -266,6 +273,7 @@ async function tryOpenDoorForChase(api, failedDoors, now, preferNear, selfPos) {
       position: doorTarget,
       distance: 2.8,
       verticalTolerance: 1.5,
+      ...(allowFenceGates ? { allowFenceGates: true } : {}),
       timeoutMs: 3000,
       optional: true,
     });
@@ -427,6 +435,7 @@ export async function run(api, params) {
   const pollIntervalMs = clamp(Number(params?.pollIntervalMs ?? 600), 150, 3000);
   const pickUpNearbyDrops = params?.pickUpNearbyDrops !== false;
   const allowOpenDoors = params?.allowOpenDoors !== false;
+  const allowFenceGates = params?.allowFenceGates === true;
   const allowCombatAssist = params?.allowCombatAssist !== false;
   const allowTravelTighten = params?.tightenOnTravel !== false;
   const effectiveLeashBase = baseEffectiveLeash;
@@ -440,6 +449,7 @@ export async function run(api, params) {
   let wasChasing = false;
   let lastEscapeAt = -Infinity;
   let lastIronDoorLogAt = -Infinity;
+  let lastFenceGateLogAt = -Infinity;
   let lastGreetAt = -Infinity;
   let lastDropPickAt = -Infinity;
   let lastStrollAt = Date.now();
@@ -674,13 +684,19 @@ export async function run(api, params) {
           position: player.position,
           distance: chaseDistance,
           ...(requireInteriorSight ? { verticalTolerance: 1.5, requireLineOfSight: true } : {}),
+          ...(allowFenceGates ? { allowFenceGates: true } : {}),
           timeoutMs: 8000,
         });
         if (api.aborted) break;
 
         const now = Date.now();
         const followElapsedMs = now - followStartedAt;
-        if (
+        if (followRes && followRes.reason === 'fence_gate_blocked' && !allowFenceGates) {
+          if (now - lastFenceGateLogAt >= 15_000) {
+            lastFenceGateLogAt = now;
+            api.log('目标位于围栏/栅栏门内，常规跟随停在围栏外等候');
+          }
+        } else if (
           followRes &&
           (followRes.reason === 'no_path' ||
             followRes.reason === 'obstacle_in_path' ||
@@ -694,6 +710,7 @@ export async function run(api, params) {
               now,
               player.position,
               vitals?.position ?? null,
+              allowFenceGates,
             );
             if (api.aborted) break;
           }

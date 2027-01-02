@@ -24,6 +24,7 @@ import {
   type McBlockView,
   type McBotLike,
 } from '../../primitives/world.js';
+import { isFenceOrWallTallName } from '../../primitives/block-meta.js';
 import { BlockSemanticsAdapter, ToolMiningAdapter } from '../adapter/index.js';
 import { computeAdjacentSignature } from '../recovery/spatial-blacklist.js';
 import { DigSafetyEvaluator } from '../safety/index.js';
@@ -49,6 +50,7 @@ import {
   DEEP_WATER_HORIZ_PENALTY,
   FARMLAND_STEP_PENALTY,
   FARMLAND_TRAMPLE_RISK_PENALTY,
+  FENCE_GATE_TRANSIT_PENALTY,
   JUMP_ONE_BLOCK_COST,
   JUMP_PENALTY,
   LADDER_DOWN_ONE_COST,
@@ -852,6 +854,261 @@ function isNearGoalPocket(landPos: BlockPos, goal: PathGoal): boolean {
   );
 }
 
+function isExactGoalOnPos(goal: PathGoal, pos: BlockPos): boolean {
+  return (
+    goal.kind === 'exact' &&
+    Math.floor(goal.x) === pos.x &&
+    Math.floor(goal.y) === pos.y &&
+    Math.floor(goal.z) === pos.z
+  );
+}
+
+function isFenceGateEntryAllowed(
+  gatePos: BlockPos,
+  gateSem: BlockSemantics,
+  goal: PathGoal,
+  options?: PlannerOptions,
+): boolean {
+  if (options?.allowFenceGates === true) return true;
+  if (options?.allowedFenceGateKeys?.has(`${gatePos.x},${gatePos.y},${gatePos.z}`) === true) {
+    return true;
+  }
+  if (gateSem.doorOpen && isExactGoalOnPos(goal, gatePos)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 若起始位置位于闭合（或含栅栏门）围栏圈内，有界 BFS 返回该围栏圈所有栅栏门坐标键集合（"x,y,z"）。
+ * 供常规寻路在未开 `allowFenceGates` 时自动允许从自身所处围栏圈走出并随手关门。
+ */
+export function detectContainingFenceEnclosureGates(
+  world: VirtualWorldReader,
+  originPos: BlockPos,
+): ReadonlySet<string> | null {
+  const MAX_TILES = 450;
+  const MAX_SPAN = 32;
+
+  const atOrigin = world.readAt(originPos);
+  if (atOrigin.block !== null && isFenceGateBlockName(atOrigin.semantics.name)) {
+    return null;
+  }
+
+  let startY: number | null = null;
+  for (const dy of [0, -1, 1] as const) {
+    const cy = originPos.y + dy;
+    const f = world.readAt({ x: originPos.x, y: cy, z: originPos.z });
+    const h = world.readAt({ x: originPos.x, y: cy + 1, z: originPos.z });
+    const b = world.readAt({ x: originPos.x, y: cy - 1, z: originPos.z });
+    if (f.block === null || h.block === null || b.block === null) continue;
+    if (isFenceGateBlockName(f.semantics.name) || isFenceOrWallTallName(f.semantics.name)) {
+      return null;
+    }
+    if (
+      isDryPassableCell(f.semantics) &&
+      isDryPassableCell(h.semantics) &&
+      isDryStandableFloor(b.semantics)
+    ) {
+      startY = cy;
+      break;
+    }
+  }
+  if (startY === null) return null;
+
+  const visited = new Set<string>([`${originPos.x},${originPos.z}`]);
+  const queue: BlockPos[] = [{ x: originPos.x, y: startY, z: originPos.z }];
+  const fenceCols = new Set<string>();
+  const wallCols = new Set<string>();
+  const gateKeys = new Set<string>();
+  let wallDoorsSeen = 0;
+
+  let minOutX = originPos.x;
+  let maxOutX = originPos.x;
+  let minOutZ = originPos.z;
+  let maxOutZ = originPos.z;
+  let minInX = originPos.x;
+  let maxInX = originPos.x;
+  let minInZ = originPos.z;
+  let maxInZ = originPos.z;
+
+  const updateOutBounds = (x: number, z: number): void => {
+    if (x < minOutX) minOutX = x;
+    if (x > maxOutX) maxOutX = x;
+    if (z < minOutZ) minOutZ = z;
+    if (z > maxOutZ) maxOutZ = z;
+  };
+
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head]!;
+    head += 1;
+
+    for (const dir of CARDINAL_DIRS) {
+      const nx = cur.x + dir.dx;
+      const nz = cur.z + dir.dz;
+      const colKey = `${nx},${nz}`;
+      if (visited.has(colKey)) continue;
+
+      const atSame = world.readAt({ x: nx, y: cur.y, z: nz });
+      const atAbove = world.readAt({ x: nx, y: cur.y + 1, z: nz });
+      const atBelow = world.readAt({ x: nx, y: cur.y - 1, z: nz });
+      if (atSame.block === null || atAbove.block === null || atBelow.block === null) {
+        return null;
+      }
+
+      // 优先检查栅栏门与栅栏/石墙边界（兼容 1 格坡度）
+      let matchedGatePos: BlockPos | null = null;
+      let matchedFence = false;
+      for (const cy of [cur.y, cur.y + 1, cur.y - 1] as const) {
+        const cell = cy === cur.y ? atSame : cy === cur.y + 1 ? atAbove : atBelow;
+        if (isFenceGateBlockName(cell.semantics.name)) {
+          matchedGatePos = { x: nx, y: cy, z: nz };
+          break;
+        }
+        if (isFenceOrWallTallName(cell.semantics.name)) {
+          matchedFence = true;
+        }
+      }
+      if (matchedGatePos !== null) {
+        gateKeys.add(`${matchedGatePos.x},${matchedGatePos.y},${matchedGatePos.z}`);
+        fenceCols.add(colKey);
+        updateOutBounds(nx, nz);
+        continue;
+      }
+      if (matchedFence) {
+        fenceCols.add(colKey);
+        updateOutBounds(nx, nz);
+        continue;
+      }
+
+      // 农田灌溉水格视为内部不可步行格，不中止围栏圈判定
+      if (isSwimmableWaterCell(atBelow.semantics) || isSwimmableWaterCell(atSame.semantics)) {
+        wallCols.add(colKey);
+        updateOutBounds(nx, nz);
+        continue;
+      }
+
+      // 尝试按 dy ∈ {0, +1, -1} 扩展可行走地面
+      let nextY: number | null = null;
+      if (
+        isDryPassableCell(atSame.semantics) &&
+        isDryPassableCell(atAbove.semantics) &&
+        isDryStandableFloor(atBelow.semantics)
+      ) {
+        nextY = cur.y;
+      } else if (
+        isDryStandableFloor(atSame.semantics) &&
+        isDryPassableCell(atAbove.semantics)
+      ) {
+        const atAbove2 = world.readAt({ x: nx, y: cur.y + 2, z: nz });
+        if (atAbove2.block === null) return null;
+        if (isDryPassableCell(atAbove2.semantics)) {
+          nextY = cur.y + 1;
+        }
+      } else if (
+        isDryPassableCell(atSame.semantics) &&
+        isDryPassableCell(atAbove.semantics) &&
+        isDryPassableCell(atBelow.semantics)
+      ) {
+        const downFloor = world.readAt({ x: nx, y: cur.y - 2, z: nz });
+        if (downFloor.block === null) return null;
+        if (isFenceGateBlockName(downFloor.semantics.name)) {
+          gateKeys.add(`${nx},${cur.y - 2},${nz}`);
+          fenceCols.add(colKey);
+          updateOutBounds(nx, nz);
+          continue;
+        }
+        if (isFenceOrWallTallName(downFloor.semantics.name)) {
+          fenceCols.add(colKey);
+          updateOutBounds(nx, nz);
+          continue;
+        }
+        if (isDryStandableFloor(downFloor.semantics)) {
+          nextY = cur.y - 1;
+        } else if (isSwimmableWaterCell(downFloor.semantics)) {
+          wallCols.add(colKey);
+          updateOutBounds(nx, nz);
+          continue;
+        } else {
+          // 开放悬空跌落 >= 2 格：避免浮空测试平台被误判为闭合围栏圈
+          return null;
+        }
+      }
+
+      if (nextY !== null) {
+        const nextMinInX = Math.min(minInX, nx);
+        const nextMaxInX = Math.max(maxInX, nx);
+        const nextMinInZ = Math.min(minInZ, nz);
+        const nextMaxInZ = Math.max(maxInZ, nz);
+        if (
+          visited.size + 1 > MAX_TILES ||
+          nextMaxInX - nextMinInX + 1 > MAX_SPAN ||
+          nextMaxInZ - nextMinInZ + 1 > MAX_SPAN
+        ) {
+          return null;
+        }
+        minInX = nextMinInX;
+        maxInX = nextMaxInX;
+        minInZ = nextMinInZ;
+        maxInZ = nextMaxInZ;
+        updateOutBounds(nx, nz);
+        visited.add(colKey);
+        queue.push({ x: nx, y: nextY, z: nz });
+        continue;
+      }
+
+      // 其余实体墙/门列
+      wallCols.add(colKey);
+      if (isDoorBlockName(atSame.semantics.name) || isDoorBlockName(atAbove.semantics.name)) {
+        wallDoorsSeen += 1;
+      }
+      updateOutBounds(nx, nz);
+    }
+  }
+
+  if (gateKeys.size < 1) return null;
+
+  let minXEdge = false;
+  let maxXEdge = false;
+  let minZEdge = false;
+  let maxZEdge = false;
+  for (const colKey of fenceCols) {
+    const comma = colKey.indexOf(',');
+    const fx = Number(colKey.slice(0, comma));
+    const fz = Number(colKey.slice(comma + 1));
+    if (fx === minOutX) minXEdge = true;
+    if (fx === maxOutX) maxXEdge = true;
+    if (fz === minOutZ) minZEdge = true;
+    if (fz === maxOutZ) maxZEdge = true;
+  }
+  const outerEdgesWithFence =
+    Number(minXEdge) + Number(maxXEdge) + Number(minZEdge) + Number(maxZEdge);
+
+  let gateOnOuterEdge = false;
+  for (const gk of gateKeys) {
+    const parts = gk.split(',');
+    const gx = Number(parts[0]);
+    const gz = Number(parts[2]);
+    if (gx === minOutX || gx === maxOutX || gz === minOutZ || gz === maxOutZ) {
+      gateOnOuterEdge = true;
+      break;
+    }
+  }
+
+  const totalPerimeter = fenceCols.size + wallCols.size;
+  if (
+    (fenceCols.size >= 4 &&
+      totalPerimeter > 0 &&
+      fenceCols.size / totalPerimeter >= 0.3 &&
+      outerEdgesWithFence >= 2) ||
+    (visited.size <= 100 && gateOnOuterEdge && wallDoorsSeen === 0)
+  ) {
+    return gateKeys;
+  }
+  return null;
+}
+
 /** 3D 跨版本动作生成器。 */
 export class MoveGenerator {
   readonly #semantics: BlockSemanticsAdapterLike;
@@ -898,11 +1155,20 @@ export class MoveGenerator {
     goal: PathGoal,
     options?: PlannerOptions,
     isStartNode = false,
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): readonly GeneratedMoveEdge[] {
     const prevOrigin = this.#originPos;
     this.#originPos = baseBot.entity?.position ?? null;
     try {
-      return this.#generateNeighborsInner(baseBot, world, node, goal, options, isStartNode);
+      return this.#generateNeighborsInner(
+        baseBot,
+        world,
+        node,
+        goal,
+        options,
+        isStartNode,
+        onFenceGateBlocked,
+      );
     } finally {
       this.#originPos = prevOrigin;
     }
@@ -948,6 +1214,7 @@ export class MoveGenerator {
     goal: PathGoal,
     options?: PlannerOptions,
     isStartNode = false,
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): readonly GeneratedMoveEdge[] {
     const dimension = resolveDimension(baseBot, options);
     const selfVec: Vec3Like = { x: node.x + 0.5, y: node.y, z: node.z + 0.5 };
@@ -1065,9 +1332,11 @@ export class MoveGenerator {
               feet.semantics,
               wallMicroLedgeSem,
               dir,
+              goal,
               dimension,
               options,
               edges,
+              onFenceGateBlocked,
             );
             this.#tryCardinalAscend(
               botView,
@@ -1077,9 +1346,11 @@ export class MoveGenerator {
               feet.semantics,
               wallMicroLedgeSem,
               dir,
+              goal,
               dimension,
               options,
               edges,
+              onFenceGateBlocked,
             );
             this.#tryCardinalDescendOrFall(
               botView,
@@ -1092,6 +1363,7 @@ export class MoveGenerator {
               dimension,
               options,
               edges,
+              onFenceGateBlocked,
             );
           }
         }
@@ -1116,9 +1388,11 @@ export class MoveGenerator {
           feet.semantics,
           below.semantics,
           dir,
+          goal,
           dimension,
           options,
           edges,
+          onFenceGateBlocked,
         );
         if (onNonDryFloor || onTall) {
           this.#tryCardinalAscend(
@@ -1129,9 +1403,11 @@ export class MoveGenerator {
             feet.semantics,
             below.semantics,
             dir,
+            goal,
             dimension,
             options,
             edges,
+            onFenceGateBlocked,
           );
         }
         this.#tryCardinalDescendOrFall(
@@ -1145,6 +1421,7 @@ export class MoveGenerator {
           dimension,
           options,
           edges,
+          onFenceGateBlocked,
         );
       }
       return filterBlockedEdges(edges, options?.blockedEdges);
@@ -1159,9 +1436,11 @@ export class MoveGenerator {
         feet.semantics,
         below.semantics,
         dir,
+        goal,
         dimension,
         options,
         edges,
+        onFenceGateBlocked,
       );
       this.#tryCardinalAscend(
         botView,
@@ -1171,9 +1450,11 @@ export class MoveGenerator {
         feet.semantics,
         below.semantics,
         dir,
+        goal,
         dimension,
         options,
         edges,
+        onFenceGateBlocked,
       );
       this.#tryCardinalDescendOrFall(
         botView,
@@ -1186,6 +1467,7 @@ export class MoveGenerator {
         dimension,
         options,
         edges,
+        onFenceGateBlocked,
       );
       if (options?.allowParkour !== false) {
         this.#tryCardinalParkour(
@@ -1704,9 +1986,11 @@ export class MoveGenerator {
     fromSem: BlockSemantics,
     fromBelowSem: BlockSemantics,
     dir: HorizontalDir,
+    goal: PathGoal,
     dimension: string,
     options: PlannerOptions | undefined,
     edges: GeneratedMoveEdge[],
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): void {
     if (!this.#canLeaveSourceDoorway(fromBlock, fromSem, dir)) return;
 
@@ -1732,9 +2016,11 @@ export class MoveGenerator {
         nHead,
         nBelow,
         dir,
+        goal,
         dimension,
         options,
         edges,
+        onFenceGateBlocked,
       );
       return;
     }
@@ -1924,9 +2210,11 @@ export class MoveGenerator {
     nHead: { readonly block: McBlockView | null; readonly semantics: BlockSemantics },
     nBelow: { readonly block: McBlockView | null; readonly semantics: BlockSemantics },
     dir: HorizontalDir,
+    goal: PathGoal,
     dimension: string,
     options: PlannerOptions | undefined,
     edges: GeneratedMoveEdge[],
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): void {
     if (!isDryStandableFloor(nBelow.semantics)) return;
 
@@ -1944,6 +2232,24 @@ export class MoveGenerator {
       return;
     }
 
+    let fenceGatePenalty = 0;
+    const gateEntryPos =
+      nFeet.semantics.isDoorLike && isFenceGateBlockName(nFeet.semantics.name)
+        ? toPos
+        : nHead.semantics.isDoorLike && isFenceGateBlockName(nHead.semantics.name)
+          ? { x: toPos.x, y: toPos.y + 1, z: toPos.z }
+          : null;
+    if (gateEntryPos !== null) {
+      const gateSem = gateEntryPos === toPos ? nFeet.semantics : nHead.semantics;
+      if (!isFenceGateEntryAllowed(gateEntryPos, gateSem, goal, options)) {
+        onFenceGateBlocked?.(gateEntryPos);
+        return;
+      }
+      if (!isExactGoalOnPos(goal, gateEntryPos)) {
+        fenceGatePenalty = FENCE_GATE_TRANSIT_PENALTY;
+      }
+    }
+
     const feetCurGeom = nFeet.semantics.isDoorLike
       ? resolveDoorGeometryForState(nFeet.block, nFeet.semantics, nFeet.semantics.doorOpen)
       : null;
@@ -1956,7 +2262,7 @@ export class MoveGenerator {
 
     const ops: PlannedBlockOp[] = [];
     let workWorld = world;
-    let extraCost = 0;
+    let extraCost = fenceGatePenalty;
     let chosenGeom: DoorAxisGeometry;
 
     if (currentlyPassable) {
@@ -1989,7 +2295,7 @@ export class MoveGenerator {
         expectedBlockName: portalSem.name,
         ...(targetOpen === false ? { desiredOpen: false } : {}),
       });
-      extraCost = OPEN_DOOR_PENALTY;
+      extraCost += OPEN_DOOR_PENALTY;
       chosenGeom = toggledGeom;
     }
 
@@ -2023,9 +2329,11 @@ export class MoveGenerator {
     fromSem: BlockSemantics,
     fromBelowSem: BlockSemantics,
     dir: HorizontalDir,
+    goal: PathGoal,
     dimension: string,
     options: PlannerOptions | undefined,
     edges: GeneratedMoveEdge[],
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): void {
     if (!this.#canLeaveSourceDoorway(fromBlock, fromSem, dir)) return;
 
@@ -2068,13 +2376,16 @@ export class MoveGenerator {
           checkPos,
           cell,
           dir,
+          goal,
           dimension,
           options,
           openedDoorInCol,
+          onFenceGateBlocked,
         );
         if (stepDoor === null) return;
         workWorld = stepDoor.world;
         doorGeom = stepDoor.geom;
+        breakCost += stepDoor.extraCost;
         if (stepDoor.op !== null) {
           ops.push(stepDoor.op);
           breakCost += OPEN_DOOR_PENALTY;
@@ -2157,17 +2468,31 @@ export class MoveGenerator {
     cellPos: BlockPos,
     cell: { readonly block: McBlockView | null; readonly semantics: BlockSemantics },
     dir: HorizontalDir,
+    goal: PathGoal,
     dimension: string,
     options: PlannerOptions | undefined,
     alreadyOpenedInCol: boolean,
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): {
     readonly world: VirtualWorldReader;
     readonly geom: DoorAxisGeometry;
     readonly op: PlannedBlockOp | null;
+    readonly extraCost: number;
   } | null {
+    let fenceGatePenalty = 0;
+    if (isFenceGateBlockName(cell.semantics.name)) {
+      if (!isFenceGateEntryAllowed(cellPos, cell.semantics, goal, options)) {
+        onFenceGateBlocked?.(cellPos);
+        return null;
+      }
+      if (!isExactGoalOnPos(goal, cellPos)) {
+        fenceGatePenalty = FENCE_GATE_TRANSIT_PENALTY;
+      }
+    }
+
     const curGeom = resolveDoorGeometryForState(cell.block, cell.semantics, cell.semantics.doorOpen);
     if (canDirectionCrossDoor(curGeom.allowX, curGeom.allowZ, dir.dx, dir.dz)) {
-      return { world, geom: curGeom, op: null };
+      return { world, geom: curGeom, op: null, extraCost: fenceGatePenalty };
     }
     if (alreadyOpenedInCol || cell.semantics.doorIsIron || options?.allowOpenDoors !== true) {
       return null;
@@ -2208,6 +2533,7 @@ export class MoveGenerator {
     return {
       world: nextWorld,
       geom: toggledGeom,
+      extraCost: fenceGatePenalty,
       op: {
         kind: 'open_door',
         pos: portalPos,
@@ -2228,6 +2554,7 @@ export class MoveGenerator {
     dimension: string,
     options: PlannerOptions | undefined,
     edges: GeneratedMoveEdge[],
+    onFenceGateBlocked?: (pos: BlockPos) => void,
   ): void {
     if (!this.#canLeaveSourceDoorway(fromBlock, fromSem, dir)) return;
 
@@ -2255,13 +2582,16 @@ export class MoveGenerator {
           checkPos,
           cell,
           dir,
+          goal,
           dimension,
           options,
           openedDoorInCol,
+          onFenceGateBlocked,
         );
         if (stepDoor === null) return;
         workWorld = stepDoor.world;
         doorGeom = stepDoor.geom;
+        breakCost += stepDoor.extraCost;
         if (stepDoor.op !== null) {
           ops.push(stepDoor.op);
           breakCost += OPEN_DOOR_PENALTY;
@@ -2307,13 +2637,16 @@ export class MoveGenerator {
           probePos,
           probe,
           dir,
+          goal,
           dimension,
           options,
           openedDoorInCol,
+          onFenceGateBlocked,
         );
         if (stepDoor === null) return;
         workWorld = stepDoor.world;
         doorGeom = stepDoor.geom;
+        breakCost += stepDoor.extraCost;
         if (stepDoor.op !== null) {
           ops.push(stepDoor.op);
           breakCost += OPEN_DOOR_PENALTY;
@@ -2508,6 +2841,14 @@ export class MoveGenerator {
           gapValid = false;
           break;
         }
+        // 禁止跑酷翻越 1.5 格高栅栏、石墙或栅栏门（含相邻高 1 格坡面）
+        if (
+          gBelow1.semantics.topSurfaceOffset > 1.05 ||
+          isFenceGateBlockName(gBelow1.semantics.name)
+        ) {
+          gapValid = false;
+          break;
+        }
         if (
           gBelow2.block !== null &&
           (gBelow2.semantics.isLavaFire || gBelow2.semantics.isBubbleColumn)
@@ -2686,6 +3027,20 @@ export class MoveGenerator {
         !isDryPassableCell(flank2Head.semantics)
       ) {
         continue;
+      }
+      if (dy <= 0) {
+        const flank1Below = world.readAt({ x: node.x + dir.dx, y: cornerCheckY - 1, z: node.z });
+        const flank2Below = world.readAt({ x: node.x, y: cornerCheckY - 1, z: node.z + dir.dz });
+        if (
+          (flank1Below.block !== null &&
+            (flank1Below.semantics.topSurfaceOffset > 1.05 ||
+              isFenceGateBlockName(flank1Below.semantics.name))) ||
+          (flank2Below.block !== null &&
+            (flank2Below.semantics.topSurfaceOffset > 1.05 ||
+              isFenceGateBlockName(flank2Below.semantics.name)))
+        ) {
+          continue;
+        }
       }
 
       if (dy === 1) {

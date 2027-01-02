@@ -155,7 +155,7 @@ const MC_PLAYBOOK_SECTION_SPECS: readonly McPlaybookSectionSpec[] = [
     blocks: [
       {
         text: [
-          '1. 定点行进（goto_position）：玩家报出坐标或地标时（可参考世界视野中的玩家最后已知位置）调用 goto_position 自动分段前往；寻路遇关着的木门/栅栏门支持受控开启，无门再脱坑。',
+          '1. 定点行进（goto_position）：玩家报出坐标或地标时（可参考世界视野中的玩家最后已知位置）调用 goto_position 自动分段前往；寻路遇关着的木门支持受控开启，默认绕行围栏/栅栏门（仅在明确要进圈时传 allowFenceGates: true 或先用 interact_block 开门，身处圈内会自动走出并随手关门），无门再脱坑。',
           '2. 物品递交与箱炉协作（drop_to_player / store_or_fetch_chest / smelt_item）：给玩家物资调 drop_to_player（递物后 accompany 与 forage 15 秒内不拾取）；需要存取箱子/木桶或协助熔炉烧炼时优先调用对应协作 Task，每次存取与取成品均含明确坐标与数量记录。',
           '3. 受控过门（actions.activateBlock）：仅可开关木门/铜门/栅栏门/活板门等；铁门需红石开关，右键无法直接打开（返回 redstone_only_door），开箱/炉请用 useChest / useFurnace。',
           '4. 入睡、照明与临时庇护所（sleep_in_bed / place_torches / build_temp_shelter）：在主世界夜晚或雷暴时可找未占用床入睡过夜；非主世界（如下界/末地）不额外前置拦床，按原生游戏机制处理；黄昏野外无严格封闭掩体时可调用 build_temp_shelter（半遮蔽或凹坑不会被误当已造小屋；需要跳过已有掩体强行建造可传 forceBuild: true）分层找床、合床、沿斜坡山壁挖洞（2x2x3 或陡坡紧凑 1x2x2）或用充足/少量建材（最少 13 方块或 4 原木即可封闭防怪）搭建临时避难小屋。',

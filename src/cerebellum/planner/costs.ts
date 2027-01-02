@@ -78,6 +78,9 @@ export const NON_HARVEST_BREAK_PENALTY = 30;
 /** 开门交互惩罚（ticks），远低于破墙从而强烈引导优先走门。 */
 export const OPEN_DOOR_PENALTY = 4;
 
+/** 穿过围栏栅栏门的额外绕路惩罚（ticks），引导优先绕开无关牧场/围栏圈。 */
+export const FENCE_GATE_TRANSIT_PENALTY = 18;
+
 /** 踏上耕地软避让惩罚（ticks）。 */
 export const FARMLAND_STEP_PENALTY = 12;
 

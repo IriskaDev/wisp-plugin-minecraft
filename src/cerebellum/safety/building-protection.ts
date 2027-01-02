@@ -421,6 +421,18 @@ export class BuildingProtectionClassifier implements BuildingProtectionClassifie
       };
     }
 
+    // 3b. 常规寻路严禁拆毁围栏（即使自放也不得借寻路开缺口放跑牲畜）
+    if (
+      ctx.mode === 'pathing' &&
+      (semantics.name === 'fence' || semantics.name.endsWith('_fence'))
+    ) {
+      return {
+        allowed: false,
+        reason: 'artificial_building',
+        detail: `常规寻路禁止拆毁围栏 (${bpos.x},${bpos.y},${bpos.z}) [${semantics.name}]`,
+      };
+    }
+
     // 4. 自身放置的临时块绝不因 `#selfPlacedBlocks` 被锁死（未在保护区内的垫脚/便桥允许自拆）；explicit_dig + ignoreDanger 直接放行所有非物理底层建筑/锚点限制
     if (ctx.isSelfPlaced?.(bpos, semantics.name) === true || explicitIgnoreDanger) {
       return { allowed: true, penaltyMultiplier: 1 };

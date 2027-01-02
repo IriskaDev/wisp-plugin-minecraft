@@ -923,6 +923,7 @@ function isExactCellPotentiallyStandable(
   bz: number,
   opts: {
     readonly allowOpenDoors: boolean;
+    readonly allowFenceGates: boolean;
     readonly allowDig: boolean;
     readonly allowPlace: boolean;
     readonly requireDryLand: boolean;
@@ -939,7 +940,14 @@ function isExactCellPotentiallyStandable(
     if (sem.isLavaFire || sem.isBubbleColumn || sem.isWaterloggedSolid) return false;
     if (opts.requireDryLand && (sem.isWaterLike || sem.isFluid)) return false;
     if (sem.isPassable) return true;
-    if (sem.isDoorLike && !sem.doorIsIron && opts.allowOpenDoors) return true;
+    if (
+      sem.isDoorLike &&
+      !sem.doorIsIron &&
+      opts.allowOpenDoors &&
+      (!isFenceGateBlockName(sem.name) || opts.allowFenceGates)
+    ) {
+      return true;
+    }
     if (opts.allowDig && sem.diggable) return true;
     return false;
   };
@@ -1105,6 +1113,7 @@ async function navigateByCerebellum(
     tiers.length > 1 &&
     !isExactCellPotentiallyStandable(mcBot, Math.floor(tx), Math.floor(ty), Math.floor(tz), {
       allowOpenDoors: basePlannerOpts.allowOpenDoors === true,
+      allowFenceGates: basePlannerOpts.allowFenceGates === true,
       allowDig: basePlannerOpts.allowDig === true,
       allowPlace: basePlannerOpts.allowPlace === true,
       requireDryLand,

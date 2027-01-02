@@ -141,7 +141,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       allowOpenDoors: {
         type: 'boolean',
         default: true,
-        description: '追赶玩家遇无路时是否允许受控开启挡路木门或栅栏门',
+        description: '追赶玩家遇无路时是否允许受控开启挡路木门（常规寻路默认不经过围栏/栅栏门）',
+      },
+      allowFenceGates: {
+        type: 'boolean',
+        default: false,
+        description: '追赶玩家时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
       },
     },
   },
@@ -228,7 +233,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       allowOpenDoors: {
         type: 'boolean',
         default: true,
-        description: '跟随途中遇无路时是否允许受控开启挡路木门或栅栏门',
+        description: '跟随途中遇无路时是否允许受控开启挡路木门（常规寻路默认不经过围栏/栅栏门）',
+      },
+      allowFenceGates: {
+        type: 'boolean',
+        default: false,
+        description: '跟随时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
       },
     },
   },
@@ -255,7 +265,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       allowOpenDoors: {
         type: 'boolean',
         default: true,
-        description: '靠近途中遇闭锁非铁门或栅栏门时是否允许受控开启',
+        description: '靠近途中遇闭锁非铁门时是否允许受控开启（常规寻路默认不经过围栏/栅栏门）',
+      },
+      allowFenceGates: {
+        type: 'boolean',
+        default: false,
+        description: '靠近玩家时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
       },
     },
   },
@@ -515,7 +530,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       allowOpenDoors: {
         type: 'boolean',
         default: true,
-        description: '遇无路时是否允许受控开启前方挡路木门或栅栏门',
+        description: '遇无路时是否允许受控开启前方挡路木门（常规寻路默认不经过围栏/栅栏门）',
+      },
+      allowFenceGates: {
+        type: 'boolean',
+        default: false,
+        description: '是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
       },
       allowEscapePit: {
         type: 'boolean',
@@ -574,7 +594,12 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       allowOpenDoors: {
         type: 'boolean',
         default: true,
-        description: '走近玩家途中遇挡路关门时是否允许受控开门',
+        description: '走近玩家途中遇挡路关门时是否允许受控开门（常规寻路默认不经过围栏/栅栏门）',
+      },
+      allowFenceGates: {
+        type: 'boolean',
+        default: false,
+        description: '递物走近时是否允许穿过或开启围栏栅栏门（默认 false，仅在明确要进入围栏/牧场内时传 true）',
       },
     },
   },
