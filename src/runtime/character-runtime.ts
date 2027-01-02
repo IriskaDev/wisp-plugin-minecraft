@@ -19114,6 +19114,7 @@ export class CharacterRuntime {
                 : null;
             const perimeterMargin = clampFinite(a['perimeterMargin'], 6, 1, 12);
             const seenKeys = new Set<string>();
+            const teamScaffoldKeys = new Set<string>();
             const targets: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [];
             const pushTarget = (ip: { readonly x: number; readonly y: number; readonly z: number }): void => {
               const k = `${ip.x},${ip.y},${ip.z}`;
@@ -19190,12 +19191,13 @@ export class CharacterRuntime {
                   const liveBlk = bot.blockAt(toVec3(bot, { x: sc.x, y: sc.y, z: sc.z }));
                   const liveNorm = liveBlk ? normalizeMcBlockName(liveBlk.name) : '';
                   if (liveNorm === '' || !scaffoldWhitelist.has(liveNorm)) continue;
+                  teamScaffoldKeys.add(k);
                   pushTarget({ x: sc.x, y: sc.y, z: sc.z });
                 }
               }
             }
 
-            // 识别纯竹脚手架立柱（无人/自己踩踏且最底层可够到）：从底层一锤拆塌整柱，其余列保持严格自顶向下
+            // 识别含 >=2 格活体竹脚手架的立柱（即使底部垫了泥土/圆石，无人/自己踩踏且最底层 scaffolding 可够到）：优先从最底层 scaffolding 一锤拆塌整段竹架，再自顶向下清其下方垫块
             const colGroups = new Map<string, Array<{ readonly x: number; readonly y: number; readonly z: number }>>();
             for (const p of targets) {
               const ck = `${p.x},${p.z}`;
@@ -19206,16 +19208,15 @@ export class CharacterRuntime {
               }
               list.push(p);
             }
-            const collapsibleScaffoldingCols = new Set<string>();
+            const collapsibleScaffoldingCols = new Map<string, number>();
             const liveCollapsibleKeys = new Set<string>();
+            const liveAllScaffoldingKeys = new Set<string>();
             const curSelfForSort = this.#selfPosition();
             for (const [ck, colTargets] of colGroups.entries()) {
-              if (colTargets.length < 2) continue;
               const colX = colTargets[0]!.x;
               const colZ = colTargets[0]!.z;
-              let allPureScaffolding = true;
-              let liveMinY = Infinity;
-              let liveMaxY = -Infinity;
+              let liveScafMinY = Infinity;
+              let liveScafMaxY = -Infinity;
               let liveScaffoldingCount = 0;
               const colLiveKeys: string[] = [];
               for (const p of colTargets) {
@@ -19224,25 +19225,25 @@ export class CharacterRuntime {
                 if (blk === null || nm === '' || nm === 'air' || nm === 'cave_air' || nm === 'void_air') {
                   continue;
                 }
-                if (nm !== 'scaffolding') {
-                  allPureScaffolding = false;
-                  break;
+                if (nm === 'scaffolding') {
+                  const pk = `${p.x},${p.y},${p.z}`;
+                  liveAllScaffoldingKeys.add(pk);
+                  liveScaffoldingCount += 1;
+                  colLiveKeys.push(pk);
+                  if (p.y < liveScafMinY) liveScafMinY = p.y;
+                  if (p.y > liveScafMaxY) liveScafMaxY = p.y;
                 }
-                liveScaffoldingCount += 1;
-                colLiveKeys.push(`${p.x},${p.y},${p.z}`);
-                if (p.y < liveMinY) liveMinY = p.y;
-                if (p.y > liveMaxY) liveMaxY = p.y;
               }
-              if (!allPureScaffolding || liveScaffoldingCount < 2) continue;
+              if (colTargets.length < 2 || liveScaffoldingCount < 2) continue;
               const selfOnColumn =
                 curSelfForSort !== null &&
                 Math.abs(curSelfForSort.x - (colX + 0.5)) <= 0.85 &&
                 Math.abs(curSelfForSort.z - (colZ + 0.5)) <= 0.85 &&
-                curSelfForSort.y >= liveMinY + 0.5;
+                curSelfForSort.y >= liveScafMinY + 0.5;
               if (selfOnColumn) continue;
               if (
-                colTargets.some((p) => this.#isOtherLivePlayerStandingOnBlock(bot, p)) ||
-                this.#isAnyOtherLivePlayerOnColumn(bot, colX, colZ, liveMinY, liveMaxY, 1.85)
+                colTargets.some((p) => p.y >= liveScafMinY && this.#isOtherLivePlayerStandingOnBlock(bot, p)) ||
+                this.#isAnyOtherLivePlayerOnColumn(bot, colX, colZ, liveScafMinY, liveScafMaxY, 1.85)
               ) {
                 continue;
               }
@@ -19250,25 +19251,28 @@ export class CharacterRuntime {
                 curSelfForSort !== null &&
                 Math.hypot(
                   curSelfForSort.x - (colX + 0.5),
-                  curSelfForSort.y + 1.62 - (liveMinY + 0.5),
+                  curSelfForSort.y + 1.62 - (liveScafMinY + 0.5),
                   curSelfForSort.z - (colZ + 0.5),
                 ) > 5.2
               ) {
                 continue;
               }
-              collapsibleScaffoldingCols.add(ck);
+              collapsibleScaffoldingCols.set(ck, liveScafMinY);
               for (const lk of colLiveKeys) liveCollapsibleKeys.add(lk);
             }
             const nonCollapsibleTargets: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [];
             const orderedCollapsibleTargets: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [];
-            const collapsibleKeys = [...collapsibleScaffoldingCols].sort((a, b) => {
+            const collapsibleKeys = [...collapsibleScaffoldingCols.keys()].sort((a, b) => {
               const [ax, az] = a.split(',').map(Number);
               const [bx, bz] = b.split(',').map(Number);
               return ax! - bx! || az! - bz!;
             });
             for (const ck of collapsibleKeys) {
-              const colTargets = [...(colGroups.get(ck) ?? [])].sort((lhs, rhs) => lhs.y - rhs.y);
-              orderedCollapsibleTargets.push(...colTargets);
+              const scafMinY = collapsibleScaffoldingCols.get(ck)!;
+              const colTargets = colGroups.get(ck) ?? [];
+              const scafAndAbove = colTargets.filter((p) => p.y >= scafMinY).sort((lhs, rhs) => lhs.y - rhs.y);
+              const belowScaf = colTargets.filter((p) => p.y < scafMinY).sort((lhs, rhs) => rhs.y - lhs.y);
+              orderedCollapsibleTargets.push(...scafAndAbove, ...belowScaf);
             }
             for (const p of targets) {
               if (!collapsibleScaffoldingCols.has(`${p.x},${p.z}`)) {
@@ -19281,6 +19285,13 @@ export class CharacterRuntime {
 
             let reclaimedCount = 0;
             let lastScaffoldPos: BlockPos | null = null;
+            let anyScaffoldingCollapsed = false;
+            let maxCollapsedTowerHeight = 0;
+            const pickupAnchorCols = new Map<string, BlockPos>();
+            const recordPickupAnchor = (ck: string, p: BlockPos): void => {
+              const prev = pickupAnchorCols.get(ck);
+              if (!prev || p.y < prev.y) pickupAnchorCols.set(ck, p);
+            };
             const reclaimedBlockNames = new Set<string>();
             const blockedColumnKeys = new Set<string>();
             const collapsedScaffoldingColumns = new Set<string>();
@@ -19315,13 +19326,15 @@ export class CharacterRuntime {
                 normName === 'cave_air' ||
                 normName === 'void_air'
               ) {
+                const pk = `${pos.x},${pos.y},${pos.z}`;
                 if (
-                  collapsedScaffoldingColumns.has(colKey) &&
-                  liveCollapsibleKeys.has(`${pos.x},${pos.y},${pos.z}`)
+                  (collapsedScaffoldingColumns.has(colKey) && liveCollapsibleKeys.has(pk)) ||
+                  (collapsedScaffoldingColumns.size > 0 && liveAllScaffoldingKeys.has(pk))
                 ) {
                   reclaimedCount += 1;
                   reclaimedBlockNames.add('scaffolding');
                   lastScaffoldPos ??= pos;
+                  recordPickupAnchor(colKey, pos);
                   this.#cerebellum.blacklist.notifyBlockChanged(this.#currentDimension(), pos);
                   this.#worldPerception.invalidateBuildingsCache();
                 }
@@ -19378,10 +19391,17 @@ export class CharacterRuntime {
                 ...(brainIgnoreDanger ? { ignoreDanger: true } : {}),
               });
               if (!guard.ok) {
-                blockedColumnKeys.add(colKey);
-                remainingPositions.push(pos);
-                firstFailureReason ??= guard.reason ?? 'dig_guard_blocked';
-                continue;
+                const isTeamScaffoldBypass =
+                  teamScaffoldKeys.has(`${pos.x},${pos.y},${pos.z}`) &&
+                  (guard.reason === 'functional_anchor' ||
+                    guard.reason === 'artificial_building' ||
+                    guard.reason === 'protected_player_structure');
+                if (!isTeamScaffoldBypass) {
+                  blockedColumnKeys.add(colKey);
+                  remainingPositions.push(pos);
+                  firstFailureReason ??= guard.reason ?? 'dig_guard_blocked';
+                  continue;
+                }
               }
 
               // 够不到的列立刻留在 remainingPositions，供调用方移动靠近后再自顶向下拆除
@@ -19435,6 +19455,7 @@ export class CharacterRuntime {
               if (digRes.outcome === 'success') {
                 reclaimedCount += 1;
                 lastScaffoldPos = pos;
+                recordPickupAnchor(colKey, pos);
                 if (normName !== '') reclaimedBlockNames.add(normName);
                 this.#supervisor.forgetSelfPlacedBlock(pos);
                 this.#blueprintCoBuild?.forgetTeamPlacedBlock(this.#currentWorldKey(), pos);
@@ -19445,9 +19466,11 @@ export class CharacterRuntime {
                 this.#activeBehavior?.handle.touchProgress?.();
                 if (normName === 'scaffolding' && collapsibleScaffoldingCols.has(colKey)) {
                   collapsedScaffoldingColumns.add(colKey);
+                  anyScaffoldingCollapsed = true;
                   const upperTargets = targets
                     .slice(i + 1)
                     .filter((up) => `${up.x},${up.z}` === colKey && up.y > pos.y);
+                  maxCollapsedTowerHeight = Math.max(maxCollapsedTowerHeight, upperTargets.length + 1);
                   if (upperTargets.length > 0) {
                     const isBlockAirAt = (tp: BlockPos): boolean => {
                       const ub = bot.blockAt(toVec3(bot, tp));
@@ -19459,7 +19482,8 @@ export class CharacterRuntime {
                       await waitAbortable(80, scopedSignal);
                     }
                     if (isBlockAirAt(nextUp)) {
-                      const collapseDeadline = Date.now() + 360;
+                      const collapseWaitMs = Math.min(1_200, Math.max(360, upperTargets.length * 45 + 240));
+                      const collapseDeadline = Date.now() + collapseWaitMs;
                       while (Date.now() < collapseDeadline && !upperTargets.every(isBlockAirAt)) {
                         const cAlive = checkAllowed(scopedSignal);
                         if (!cAlive.ok) break;
@@ -19475,13 +19499,51 @@ export class CharacterRuntime {
               }
             }
 
-            if (reclaimedCount > 0 && lastScaffoldPos !== null && remainingPositions.length === 0) {
-              await this.#collectNearbyDroppedItem(
-                bot,
-                lastScaffoldPos,
-                scopedSignal,
-                reclaimedBlockNames.size > 0 ? reclaimedBlockNames : undefined,
+            if (reclaimedCount > 0 && (pickupAnchorCols.size > 0 || lastScaffoldPos !== null)) {
+              const rawAnchors: BlockPos[] =
+                pickupAnchorCols.size > 0
+                  ? [...pickupAnchorCols.values()]
+                  : lastScaffoldPos !== null
+                    ? [lastScaffoldPos]
+                    : [];
+              const selfForPickup = this.#selfPosition();
+              if (selfForPickup !== null) {
+                rawAnchors.sort(
+                  (lhs, rhs) =>
+                    Math.hypot(lhs.x + 0.5 - selfForPickup.x, lhs.z + 0.5 - selfForPickup.z) -
+                    Math.hypot(rhs.x + 0.5 - selfForPickup.x, rhs.z + 0.5 - selfForPickup.z),
+                );
+              }
+              const anchors: BlockPos[] = [];
+              for (const cand of rawAnchors) {
+                if (anchors.some((kept) => Math.hypot(cand.x - kept.x, cand.z - kept.z) <= 3.0)) continue;
+                anchors.push(cand);
+                if (anchors.length >= 3) break;
+              }
+              const elapsedMs = Date.now() - reclaimStartMs;
+              const pickupBudgetMs = Math.min(
+                anyScaffoldingCollapsed ? 4_500 : 2_800,
+                Math.max(900, budgetMs - elapsedMs - 250),
               );
+              const pickupDeadline = Date.now() + pickupBudgetMs;
+              for (let ai = 0; ai < anchors.length; ai += 1) {
+                const remainPickupMs = pickupDeadline - Date.now();
+                if (remainPickupMs < 350) break;
+                const alive = checkAllowed(scopedSignal);
+                if (!alive.ok) break;
+                await this.#collectNearbyDroppedItem(
+                  bot,
+                  anchors[ai]!,
+                  scopedSignal,
+                  reclaimedBlockNames.size > 0 ? reclaimedBlockNames : undefined,
+                  {
+                    maxStacks: anyScaffoldingCollapsed ? 8 : 4,
+                    searchRadius: 5.5,
+                    waitForLanding: anyScaffoldingCollapsed && ai === 0,
+                    totalBudgetMs: remainPickupMs,
+                  },
+                );
+              }
             }
 
             const ok = remainingPositions.length === 0;
@@ -22097,6 +22159,12 @@ export class CharacterRuntime {
     aroundPos: BlockPos,
     scopedSignal?: AbortSignal,
     expectedItemNames?: ReadonlySet<string>,
+    options?: {
+      readonly maxStacks?: number;
+      readonly searchRadius?: number;
+      readonly waitForLanding?: boolean;
+      readonly totalBudgetMs?: number;
+    },
   ): Promise<void> {
     if (
       this.#disposed ||
@@ -22108,93 +22176,172 @@ export class CharacterRuntime {
     ) {
       return;
     }
-    const entities = bot.entities;
-    if (!entities) return;
-    let nearestItemPos: BodyPosition | null = null;
-    let nearestDist = Number.POSITIVE_INFINITY;
-    for (const raw of Object.values(entities)) {
-      if (raw === null || raw === undefined || typeof raw !== 'object') continue;
-      const ent = raw as BotEntityLike;
-      if (classifyMcEntity(ent) !== 'item' && ent.name !== 'item') continue;
-      const p = extractFinitePos(ent.position);
-      if (p === null) continue;
-      const d = Math.hypot(
-        p.x - (aroundPos.x + 0.5),
-        p.y - (aroundPos.y + 0.5),
-        p.z - (aroundPos.z + 0.5),
-      );
-      if (d > 4.0) continue;
-      if (expectedItemNames !== undefined && expectedItemNames.size > 0) {
-        let resolvedItemName = '';
-        const meta = ent.metadata as Record<number, unknown> | readonly unknown[] | null | undefined;
-        const slot8 =
-          meta !== null && meta !== undefined ? (meta as Record<number, unknown>)[8] : undefined;
-        if (slot8 !== undefined && slot8 !== null && typeof ent.getDroppedItem === 'function') {
-          try {
-            const dropped = ent.getDroppedItem();
-            if (dropped && typeof dropped.name === 'string' && dropped.name.trim() !== '') {
-              resolvedItemName = normalizeMcBlockName(dropped.name);
+    const maxStacks = Math.max(1, Math.floor(options?.maxStacks ?? 1));
+    const searchRadius = Math.max(1.5, options?.searchRadius ?? 4.5);
+    const totalBudgetMs = Math.max(400, options?.totalBudgetMs ?? 2_400);
+    const deadline = Date.now() + totalBudgetMs;
+    const anchor = this.#getAutonomyAnchor();
+
+    const findMatchingItems = (
+      radius: number,
+      verticalMaxAbove: number,
+      verticalMaxBelow = 2.5,
+    ): Array<{ readonly key: string; readonly ent: BotEntityLike; readonly pos: BodyPosition; readonly horizDist: number; readonly dist3: number }> => {
+      const entities = bot.entities;
+      if (!entities) return [];
+      const found: Array<{ readonly key: string; readonly ent: BotEntityLike; readonly pos: BodyPosition; readonly horizDist: number; readonly dist3: number }> = [];
+      for (const raw of Object.values(entities)) {
+        if (raw === null || raw === undefined || typeof raw !== 'object') continue;
+        const ent = raw as BotEntityLike;
+        if (classifyMcEntity(ent) !== 'item' && ent.name !== 'item') continue;
+        const p = extractFinitePos(ent.position);
+        if (p === null) continue;
+        const horizDist = Math.hypot(p.x - (aroundPos.x + 0.5), p.z - (aroundPos.z + 0.5));
+        const d3 = Math.hypot(
+          p.x - (aroundPos.x + 0.5),
+          p.y - (aroundPos.y + 0.5),
+          p.z - (aroundPos.z + 0.5),
+        );
+        if (horizDist > radius) continue;
+        if (p.y < aroundPos.y - verticalMaxBelow || p.y > aroundPos.y + verticalMaxAbove) continue;
+        if (expectedItemNames !== undefined && expectedItemNames.size > 0) {
+          let resolvedItemName = '';
+          const meta = ent.metadata as Record<number, unknown> | readonly unknown[] | null | undefined;
+          const slot8 =
+            meta !== null && meta !== undefined ? (meta as Record<number, unknown>)[8] : undefined;
+          if (slot8 !== undefined && slot8 !== null && typeof ent.getDroppedItem === 'function') {
+            try {
+              const dropped = ent.getDroppedItem();
+              if (dropped && typeof dropped.name === 'string' && dropped.name.trim() !== '') {
+                resolvedItemName = normalizeMcBlockName(dropped.name);
+              }
+            } catch {
+              // metadata[8] 解码失败时回退到 itemName 或紧邻半径判断
             }
-          } catch {
-            // metadata[8] 解码失败时回退到 itemName 或紧邻半径判断
+          }
+          if (
+            resolvedItemName === '' &&
+            typeof ent.itemName === 'string' &&
+            ent.itemName.trim() !== ''
+          ) {
+            resolvedItemName = normalizeMcBlockName(ent.itemName);
+          }
+          if (resolvedItemName !== '') {
+            if (!expectedItemNames.has(resolvedItemName)) continue;
+          } else if (d3 > 1.8) {
+            continue;
           }
         }
-        if (
-          resolvedItemName === '' &&
-          typeof ent.itemName === 'string' &&
-          ent.itemName.trim() !== ''
-        ) {
-          resolvedItemName = normalizeMcBlockName(ent.itemName);
-        }
-        if (resolvedItemName !== '') {
-          if (!expectedItemNames.has(resolvedItemName)) continue;
-        } else if (d > 1.8) {
-          continue;
-        }
-      }
-      if (d < nearestDist) {
         const insideDeathZone = this.#deathDropExclusionZones.some(
           (z) =>
             z.expiresAtMs > this.#now() &&
             Math.hypot(p.x - z.x, p.y - z.y, p.z - z.z) <= z.radius,
         );
-        if (!insideDeathZone) {
-          nearestDist = d;
-          nearestItemPos = p;
-        }
+        if (insideDeathZone) continue;
+        if (!this.#supervisor.checkWithinAutonomyRadius(p, anchor).ok) continue;
+        const key =
+          ent.id !== undefined && ent.id !== null
+            ? String(ent.id)
+            : `${Math.round(p.x * 4)},${Math.round(p.y * 4)},${Math.round(p.z * 4)}`;
+        found.push({ key, ent, pos: p, horizDist, dist3: d3 });
+      }
+      return found;
+    };
+
+    const isEntityStillPresent = (key: string): boolean => {
+      const entities = bot.entities;
+      if (!entities) return false;
+      for (const raw of Object.values(entities)) {
+        if (raw === null || raw === undefined || typeof raw !== 'object') continue;
+        const ent = raw as BotEntityLike;
+        if (classifyMcEntity(ent) !== 'item' && ent.name !== 'item') continue;
+        const p = extractFinitePos(ent.position);
+        if (p === null) continue;
+        const curKey =
+          ent.id !== undefined && ent.id !== null
+            ? String(ent.id)
+            : `${Math.round(p.x * 4)},${Math.round(p.y * 4)},${Math.round(p.z * 4)}`;
+        if (curKey === key) return true;
+      }
+      return false;
+    };
+
+    const startEpoch = this.#watchdogRecoveryEpoch;
+    const isAlive = (): boolean =>
+      !(
+        this.#disposed ||
+        this.#bodyLostReported ||
+        this.#deadRespawning ||
+        this.#haltBarrier.isHalted ||
+        this.#isWatchdogRecoveringActive() ||
+        this.#watchdogRecoveryEpoch !== startEpoch ||
+        scopedSignal?.aborted
+      );
+
+    if (options?.waitForLanding === true) {
+      const waitDeadline = Math.min(deadline - 300, Date.now() + 550);
+      while (Date.now() < waitDeadline && isAlive()) {
+        const fallingCheck = findMatchingItems(searchRadius, 28, 2.5);
+        const hasGroundItem = fallingCheck.some((it) => it.pos.y <= aroundPos.y + 1.8);
+        const hasHighFalling = fallingCheck.some((it) => it.pos.y > aroundPos.y + 1.8);
+        if (hasGroundItem && !hasHighFalling) break;
+        await waitAbortable(120, scopedSignal);
       }
     }
-    if (nearestItemPos === null) return;
-    const anchor = this.#getAutonomyAnchor();
-    if (!this.#supervisor.checkWithinAutonomyRadius(nearestItemPos, anchor).ok) return;
-    const startEpoch = this.#watchdogRecoveryEpoch;
-    const ctx: PrimitiveContext = {
-      remainingMs: 1_200,
-      now: this.#now(),
-      checkAlive: () => {
-        if (
-          this.#disposed ||
-          this.#bodyLostReported ||
-          this.#deadRespawning ||
-          this.#haltBarrier.isHalted ||
-          this.#isWatchdogRecoveringActive() ||
-          this.#watchdogRecoveryEpoch !== startEpoch ||
-          scopedSignal?.aborted
-        ) {
-          return { ok: false, reason: 'interrupted' };
+
+    const retriesByKey = new Map<string, number>();
+    let collectedStacks = 0;
+    const maxAttempts = maxStacks * 2;
+    for (let attemptIdx = 0; attemptIdx < maxAttempts && collectedStacks < maxStacks; attemptIdx += 1) {
+      if (!isAlive() || Date.now() >= deadline) break;
+      const candidates = findMatchingItems(searchRadius, 3.0, 3.0).filter(
+        (it) => (retriesByKey.get(it.key) ?? 0) < 2,
+      );
+      if (candidates.length === 0) break;
+      const curSelf = this.#selfPosition();
+      candidates.sort((lhs, rhs) => {
+        if (curSelf !== null) {
+          const ld = Math.hypot(lhs.pos.x - curSelf.x, lhs.pos.z - curSelf.z);
+          const rd = Math.hypot(rhs.pos.x - curSelf.x, rhs.pos.z - curSelf.z);
+          return ld - rd;
         }
-        return { ok: true };
-      },
-      ...(scopedSignal !== undefined ? { signal: scopedSignal } : {}),
-    };
-    await navigateTo(bot)(
-      {
-        position: { x: nearestItemPos.x, y: nearestItemPos.y, z: nearestItemPos.z },
-        tolerance: 0.8,
-        timeoutMs: 1_200,
-      },
-      ctx,
-    ).catch(() => {});
+        return lhs.horizDist - rhs.horizDist;
+      });
+      const picked = candidates[0]!;
+      const retryCount = retriesByKey.get(picked.key) ?? 0;
+      const fy = picked.pos.y - Math.floor(picked.pos.y);
+      const approachY = fy > 0.01 && fy < 0.9 ? Math.floor(picked.pos.y) : picked.pos.y;
+      const moveTimeoutMs = Math.min(1_400, Math.max(400, deadline - Date.now()));
+      const cereBackend = this.#resolveEntityCerebellumBackend();
+      const ctx: PrimitiveContext = {
+        entityId: this.entityId,
+        remainingMs: moveTimeoutMs,
+        now: this.#now(),
+        checkAlive: () => (isAlive() ? { ok: true } : { ok: false, reason: 'interrupted' }),
+        ...(cereBackend !== undefined ? { cerebellumBackend: cereBackend } : {}),
+        ...(scopedSignal !== undefined ? { signal: scopedSignal } : {}),
+      };
+      await navigateTo(bot)(
+        {
+          position: { x: picked.pos.x, y: approachY, z: picked.pos.z },
+          tolerance: retryCount === 0 ? 0.55 : 0.35,
+          timeoutMs: moveTimeoutMs,
+        },
+        ctx,
+      ).catch(() => {});
+      if (!isEntityStillPresent(picked.key)) {
+        collectedStacks += 1;
+        continue;
+      }
+      if (isAlive() && deadline - Date.now() > 180) {
+        await waitAbortable(180, scopedSignal);
+      }
+      if (!isEntityStillPresent(picked.key)) {
+        collectedStacks += 1;
+        continue;
+      }
+      retriesByKey.set(picked.key, retryCount + 1);
+    }
   }
 
   #findNearestDiggableBlock(

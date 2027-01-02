@@ -187,7 +187,7 @@ function inDeathZ(sc, pos) {
 async function collectNearbyDrops(api, opts = {}) {
   const S = api.sense, A = api.actions;
   if (api.aborted || !fn(S, 'findEntity')) return 0;
-  const wMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 180;
+  const wMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 350;
   const maxD = Math.max(2, Math.min(16, Number(opts.maxDistance) || 9));
   const maxI = Math.min(16, Math.max(6, fl(Number(opts.expectedCount) || 6)));
   const allowOpenDoors = opts.allowOpenDoors !== false;
@@ -195,7 +195,23 @@ async function collectNearbyDrops(api, opts = {}) {
   if (wMs > 0) await api.sleep(wMs);
   let picked = 0;
   const failH = new Set(), triedH = new Set(), seenK = new Set();
-  const skip = (e, k, sc) => (e.handle && (failH.has(e.handle) || triedH.has(e.handle))) || (k && seenK.has(k)) || inDeathZ(sc, e.position);
+  const skip = (e, k, sc) => (e.handle && (failH.has(e.handle) || triedH.has(e.handle))) || (!e.handle && k && seenK.has(k)) || inDeathZ(sc, e.position);
+  const checkStillPresent = async (handle) => {
+    if (!handle) return { still: false, entity: null };
+    if (fn(S, 'observe')) {
+      const post = await S.observe({ radius: maxD, includeBlocks: false }).catch(() => null);
+      if (api.aborted) return { still: false, entity: null };
+      const ent = arr(post?.entities) ? post.entities.find((e) => e?.handle === handle) : null;
+      return { still: Boolean(ent), entity: ent || null };
+    }
+    if (fn(S, 'findEntity')) {
+      const fe = await S.findEntity({ kind: 'item', maxDistance: maxD }).catch(() => null);
+      if (api.aborted) return { still: false, entity: null };
+      if (fe?.found && fe.handle === handle) return { still: true, entity: fe };
+      return { still: false, entity: null };
+    }
+    return { still: false, entity: null };
+  };
   for (let i = 0; i < maxI && !api.aborted; i += 1) {
     const sc = fn(S, 'socialContext') ? await S.socialContext({ maxDistance: Math.max(16, maxD) }).catch(() => null) : null;
     if (api.aborted) break;
@@ -228,7 +244,7 @@ async function collectNearbyDrops(api, opts = {}) {
     try {
       mv = await A.moveNear({
         position: normDrop(drop.position),
-        distance: 0.6,
+        distance: 0.5,
         verticalTolerance: 1.5,
         ...(allowOpenDoors ? {} : { allowOpenDoors: false }),
         ...(avoidWater ? { requireDryLand: true } : {}),
@@ -237,16 +253,30 @@ async function collectNearbyDrops(api, opts = {}) {
     } catch { mv = null; }
     finally { if (!api.aborted && fn(A, 'stopMove')) try { await A.stopMove(); } catch {} }
     if (api.aborted) break;
-    if (!isOk(mv)) { if (drop.handle) failH.add(drop.handle); if (dk) seenK.add(dk); continue; }
-    await api.sleep(140);
+    if (!isOk(mv)) { if (drop.handle) failH.add(drop.handle); else if (dk) seenK.add(dk); continue; }
+    await api.sleep(200);
     if (api.aborted) break;
-    let still = false;
-    if (drop.handle && fn(S, 'observe')) {
-      const post = await S.observe({ radius: maxD, includeBlocks: false }).catch(() => null);
+    let check = await checkStillPresent(drop.handle);
+    if (api.aborted) break;
+    if (check.still) {
+      try {
+        await A.moveNear({
+          position: normDrop(check.entity?.position ?? drop.position),
+          distance: 0.35,
+          verticalTolerance: 1.5,
+          ...(allowOpenDoors ? {} : { allowOpenDoors: false }),
+          ...(avoidWater ? { requireDryLand: true } : {}),
+          timeoutMs: 2500,
+        });
+      } catch {}
+      finally { if (!api.aborted && fn(A, 'stopMove')) try { await A.stopMove(); } catch {} }
       if (api.aborted) break;
-      still = arr(post?.entities) && post.entities.some((e) => e?.handle === drop.handle);
+      await api.sleep(260);
+      if (api.aborted) break;
+      check = await checkStillPresent(drop.handle);
+      if (api.aborted) break;
     }
-    if (still) { failH.add(drop.handle); if (dk) seenK.add(dk); continue; }
+    if (check.still) { if (drop.handle) failH.add(drop.handle); else if (dk) seenK.add(dk); continue; }
     if (drop.handle) triedH.add(drop.handle); else if (dk) seenK.add(dk);
     picked += 1;
   }
@@ -514,7 +544,13 @@ async function fellWholeScannedTree(api, tree, seen, excludePositions, st) {
       if (api.aborted || (await digLog(sp, 4.5)) === 'aborted') break;
     }
   }
-  if (st.collectDrops && treeDug > 0 && !api.aborted) st.dropsPicked = (st.dropsPicked || 0) + await collectNearbyDrops(api, { waitMs: 380, maxDistance: 9, expectedCount: treeDug });
+  if (st.collectDrops && treeDug > 0 && !api.aborted) {
+    const treeH = (typeof tree.maxY === 'number' ? tree.maxY : Math.max(...uLogs.map((l) => l.y))) - minY;
+    st.dropsPicked = (st.dropsPicked || 0) + await collectNearbyDrops(api, { waitMs: treeH >= 5 ? 550 : 480, maxDistance: 10, expectedCount: treeDug + 2 });
+    if (treeH >= 5 && !api.aborted) {
+      st.dropsPicked = (st.dropsPicked || 0) + await collectNearbyDrops(api, { waitMs: 350, maxDistance: 10, expectedCount: 6 });
+    }
+  }
   return treeDug;
 }
 

@@ -143,7 +143,7 @@ async function findSafeDrop(api, maxDistance, failedHandles, triedHandles, seenK
   let selfPos = null;
   if (typeof api.sense?.vitals === 'function') try { selfPos = (await api.sense.vitals())?.position ?? null; } catch {}
   if (api.aborted) return null;
-  const skip = (e, dk) => (e.handle && (failedHandles.has(e.handle) || triedHandles.has(e.handle))) || (dk && seenKeys.has(dk)) || isInsideDeathDropZone(social, e.position);
+  const skip = (e, dk) => (e.handle && (failedHandles.has(e.handle) || triedHandles.has(e.handle))) || (!e.handle && dk && seenKeys.has(dk)) || isInsideDeathDropZone(social, e.position);
   const dk0 = `${Math.round(drop.position.x)},${Math.round(drop.position.y)},${Math.round(drop.position.z)}`;
   const drOk = !skip(drop, dk0);
   if (drOk && (!selfPos || Math.abs(drop.position.y - selfPos.y) <= 2 || typeof api.sense?.observe !== 'function')) {
@@ -172,15 +172,35 @@ async function collectNearbyItemDrops(api, maxDistance, opts = {}) {
   if (typeof api.sense.findEntity !== 'function') return;
   const waitMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 0;
   if (waitMs > 0) { await api.sleep(waitMs); if (api.aborted) return; }
-  const maxItems = Math.min(12, Math.max(4, Math.floor(Number(opts.expectedCount) || 4)));
+  const maxItems = Math.min(16, Math.max(4, Math.floor(Number(opts.expectedCount) || 4)));
   const failedHandles = new Set(), triedHandles = new Set(), seenKeys = new Set();
+  const checkStillPresent = async (handle) => {
+    if (!handle) return { still: false, entity: null };
+    if (typeof api.sense?.observe === 'function') {
+      try {
+        const post = await api.sense.observe({ radius: maxDistance, includeBlocks: false });
+        if (api.aborted) return { still: false, entity: null };
+        const ent = Array.isArray(post?.entities) ? post.entities.find((e) => e?.handle === handle) : null;
+        return { still: Boolean(ent), entity: ent || null };
+      } catch {}
+    }
+    if (typeof api.sense?.findEntity === 'function') {
+      try {
+        const fe = await api.sense.findEntity({ kind: 'item', maxDistance });
+        if (api.aborted) return { still: false, entity: null };
+        if (fe?.found && fe.handle === handle) return { still: true, entity: fe };
+        return { still: false, entity: null };
+      } catch {}
+    }
+    return { still: false, entity: null };
+  };
   for (let i = 0; i < maxItems && !api.aborted; i += 1) {
     const found = await findSafeDrop(api, maxDistance, failedHandles, triedHandles, seenKeys);
     if (api.aborted || !found) return;
     const drop = found.drop;
     let moveRes = null;
     try {
-      moveRes = await api.actions.moveNear({ position: normalizeDropApproachPosition(drop.position), distance: 1.0, verticalTolerance: 1.5, timeoutMs: 2500 });
+      moveRes = await api.actions.moveNear({ position: normalizeDropApproachPosition(drop.position), distance: 0.5, verticalTolerance: 1.5, timeoutMs: 3000 });
     } catch {
       moveRes = null;
     } finally {
@@ -189,22 +209,29 @@ async function collectNearbyItemDrops(api, maxDistance, opts = {}) {
     if (api.aborted) return;
     if (!moveRes || moveRes.ok === false || (moveRes.outcome && moveRes.outcome !== 'success')) {
       if (drop.handle) failedHandles.add(drop.handle);
-      if (found.key) seenKeys.add(found.key);
+      else if (found.key) seenKeys.add(found.key);
       continue;
     }
-    await api.sleep(100);
+    await api.sleep(200);
     if (api.aborted) return;
-    let stillThere = false;
-    if (drop.handle && typeof api.sense?.observe === 'function') {
+    let check = await checkStillPresent(drop.handle);
+    if (api.aborted) return;
+    if (check.still) {
       try {
-        const post = await api.sense.observe({ radius: maxDistance, includeBlocks: false });
-        if (api.aborted) return;
-        stillThere = Array.isArray(post?.entities) && post.entities.some((e) => e?.handle === drop.handle);
+        await api.actions.moveNear({ position: normalizeDropApproachPosition(check.entity?.position ?? drop.position), distance: 0.35, verticalTolerance: 1.5, timeoutMs: 2500 });
       } catch {}
+      finally {
+        await safeStopMove(api);
+      }
+      if (api.aborted) return;
+      await api.sleep(260);
+      if (api.aborted) return;
+      check = await checkStillPresent(drop.handle);
+      if (api.aborted) return;
     }
-    if (stillThere) {
-      failedHandles.add(drop.handle);
-      if (found.key) seenKeys.add(found.key);
+    if (check.still) {
+      if (drop.handle) failedHandles.add(drop.handle);
+      else if (found.key) seenKeys.add(found.key);
       continue;
     }
     if (drop.handle) triedHandles.add(drop.handle);
@@ -588,7 +615,11 @@ export async function run(api, params) {
       }
     }
     if (pickUpDrops && treeDug > 0 && !api.aborted && typeof api.sense?.findEntity === 'function') {
-      await collectNearbyItemDrops(api, 9, { waitMs: 350, expectedCount: treeDug });
+      const treeH = (typeof tree.maxY === 'number' ? tree.maxY : Math.max(...uniq.map((l) => l.y))) - minY;
+      await collectNearbyItemDrops(api, 10, { waitMs: treeH >= 5 ? 550 : 480, expectedCount: treeDug + 2 });
+      if (treeH >= 5 && !api.aborted) {
+        await collectNearbyItemDrops(api, 10, { waitMs: 350, expectedCount: 6 });
+      }
     }
     return treeDug;
   };
@@ -873,7 +904,7 @@ export async function run(api, params) {
     roamState.hops = 0; sawPlayerMiningYield = false; miningYieldSkips = 0;
 
     if (requestedCount === 1) {
-      if (pickUpDrops && !api.aborted && typeof api.sense.findEntity === 'function') { await api.sleep(80); await collectNearbyItemDrops(api, 6); }
+      if (pickUpDrops && !api.aborted && typeof api.sense.findEntity === 'function') { await collectNearbyItemDrops(api, 6, { waitMs: 380, expectedCount: 3 }); }
       if (api.aborted) return { ok: false, reason: 'aborted', blockName: lastBlockName, position: found.position, digResult };
       api.log(`已挖掘方块 ${found.name ?? blockName}`);
       return { ok: true, reason: 'mined', blockName: lastBlockName, position: found.position, digResult };
@@ -898,7 +929,7 @@ export async function run(api, params) {
     } catch {}
   }
 
-  if (pickUpDrops && positions.length > 0 && !api.aborted) await collectNearbyItemDrops(api, 6);
+  if (pickUpDrops && positions.length > 0 && !api.aborted) await collectNearbyItemDrops(api, 6, { waitMs: 350, expectedCount: Math.max(4, positions.length) });
   if (api.aborted) return abortOut();
   if (positions.length === 0) {
     return {

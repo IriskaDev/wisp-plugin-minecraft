@@ -439,32 +439,118 @@ integrity: report.summary,
       if (stoodOn) cur = await stepOffBlock(stoodOn, cur, true);
     }
     let totalReclaimed = 0;
+    const liveSnapForClean = cachedScafSnap ?? (await queryLiveScaffolds());
+    const scafColsKnown = new Set();
+    for (const c of Array.isArray(liveSnapForClean?.columns) ? liveSnapForClean.columns : []) {
+      if (c && Number.isFinite(c.x) && Number.isFinite(c.z) && Array.isArray(c.blockNames) && c.blockNames.includes('scaffolding')) {
+        scafColsKnown.add(`${c.x},${c.z}`);
+      }
+    }
+    for (const q of scaffoldsPlaced) {
+      if (q && Number.isFinite(q.x) && Number.isFinite(q.z) && cleanName(q.itemName) === 'scaffolding') {
+        scafColsKnown.add(`${Math.floor(q.x)},${Math.floor(q.z)}`);
+      }
+    }
+    const inspectedColIsScaf = new Map();
     let recRes = await api.actions.reclaimScaffolds({
       positions: scaffoldsPlaced,
       blueprintId: id,
       includeActive: true,
     }).catch(() => null);
     totalReclaimed += finiteNonNeg(recRes?.reclaimedCount ?? 0);
+    if (totalReclaimed > 0) invalidateScafCache();
     let rem = Array.isArray(recRes?.remainingPositions) ? recRes.remainingPositions : [];
     let stallHops = 0;
     for (let hop = 0; hop < 16 && rem.length > 0 && !api.aborted; hop++) {
       cur = await refreshCur(cur);
       if (api.aborted) break;
-      const ordered = [...rem].sort((a, b) => {
+      const colMap = new Map();
+      for (const p0 of rem) {
+        if (!p0 || !Number.isFinite(p0.x) || !Number.isFinite(p0.y) || !Number.isFinite(p0.z)) continue;
+        const px = Math.floor(p0.x), py = Math.floor(p0.y), pz = Math.floor(p0.z);
+        const ck = `${px},${pz}`;
+        let col = colMap.get(ck);
+        if (!col) {
+          col = { key: ck, x: px, z: pz, minY: py, maxY: py, positions: [] };
+          colMap.set(ck, col);
+        }
+        col.minY = Math.min(col.minY, py);
+        col.maxY = Math.max(col.maxY, py);
+        col.positions.push({ x: px, y: py, z: pz });
+      }
+      const remCols = [...colMap.values()].sort((a, b) => {
         const da = cur ? Math.hypot(cur.x - (a.x + 0.5), cur.z - (a.z + 0.5)) : 0;
         const db = cur ? Math.hypot(cur.x - (b.x + 0.5), cur.z - (b.z + 0.5)) : 0;
-        return da - db || b.y - a.y;
+        return da - db;
       });
-      const pickIdx = Math.min(stallHops, ordered.length - 1);
-      const target = ordered[pickIdx];
-      if (!target) break;
+      const col = remCols[Math.min(stallHops, remCols.length - 1)];
+      if (!col) break;
+      col.positions.sort((a, b) => a.y - b.y);
+      let isBambooTower = false;
+      let scafMinY = col.minY;
+      if (col.positions.length >= 2) {
+        if (scafColsKnown.has(col.key)) {
+          isBambooTower = true;
+          scafMinY = col.minY;
+          if (!inspectedColIsScaf.has(col.key) && typeof api.sense.inspectBlock === 'function') {
+            const b0 = await api.sense.inspectBlock({ position: { x: col.x, y: col.minY, z: col.z } }).catch(() => null);
+            if (api.aborted) break;
+            const n0 = b0?.found ? cleanName(b0.name) : '';
+            if (n0 && n0 !== 'scaffolding') {
+              let foundY = col.minY;
+              for (let yi = 1; yi < Math.min(col.positions.length, 4); yi++) {
+                const candidateY = col.positions[yi].y;
+                const b1 = await api.sense.inspectBlock({ position: { x: col.x, y: candidateY, z: col.z } }).catch(() => null);
+                if (api.aborted) break;
+                if (b1?.found && cleanName(b1.name) === 'scaffolding') { foundY = candidateY; break; }
+              }
+              scafMinY = foundY;
+              inspectedColIsScaf.set(col.key, { hasScaffolding: true, scafMinY: foundY });
+            } else {
+              inspectedColIsScaf.set(col.key, { hasScaffolding: true, scafMinY: col.minY });
+            }
+          } else if (inspectedColIsScaf.has(col.key)) {
+            scafMinY = inspectedColIsScaf.get(col.key).scafMinY;
+          }
+        } else if (inspectedColIsScaf.has(col.key)) {
+          const info = inspectedColIsScaf.get(col.key);
+          isBambooTower = info.hasScaffolding;
+          scafMinY = info.scafMinY;
+        } else if (typeof api.sense.inspectBlock === 'function') {
+          const b0 = await api.sense.inspectBlock({ position: { x: col.x, y: col.minY, z: col.z } }).catch(() => null);
+          if (api.aborted) break;
+          if (b0?.found && cleanName(b0.name) === 'scaffolding') {
+            isBambooTower = true;
+            scafMinY = col.minY;
+            inspectedColIsScaf.set(col.key, { hasScaffolding: true, scafMinY: col.minY });
+          } else {
+            const secondY = col.positions[1].y;
+            const b1 = await api.sense.inspectBlock({ position: { x: col.x, y: secondY, z: col.z } }).catch(() => null);
+            if (api.aborted) break;
+            if (b1?.found && cleanName(b1.name) === 'scaffolding') {
+              isBambooTower = true;
+              scafMinY = secondY;
+              inspectedColIsScaf.set(col.key, { hasScaffolding: true, scafMinY: secondY });
+            } else {
+              inspectedColIsScaf.set(col.key, { hasScaffolding: false, scafMinY: col.minY });
+            }
+          }
+        }
+      }
+      const target = isBambooTower
+        ? { x: col.x, y: scafMinY, z: col.z }
+        : { x: col.x, y: col.maxY, z: col.z };
+      const moveTargetY = isBambooTower
+        ? Math.max(bp?.bounds?.min?.y ?? scafMinY, scafMinY)
+        : Math.max(bp?.bounds?.min?.y ?? col.maxY, col.maxY - 1);
+      const moveDist = isBambooTower ? 2.5 : 3.0;
       if (cur && isFootBlock(cur, target)) {
         cur = await stepOffBlock(target, cur, true);
         if (api.aborted) break;
       } else if (typeof api.actions.moveNear === 'function') {
         const mv = await mvNear(
-          { x: target.x + 0.5, y: Math.max(bp?.bounds?.min?.y ?? target.y, target.y - 1), z: target.z + 0.5 },
-          3.0,
+          { x: target.x + 0.5, y: moveTargetY, z: target.z + 0.5 },
+          moveDist,
           5500,
           cur,
         );
@@ -483,6 +569,7 @@ integrity: report.summary,
       if (api.aborted) break;
       const got = finiteNonNeg(recRes?.reclaimedCount ?? 0);
       totalReclaimed += got;
+      if (got > 0) invalidateScafCache();
       const nextRem = Array.isArray(recRes?.remainingPositions) ? recRes.remainingPositions : [];
       if (got === 0 && nextRem.length >= rem.length) {
         stallHops += 1;
@@ -623,7 +710,7 @@ integrity: report.summary,
     lastReason = reason;
     lastDetail = typeof detail === 'string' && detail.trim() !== '' ? detail : '';
   };
-  let totalScaffoldsUsed = 0, scaffoldExhausted = false;
+  let totalScaffoldsUsed = 0, scaffoldExhausted = false, idleScafRecycles = 0;
   const bpHeight = bp?.bounds?.min && bp?.bounds?.max ? Math.max(1, bp.bounds.max.y - bp.bounds.min.y + 1) : 8;
   const maxTotalScaffolds = Math.min(64, Math.max(24, bpHeight * 2));
   const NO_PROGRESS_STALL_MS = 28_000;
@@ -1366,6 +1453,95 @@ integrity: report.summary,
     }
     return cur;
   };
+  const tryRecycleIdleScaffoldingColumn = async (t, cur) => {
+    if (!cur || api.aborted || isStalled() || idleScafRecycles >= 6 || typeof api.actions.reclaimScaffolds !== 'function' || typeof api.actions.moveNear !== 'function') {
+      return { recycled: false, cur };
+    }
+    const dy = t.y - Math.floor(cur.y);
+    if (dy < 4) return { recycled: false, cur };
+    if (!scaffoldExhausted && knownScaffoldingCount >= Math.min(16, Math.max(4, dy - 1))) {
+      return { recycled: false, cur };
+    }
+    if (sawCoBuilders) {
+      const cb = await queryCoBuildStatus();
+      if (api.aborted) return { recycled: false, cur };
+      if (cb && cb.canAutoCleanScaffolds === false && Array.isArray(cb.otherActiveBuilders) && cb.otherActiveBuilders.length > 0) {
+        return { recycled: false, cur };
+      }
+    }
+    const snap = await queryLiveScaffolds();
+    if (api.aborted) return { recycled: false, cur };
+    const cols = await listLiveScaffoldingColumns();
+    if (cols.length === 0 || api.aborted) return { recycled: false, cur };
+    const cands = cols
+      .filter((col) => {
+        if (col.height < 3) return false;
+        const dColT = Math.hypot(col.x + 0.5 - (t.x + 0.5), col.z + 0.5 - (t.z + 0.5));
+        if (dColT <= reachMax + 4.5) return false;
+        if (Math.hypot(col.x + 0.5 - cur.x, col.z + 0.5 - cur.z) <= 1.2 && Math.floor(cur.y) >= col.minY + 1) return false;
+        if (!isNearGroundFloor(cur) && Math.abs(Math.floor(cur.y) - col.minY) > 6) return false;
+        return true;
+      })
+      .map((col) => ({
+        col,
+        score: Math.hypot(col.x + 0.5 - cur.x, col.z + 0.5 - cur.z) - col.height * 0.5,
+      }))
+      .sort((a, b) => a.score - b.score);
+    if (cands.length === 0) return { recycled: false, cur };
+    const { col } = cands[0];
+    const mv = await mvNear(
+      { x: col.x + 0.5, y: col.minY, z: col.z + 0.5 },
+      2.5,
+      climbTimeoutMs(Math.floor(cur.y) - col.minY, 5500),
+      cur,
+      { maxDropDown: 3 },
+    );
+    cur = mv.cur ?? cur;
+    if (api.aborted || !cur) return { recycled: false, cur };
+    if (Math.hypot(cur.x - (col.x + 0.5), cur.y + 1.62 - (col.minY + 0.5), cur.z - (col.z + 0.5)) > 5.0) {
+      return { recycled: false, cur };
+    }
+    let colPositions = Array.isArray(snap?.positions)
+      ? snap.positions
+          .filter((p) => p && Math.floor(p.x) === col.x && Math.floor(p.z) === col.z)
+          .map((p) => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }))
+      : [];
+    if (colPositions.length === 0) {
+      colPositions = [];
+      for (let y = col.minY; y <= col.maxY; y++) colPositions.push({ x: col.x, y, z: col.z });
+    }
+    const rRes = await api.actions.reclaimScaffolds({ positions: colPositions, includeActive: false }).catch(() => null);
+    if (api.aborted) return { recycled: false, cur };
+    const got = finiteNonNeg(rRes?.reclaimedCount ?? 0);
+    if (got <= 0) return { recycled: false, cur };
+    const remKeys = new Set(
+      (Array.isArray(rRes?.remainingPositions) ? rRes.remainingPositions : []).map((p) => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`),
+    );
+    for (let si = scaffoldsPlaced.length - 1; si >= 0; si--) {
+      const sp = scaffoldsPlaced[si];
+      if (sp && Math.floor(sp.x) === col.x && Math.floor(sp.z) === col.z && !remKeys.has(`${Math.floor(sp.x)},${Math.floor(sp.y)},${Math.floor(sp.z)}`)) {
+        scaffoldsPlaced.splice(si, 1);
+      }
+    }
+    invalidateScafCache();
+    totalScaffoldsUsed = Math.max(0, totalScaffoldsUsed - got);
+    const freshInv = await readInvCounts(api);
+    if (freshInv.readable) knownScaffoldingCount = freshInv.counts.get('scaffolding') || 0;
+    else knownScaffoldingCount += got;
+    if (knownScaffoldingCount > 0) scaffoldExhausted = false;
+    idleScafRecycles += 1;
+    await tickProgress(true);
+    if (!api.aborted && hDist(cur, t) > 4.0) {
+      const backMv = await mvNear(
+        { x: t.x + 0.5, y: Math.floor(cur.y), z: t.z + 0.5 },
+        2.5,
+        climbTimeoutMs(hDist(cur, t), 6500),
+        cur,
+      );
+      cur = backMv.cur ?? cur;
+    }
+    return { recycled: true, cur };
+  };
   const ensureHighReach = async (t, cur, key, forceOutside = false, presentSet = null, bpMap = null) => {
     if (!cur || t.y < Math.floor(cur.y) + 2 || isStalled()) {
       return cur;
@@ -1403,7 +1579,13 @@ integrity: report.summary,
       }
       if (api.aborted || !cur || eyeDist(cur, t) <= reachMax || t.y < Math.floor(cur.y) + 2) return cur;
     }
-    // 2. 确认无法无垫脚走上去后，再按受控分级攀爬或垫脚手架
+    // 2.5. 若背包竹脚手架不足且远处有闲置立柱，先拆塌回收补充库存
+    if ((cellScaffoldRetries.get(key) || 0) < 2 && typeof api.actions.pillarScaffold === 'function') {
+      const rec = await tryRecycleIdleScaffoldingColumn(t, cur);
+      cur = rec.cur ?? cur;
+      if (api.aborted || !cur) return cur;
+    }
+    // 3. 确认无法无垫脚走上去后，再按受控分级攀爬或垫脚手架
     if (scaffoldExhausted || totalScaffoldsUsed >= maxTotalScaffolds || (cellScaffoldRetries.get(key) || 0) >= 2 || typeof api.actions.pillarScaffold !== 'function') {
       return cur;
     }

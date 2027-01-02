@@ -15103,12 +15103,13 @@ await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted 
   {
     const mdCode = builtins.get('move_direction').code;
     const ladderMovesDown = [];
+    let downPos = { x: 0.5, y: 76, z: 0.5 };
     const downRes = await runner.start(
       mdCode,
       { direction: 'down', steps: 4 },
       {
         sense: {
-          vitals: async () => ({ position: { x: 0.5, y: 76, z: 0.5 }, health: 20 }),
+          vitals: async () => ({ position: { ...downPos }, health: 20 }),
           inspectBlock: async ({ position }) => {
             if (position.x === 0 && position.z === 0 && position.y >= 72 && position.y <= 80) {
               return { found: true, name: 'ladder', boundingBox: 'empty' };
@@ -15125,6 +15126,7 @@ await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted 
         actions: {
           moveNear: async (args) => {
             ladderMovesDown.push(args);
+            downPos = { ...args.position };
             return { ok: true, outcome: 'success' };
           },
         },
@@ -15137,12 +15139,13 @@ await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted 
     assert.equal(ladderMovesDown[0]?.position?.z, 0.5);
 
     const ladderMovesUp = [];
+    let upPos = { x: 0.5, y: 76, z: 0.5 };
     const upRes = await runner.start(
       mdCode,
       { direction: 'up', steps: 4 },
       {
         sense: {
-          vitals: async () => ({ position: { x: 0.5, y: 76, z: 0.5 }, health: 20 }),
+          vitals: async () => ({ position: { ...upPos }, health: 20 }),
           inspectBlock: async ({ position }) => {
             if (position.x === 0 && position.z === 0 && position.y >= 72 && position.y <= 80) {
               return { found: true, name: 'ladder', boundingBox: 'empty' };
@@ -15153,6 +15156,7 @@ await test('73. 梯子柱 move_direction(up/down) 识别与 navigateTo Weighted 
         actions: {
           moveNear: async (args) => {
             ladderMovesUp.push(args);
+            upPos = { ...args.position };
             return { ok: true, outcome: 'success' };
           },
         },
@@ -15586,6 +15590,516 @@ await test('74. build_blueprint 复用现有竹脚手架柱：直爬零重搭、
     assert.ok(placedScafs.every((p) => p.supportSide === 'west' && p.position.y === 74 && Math.abs(p.position.x) <= 4), `悬挑参数不符合要求: ${JSON.stringify(placedScafs)}`);
     assert.equal(placedTargets.length, 1);
     assert.ok(reclaimed.some((r) => r.x === placedScafs[0].position.x && r.y === 74 && r.z === 0), '悬挑脚手架必须登记进回收列表');
+  }
+});
+
+// -------------------------------------------------------------------------
+// 75. 脚手架混合柱底拆+多堆即捡+拆底回收+闲置柱周转 + 砍树/挖掘掉落物严格贴近与重试拾取
+// -------------------------------------------------------------------------
+await test('75. reclaimScaffolds 混合柱底拆与多堆即捡 + build_blueprint 底拆/闲置柱回收 + gather/mine_visible_block 掉落物严格贴近重试', async () => {
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const bbCode = builtins.get('build_blueprint').code;
+  const gatherCode = builtins.get('gather').code;
+  const mineCode = builtins.get('mine_visible_block').code;
+  const runner = new WorkerScriptRunner();
+
+  // 75a. 真实 CharacterRuntime: 混合柱 (0,64=dirt, 65..68=scaffolding) + 远处残留柱 (14,64..66=scaffolding)
+  //      要求先拆 y=65 塌掉 65..68，再拆 y=64；且即使 remainingPositions.length > 0 也立刻拾取两堆掉落 scaffolding
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'mc32-scaf-t75-'));
+    const blocks = new Map();
+    for (let x = -2; x <= 16; x += 1) {
+      for (let z = -2; z <= 2; z += 1) {
+        blocks.set(`${x},63,${z}`, makeBlock('grass_block', x, 63, z));
+      }
+    }
+    blocks.set('0,63,0', makeBlock('grass_block', 0, 63, 0));
+    for (let y = 64; y <= 66; y += 1) {
+      blocks.set(`14,${y},0`, makeBlock('scaffolding', 14, y, 0, { boundingBox: 'empty' }));
+    }
+    const entities = {};
+    const fakeBot = makeFakeBot({
+      position: { x: 1.5, y: 64, z: 0.5 },
+      blocks,
+      entities,
+      items: [
+        { name: 'dirt', count: 2, type: 3 },
+        { name: 'scaffolding', count: 6, type: 730 },
+      ],
+    });
+    fakeBot.equip = async (item) => {
+      fakeBot._state.held = item;
+      fakeBot.heldItem = item;
+    };
+    fakeBot.placeBlock = async (ref, face) => {
+      const dest = { x: ref.position.x + face.x, y: ref.position.y + face.y, z: ref.position.z + face.z };
+      const heldName = fakeBot._state.held?.name ?? 'scaffolding';
+      fakeBot._calls.place.push({ pos: dest, item: heldName });
+      blocks.set(
+        `${dest.x},${dest.y},${dest.z}`,
+        makeBlock(heldName, dest.x, dest.y, dest.z, heldName === 'scaffolding' ? { boundingBox: 'empty' } : {}),
+      );
+    };
+    const absorbNearbyItems = () => {
+      for (const [ek, ev] of Object.entries(fakeBot.entities)) {
+        if (!ev || ev.name !== 'item') continue;
+        const d = Math.hypot(fakeBot._state.x - ev.position.x, fakeBot._state.z - ev.position.z);
+        if (d <= 0.85) delete fakeBot.entities[ek];
+      }
+    };
+    fakeBot.pathfinder = {
+      setGoal: () => {},
+      stop: () => {},
+      setMovements: () => {},
+      goto: async (goal) => {
+        const tx = typeof goal?.x === 'number' ? goal.x : fakeBot._state.x;
+        const ty = typeof goal?.y === 'number' ? goal.y : fakeBot._state.y;
+        const tz = typeof goal?.z === 'number' ? goal.z : fakeBot._state.z;
+        fakeBot._state.x = tx;
+        fakeBot._state.y = ty;
+        fakeBot._state.z = tz;
+        absorbNearbyItems();
+      },
+    };
+    fakeBot.dig = async (blk) => {
+      const bx = Math.floor(blk.position.x);
+      const by = Math.floor(blk.position.y);
+      const bz = Math.floor(blk.position.z);
+      fakeBot._calls.dig.push({ x: bx, y: by, z: bz, name: blk.name });
+      blocks.set(`${bx},${by},${bz}`, makeBlock('air', bx, by, bz));
+      if (blk.name === 'scaffolding') {
+        for (let uy = by + 1; uy <= 120; uy += 1) {
+          const uk = `${bx},${uy},${bz}`;
+          if (blocks.get(uk)?.name === 'scaffolding') {
+            blocks.set(uk, makeBlock('air', bx, uy, bz));
+          } else {
+            break;
+          }
+        }
+        fakeBot.entities.dropA = {
+          id: 901,
+          name: 'item',
+          itemName: 'scaffolding',
+          position: makeVec3(0.4, 64.2, 0.4),
+        };
+        fakeBot.entities.dropB = {
+          id: 902,
+          name: 'item',
+          itemName: 'scaffolding',
+          position: makeVec3(2.2, 64.2, 0.5),
+        };
+      }
+    };
+    const conn = new McConnection(
+      { host: '127.0.0.1', port: 25565, username: 'ReclaimBot', offlineMode: true, viewDistance: 16 },
+      async () => fakeBot,
+    );
+    await conn.connect();
+    const haltBarrier = new PerEntityHaltBarrier('ent-t75');
+    const scriptStore = new BehaviorScriptStore({
+      dataDir: dir,
+      builtins: loadBuiltinBehaviors(),
+      validator: runner,
+      apiReference: BEHAVIOR_API_REFERENCE,
+    });
+    const bpStore = new BlueprintStore({ dataDir: dir });
+    const rt = new CharacterRuntime({
+      entityId: 'ent-t75',
+      username: 'ReclaimBot',
+      connection: conn,
+      haltBarrier,
+      reflexChannels: new McReflexChannels(),
+      narrative: new McNarrativeTracker(),
+      scriptRunner: runner,
+      scriptStore,
+      blueprintStore: bpStore,
+      cerebellumBackend: null,
+      autonomyRadiusBlocks: 24,
+      defaultViewDistance: 16,
+      speechMinIntervalMs: 0,
+      behaviorTimeoutMs: 12_000,
+      perceptionIntervalMs: 0,
+      reflexIntervalMs: 0,
+      damageCoalesceMs: 10,
+      now: () => Date.now(),
+    });
+    try {
+      const mcRunBehavior = createMcTools(rt).find((t) => t.name === 'mc_run_behavior');
+      const code = `
+export const meta = { name: 't75_reclaim', description: 'mixed reclaim test', params: {} };
+export async function run(api) {
+  await api.actions.place({ position: { x: 0, y: 64, z: 0 }, itemName: 'dirt' });
+  await api.actions.place({ position: { x: 0, y: 65, z: 0 }, itemName: 'scaffolding' });
+  await api.actions.place({ position: { x: 0, y: 66, z: 0 }, itemName: 'scaffolding' });
+  await api.actions.place({ position: { x: 0, y: 67, z: 0 }, itemName: 'scaffolding' });
+  await api.actions.place({ position: { x: 0, y: 68, z: 0 }, itemName: 'scaffolding' });
+  return await api.actions.reclaimScaffolds({
+    positions: [
+      { x: 0, y: 64, z: 0 }, { x: 0, y: 65, z: 0 }, { x: 0, y: 66, z: 0 }, { x: 0, y: 67, z: 0 }, { x: 0, y: 68, z: 0 },
+      { x: 14, y: 64, z: 0 }, { x: 14, y: 65, z: 0 }, { x: 14, y: 66, z: 0 },
+    ],
+    includeActive: false,
+  });
+}`;
+      assert.equal((await rt.replaceBehavior('t75_reclaim', code)).ok, true);
+      const rStart = await mcRunBehavior.execute({ name: 't75_reclaim' }, {});
+      assert.equal(rStart?.ok, true);
+      const done = await waitFor(
+        () => rt.state === 'idle' && rt.getStatus().recentOutcomes.some((o) => o.runId === rStart.runId),
+        8000,
+      );
+      assert.equal(done, true);
+      const out = rt.getStatus().recentOutcomes.find((o) => o.runId === rStart.runId)?.output;
+      assert.equal(fakeBot._calls.dig.length, 2, `混合柱应仅挖 y=65 与 y=64 共 2 下，实际=${JSON.stringify(fakeBot._calls.dig)} out=${JSON.stringify(out)}`);
+      assert.equal(fakeBot._calls.dig[0].y, 65, '应优先敲碎最底层 scaffolding(y=65) 塌落整段竹架');
+      assert.equal(fakeBot._calls.dig[1].y, 64, '再清理下方 dirt(y=64)');
+      assert.equal(out?.reclaimedCount, 5, `近处 5 格应全部计入回收，实际=${JSON.stringify(out)}`);
+      assert.equal(out?.remainingPositions?.length, 3, `远处 (14,0) 3 格应留在 remainingPositions，实际=${JSON.stringify(out)}`);
+      assert.equal(Object.keys(fakeBot.entities).length, 0, `即使仍有其他柱未拆，塌落的两堆 scaffolding 掉落物也应全部拾取，剩余=${JSON.stringify(fakeBot.entities)}`);
+    } finally {
+      await rt.dispose();
+      await conn.disconnect().catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 75b. build_blueprint cleanupAllScaffolds 遇到 15 格竹脚手架高柱时，应走向底部 minY(64) 而非顶部 maxY(78)
+  {
+    let curPos = { x: 0.5, y: 64, z: 0.5 };
+    const moveTargets = [];
+    const towerPositions = Array.from({ length: 15 }, (_, i) => ({ x: 10, y: 64 + i, z: 0 }));
+    let cleaned = false;
+    const res = await runner.start(
+      bbCode,
+      { id: 'clean_base', cleanScaffoldsOnly: true },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              return {
+                ok: true,
+                totalCount: cleaned ? 0 : towerPositions.length,
+                columnCount: cleaned ? 0 : 1,
+                columns: cleaned ? [] : [{ x: 10, z: 0, minY: 64, maxY: 78, height: 15, blockNames: ['scaffolding'], inReservedAir: false, distance: 10 }],
+                positions: cleaned ? [] : towerPositions,
+              };
+            }
+            return {
+              ok: true,
+              blueprint: { id: 'clean_base', label: '拆底测试', bounds: { min: { x: 10, y: 64, z: 0 }, max: { x: 10, y: 78, z: 0 } }, blocks: [] },
+              report: { summary: { state: 'intact', intactCount: 0, checkedBlocks: 0 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+            };
+          },
+        },
+        actions: {
+          place: async () => ({ ok: true, outcome: 'success' }),
+          moveNear: async ({ position }) => {
+            moveTargets.push({ ...position });
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async ({ positions }) => {
+            if (Math.hypot(curPos.x - 10.5, curPos.y - 64.5, curPos.z - 0.5) <= 5.0) {
+              cleaned = true;
+              return { ok: true, outcome: 'success', reclaimedCount: towerPositions.length, remainingPositions: [] };
+            }
+            return { ok: false, outcome: 'failure', reason: 'out_of_reach', reclaimedCount: 0, remainingPositions: towerPositions };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, JSON.stringify(res.output));
+    assert.equal(res.output?.scaffoldsRemaining, 0);
+    assert.ok(moveTargets.length >= 1, '应先靠近远处的竹脚手架高柱');
+    assert.ok(moveTargets[0].y <= 65, `清理竹脚手架高柱必须走向底座 y<=65 而非顶层 y=78，实际=${JSON.stringify(moveTargets)}`);
+  }
+
+  // 75c. build_blueprint 背包缺 scaffolding 时，应自动回收远处闲置竹脚手架柱补货并继续建高墙
+  {
+    let curPos = { x: 12.5, y: 64, z: 0.5 };
+    let scafInv = 0;
+    let idlePresent = true;
+    const reclaimCalls = [];
+    const placed = [];
+    const bp = {
+      id: 'recycle_idle_col',
+      label: '闲置柱回收补货',
+      bounds: { min: { x: 12, y: 64, z: 0 }, max: { x: 12, y: 74, z: 0 } },
+      blocks: [{ x: 12, y: 74, z: 0, role: 'wall', itemName: 'cobblestone' }],
+    };
+    const res = await runner.start(
+      bbCode,
+      { id: 'recycle_idle_col', maxPasses: 1, cleanScaffolds: 'never' },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...curPos } }),
+          inventory: async () => ({
+            readable: true,
+            items: [
+              { name: 'cobblestone', count: 8 },
+              ...(scafInv > 0 ? [{ name: 'scaffolding', count: scafInv }] : []),
+            ],
+          }),
+          blueprintStore: async ({ action }) => {
+            if (action === 'scaffolds') {
+              const idlePos = Array.from({ length: 8 }, (_, i) => ({ x: 0, y: 64 + i, z: 0 }));
+              return {
+                ok: true,
+                totalCount: idlePresent ? 8 : 0,
+                columnCount: idlePresent ? 1 : 0,
+                columns: idlePresent ? [{ x: 0, z: 0, minY: 64, maxY: 71, height: 8, blockNames: ['scaffolding'], inReservedAir: false, distance: 12 }] : [],
+                positions: idlePresent ? idlePos : [],
+              };
+            }
+            return {
+              ok: true,
+              blueprint: bp,
+              report: {
+                summary: { state: placed.length ? 'intact' : 'in_progress', intactCount: placed.length, checkedBlocks: 1 },
+                missing: placed.length ? [] : bp.blocks,
+                wrongBlocks: [],
+                blockedAir: [],
+                materialShortfall: {},
+              },
+            };
+          },
+        },
+        actions: {
+          moveNear: async ({ position, allowPlace }) => {
+            if (allowPlace === false && position.y > 65) {
+              return { ok: false, outcome: 'failure', reason: 'no_path' };
+            }
+            curPos = { x: position.x, y: position.y, z: position.z };
+            return { ok: true, outcome: 'success' };
+          },
+          reclaimScaffolds: async (args) => {
+            reclaimCalls.push(args);
+            if (!args.blueprintId && Array.isArray(args.positions) && args.positions.every((p) => p.x === 0 && p.z === 0)) {
+              idlePresent = false;
+              scafInv += args.positions.length;
+              return { ok: true, outcome: 'success', reclaimedCount: args.positions.length, remainingPositions: [] };
+            }
+            return { ok: true, outcome: 'success', reclaimedCount: 0, remainingPositions: [] };
+          },
+          pillarScaffold: async ({ count }) => {
+            if (scafInv <= 0) return { ok: false, outcome: 'failure', reason: 'no_scaffold_blocks', placedPositions: [], heightGained: 0 };
+            const n = Math.min(scafInv, count || 1);
+            scafInv -= n;
+            const ps = Array.from({ length: n }, (_, i) => ({ x: Math.floor(curPos.x), y: Math.floor(curPos.y) + i, z: Math.floor(curPos.z) }));
+            curPos = { ...curPos, y: curPos.y + n };
+            return { ok: true, outcome: 'success', itemName: 'scaffolding', placedPositions: ps, heightGained: n };
+          },
+          place: async (args) => {
+            placed.push(args);
+            return { ok: true, outcome: 'success', placed: args.itemName };
+          },
+          manageBlueprint: async () => ({
+            ok: true,
+            report: { summary: { state: 'intact', intactCount: 1, checkedBlocks: 1 }, missing: [], wrongBlocks: [], blockedAir: [], materialShortfall: {} },
+          }),
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(res.output?.ok, true, JSON.stringify(res.output));
+    assert.equal(reclaimCalls.length, 1, `应精准回收一次远处闲置柱，实际=${JSON.stringify(reclaimCalls)}`);
+    assert.equal(reclaimCalls[0].blueprintId, undefined, '回收单根闲置柱时不应携带 blueprintId');
+    assert.equal(reclaimCalls[0].includeActive, false);
+    assert.equal(placed.length, 1, '回收补货后应成功砌上高墙方块');
+  }
+
+  // 75d. gather 与 mine_visible_block 掉落物拾取：距离 1.22 不再误短路，且初次仍在时执行贴近重试
+  {
+    let gPos = { x: 0.5, y: 64, z: 0.5 };
+    let logAlive = true;
+    let dropPresent = true;
+    const gMoves = [];
+    const gRes = await runner.start(
+      gatherCode,
+      { blockName: 'oak_log', targetCount: 1, autoCollectDrops: true, autoUpgradeTools: false },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...gPos }, health: 20 }),
+          inventory: async () => ({ readable: true, emptySlots: 10, items: [], tools: [] }),
+          socialContext: async () => ({ activePlayerMiningBlocks: [] }),
+          scanNaturalTree: async () =>
+            logAlive
+              ? { found: true, isNatural: true, logName: 'oak_log', minY: 64, maxY: 64, basePositions: [{ x: 1, y: 64, z: 0 }], logs: [{ x: 1, y: 64, z: 0 }] }
+              : { found: false, isNatural: false, logs: [], basePositions: [] },
+          findBlock: async () => ({ found: false }),
+          findEntity: async ({ kind }) =>
+            kind === 'item' && dropPresent && !logAlive
+              ? { found: true, handle: 'drop-g1', position: { x: 1.72, y: 64.1, z: 0.5 }, distance: 1.22 }
+              : { found: false },
+          observe: async () => ({
+            vitals: { position: { ...gPos } },
+            entities:
+              dropPresent && !logAlive
+                ? [{ handle: 'drop-g1', category: 'item', position: { x: 1.72, y: 64.1, z: 0.5 }, distance: 1.22 }]
+                : [],
+          }),
+        },
+        actions: {
+          moveNear: async (args) => {
+            gMoves.push(args);
+            gPos = { x: args.position.x - (args.distance ?? 0), y: args.position.y, z: args.position.z };
+            if (!logAlive && args.distance <= 0.4) dropPresent = false;
+            return { ok: true, outcome: 'success' };
+          },
+          stopMove: async () => ({ ok: true }),
+          noteProgress: async () => ({ ok: true }),
+          dig: async () => {
+            logAlive = false;
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 5000 },
+    ).done;
+    assert.equal(gRes.output?.ok, true, JSON.stringify(gRes.output));
+    assert.equal(dropPresent, false, 'gather 必须走近 1.22 格外的掉落物并经贴近重试真正拾取');
+    assert.ok(gMoves.some((m) => m.distance === 0.5), `gather 初次拾取应使用 distance=0.5 且不得因 1.22<=1.3 短路: ${JSON.stringify(gMoves)}`);
+    assert.ok(gMoves.some((m) => m.distance === 0.35), `gather 初次未吸收时应发起 distance=0.35 重试: ${JSON.stringify(gMoves)}`);
+    assert.equal(gRes.output?.pickedDrops, 1);
+
+    let mPos = { x: 0.5, y: 64, z: 0.5 };
+    let mLogAlive = true;
+    let mDropPresent = true;
+    const mMoves = [];
+    const mRes = await runner.start(
+      mineCode,
+      { blockName: 'oak_log', count: 1, pickUpDrops: true },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...mPos }, health: 20 }),
+          socialContext: async () => ({ activePlayerMiningBlocks: [] }),
+          scanNaturalTree: async () => ({ found: false, isNatural: false, logs: [], basePositions: [] }),
+          findBlock: async () =>
+            mLogAlive
+              ? { found: true, name: 'oak_log', position: { x: 1, y: 64, z: 0 }, distance: 1.0 }
+              : { found: false },
+          findEntity: async ({ kind }) =>
+            kind === 'item' && mDropPresent && !mLogAlive
+              ? { found: true, handle: 'drop-m1', position: { x: 1.6, y: 64.1, z: 0.5 }, distance: 1.1 }
+              : { found: false },
+          observe: async () => ({
+            vitals: { position: { ...mPos } },
+            entities:
+              mDropPresent && !mLogAlive
+                ? [{ handle: 'drop-m1', category: 'item', position: { x: 1.6, y: 64.1, z: 0.5 }, distance: 1.1 }]
+                : [],
+          }),
+        },
+        actions: {
+          lookAt: async () => ({ ok: true }),
+          moveNear: async (args) => {
+            mMoves.push(args);
+            mPos = { x: args.position.x - (args.distance ?? 0), y: args.position.y, z: args.position.z };
+            if (!mLogAlive && args.distance <= 0.4) mDropPresent = false;
+            return { ok: true, outcome: 'success' };
+          },
+          stopMove: async () => ({ ok: true }),
+          dig: async () => {
+            mLogAlive = false;
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 5000 },
+    ).done;
+    assert.equal(mRes.output?.ok, true, JSON.stringify(mRes.output));
+    assert.equal(mDropPresent, false, 'mine_visible_block 初次拾取未吸收时应贴近重试真正拾取');
+    assert.ok(mMoves.some((m) => m.distance === 0.5), `mine_visible_block 初次拾取应使用 distance=0.5: ${JSON.stringify(mMoves)}`);
+    assert.ok(mMoves.some((m) => m.distance === 0.35), `mine_visible_block 初次未吸收时应发起 distance=0.35 重试: ${JSON.stringify(mMoves)}`);
+  }
+
+  // 75e. move_direction up/down 梯子柱择优：跳过脚下死头梯段选真实上行梯柱；死头梯段 honest 返 no_climbable_up；down 探测邻格井口
+  {
+    const moveDirCode = builtins.get('move_direction').code;
+    const mkInspect = (map) => async ({ position }) => {
+      const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+      const nm = map.get(k) ?? 'air';
+      return { found: true, name: nm, boundingBox: nm === 'air' || nm === 'ladder' ? 'empty' : 'block' };
+    };
+    // 1) (866,92,-130) 为脚下死头梯段，(866,93..96,-129) 为邻格真实上行梯柱 -> 应选中 -129 并目标 y=96
+    const upMap = new Map([
+      ['866,92,-130', 'ladder'],
+      ['866,93,-129', 'ladder'],
+      ['866,94,-129', 'ladder'],
+      ['866,95,-129', 'ladder'],
+      ['866,96,-129', 'ladder'],
+    ]);
+    let upPos = { x: 866.5, y: 93, z: -129.7 };
+    const upMoves = [];
+    const upRes = await runner.start(
+      moveDirCode,
+      { direction: 'up', steps: 4 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...upPos }, health: 20 }),
+          inspectBlock: mkInspect(upMap),
+        },
+        actions: {
+          moveNear: async (args) => {
+            upMoves.push(args.position);
+            upPos = { ...args.position };
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(upRes.output?.ok, true, JSON.stringify(upRes.output));
+    assert.ok(upMoves.length >= 1 && upMoves[0].z === -128.5 && upMoves[0].y >= 96, `应跳过死头梯段选择 (866,96,-129) 梯柱，实际=${JSON.stringify(upMoves)}`);
+
+    // 2) 只有脚下死头梯段 (866,92,-130)，上方空气 -> 诚实返回 no_climbable_up
+    const deadUpMap = new Map([['866,92,-130', 'ladder']]);
+    const deadUpRes = await runner.start(
+      moveDirCode,
+      { direction: 'up', steps: 4 },
+      {
+        sense: {
+          vitals: async () => ({ position: { x: 866.5, y: 93, z: -129.7 }, health: 20 }),
+          inspectBlock: mkInspect(deadUpMap),
+        },
+        actions: {
+          moveNear: async () => {
+            assert.fail('仅存在死头梯段时不得发起无效 moveNear');
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(deadUpRes.output?.ok, false);
+    assert.equal(deadUpRes.output?.reason, 'no_climbable_up');
+
+    // 3) 站在 (866.5,93,-128.5) 邻格井口 (866,92..82,-129) 为 ladder -> direction:'down' 应探测邻格井口并下滑至 bottomY<=83
+    const downMap = new Map([['866,92,-128', 'stone']]);
+    for (let y = 82; y <= 92; y += 1) downMap.set(`866,${y},-129`, 'ladder');
+    let dnPos = { x: 866.5, y: 93, z: -128.5 };
+    const dnMoves = [];
+    const dnRes = await runner.start(
+      moveDirCode,
+      { direction: 'down', steps: 10 },
+      {
+        sense: {
+          vitals: async () => ({ position: { ...dnPos }, health: 20 }),
+          inspectBlock: mkInspect(downMap),
+        },
+        actions: {
+          moveNear: async (args) => {
+            dnMoves.push(args.position);
+            dnPos = { ...args.position };
+            return { ok: true, outcome: 'success' };
+          },
+        },
+      },
+      { timeoutMs: 4000 },
+    ).done;
+    assert.equal(dnRes.output?.ok, true, JSON.stringify(dnRes.output));
+    assert.ok(dnMoves.length >= 1 && dnMoves[0].z === -128.5 && dnMoves[0].y <= 83, `down 应探测邻格 (866,92..82,-129) 梯井并目标 y<=83，实际=${JSON.stringify(dnMoves)}`);
   }
 });
 

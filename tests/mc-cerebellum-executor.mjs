@@ -24,6 +24,8 @@ const {
   computeIceBrakeState,
 } = await importDist('cerebellum/executor/index.js');
 const { AStarPlanner } = await importDist('cerebellum/planner/index.js');
+const { normalizeStartBlockPos } = await importDist('cerebellum/planner/moves.js');
+const { VirtualWorldReader } = await importDist('cerebellum/planner/virtual-world.js');
 const { DigSafetyEvaluator, ProtectedZoneRegistry } = await importDist('cerebellum/safety/index.js');
 const { buildDefaultExecutorActions } = await importDist('primitives/movement.js');
 const { installScaffoldingPhysicsPatch } = await importDist('index.js');
@@ -3154,6 +3156,37 @@ await test('25. 真实 prismarine-physics 1.21.1 竹脚手架(scaffolding)：攀
     assert.equal(repTop.outcome, 'success', `偏心爬竹脚手架登顶失败: ${JSON.stringify(repTop)}`);
     assert.ok(offBot.entity.position.y >= 77.95 && Math.floor(offBot.entity.position.x) === 10 && Math.floor(offBot.entity.position.z) === 10);
   }
+});
+
+// -------------------------------------------------------------------------
+// 26. 1x1 四面封墙梯子竖井：站在梯子顶沿 0.1875 碰撞凸起处 (0.5, 75.0, 0.3) 不得吸偏邻格且须主动偏离顶沿顺利下滑到底
+// -------------------------------------------------------------------------
+await test('26. 1x1 梯子竖井顶沿防卡死：normalizeStartBlockPos 保留梯顶格且执行器挪出 0.1875 凸沿顺利下滑到底', async () => {
+  const planner = new AStarPlanner();
+  const executor = new MovementExecutor({ sliceMs: 25, graceTicks: 60 });
+  const shaftBot = createPhysicsBot({
+    position: { x: 0.5, y: 75.0, z: 0.3 },
+    yaw: 0,
+    blockResolver: (x, y, z) => {
+      if (y <= 70) return makeBlock121('stone', { x, y, z });
+      if (x === 0 && z === 0 && y >= 71 && y <= 74) {
+        return makeBlock121('ladder', { x, y, z }, { facing: 'south', waterlogged: false });
+      }
+      if (y >= 71 && y <= 75 && Math.abs(x) + Math.abs(z) === 1) {
+        return makeBlock121('stone', { x, y, z });
+      }
+      return makeBlock121('air', { x, y, z });
+    },
+  });
+  const startNode = normalizeStartBlockPos(new VirtualWorldReader(shaftBot), shaftBot.entity.position);
+  assert.deepEqual(startNode, { x: 0, y: 75, z: 0 }, `站在梯顶 0.1875 凸沿上不应被吸偏到邻格，实际=${JSON.stringify(startNode)}`);
+
+  const goalBottom = { kind: 'exact', x: 0.5, y: 71, z: 0.5 };
+  const planDown = planner.plan(shaftBot, shaftBot.entity.position, goalBottom, { allowDig: false, allowPlace: false });
+  assert.equal(planDown.status, 'success', `1x1 梯顶下降规划失败: ${planDown.failureReason ?? ''}`);
+  const repDown = await executor.execute(shaftBot, planDown, goalBottom, defaultActions(), { maxReplans: 0, timeoutMs: 10000 });
+  assert.equal(repDown.outcome, 'success', `站在梯子顶沿时应主动挪离 0.1875 凸沿并顺利下滑到底: ${JSON.stringify(repDown)}`);
+  assert.ok(shaftBot.entity.position.y <= 71.2, `终态 y 应降到井底 <=71.2，实际=${shaftBot.entity.position.y}`);
 });
 
 console.log(`\n汇总：${totalChecks} 项，失败 ${failedChecks} 项`);

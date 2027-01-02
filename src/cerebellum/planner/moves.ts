@@ -288,7 +288,8 @@ export function normalizeStartBlockPos(
     centerFeet.semantics.isSwimmableWater ||
     centerFeet.semantics.isClimbable ||
     (centerBelow.block !== null &&
-      (isDryStandableFloor(centerBelow.semantics) ||
+      (centerBelow.semantics.isClimbable ||
+        isDryStandableFloor(centerBelow.semantics) ||
         isTallStandableSurface(centerBelow.semantics) ||
         isNonDryStandableFloor(centerBelow.semantics)));
   if (centerSupported) {
@@ -1250,6 +1251,54 @@ export class MoveGenerator {
     // 干燥地面节点：必须具有可靠可站支撑面或处于可攀爬状态
     const onLadder = feet.semantics.isClimbable;
     if (!onLadder && !isDryStandableFloor(below.semantics)) {
+      if (
+        below.semantics.isClimbable &&
+        isDryPassableCell(feet.semantics) &&
+        isDryPassableCell(head.semantics)
+      ) {
+        this.#tryClimbDown(
+          botView,
+          world,
+          node,
+          feet.semantics,
+          below.semantics,
+          dimension,
+          options,
+          edges,
+        );
+        if (isStartNode) {
+          for (const dir of CARDINAL_DIRS) {
+            this.#tryCardinalTraverseOrDoorOrBridge(
+              botView,
+              world,
+              node,
+              feet.block,
+              feet.semantics,
+              below.semantics,
+              dir,
+              goal,
+              dimension,
+              options,
+              edges,
+              onFenceGateBlocked,
+            );
+            this.#tryCardinalDescendOrFall(
+              botView,
+              world,
+              node,
+              feet.block,
+              feet.semantics,
+              dir,
+              goal,
+              dimension,
+              options,
+              edges,
+              onFenceGateBlocked,
+            );
+          }
+        }
+        return filterBlockedEdges(edges, options?.blockedEdges);
+      }
       const onTall = isTallStandableSurface(below.semantics);
       const onNonDryFloor = !onTall && isNonDryStandableFloor(below.semantics);
       if (!onTall && !onNonDryFloor) {

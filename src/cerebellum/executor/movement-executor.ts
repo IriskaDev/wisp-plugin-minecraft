@@ -1318,9 +1318,48 @@ function computeStepControls(input: {
       isScaffoldingBlockAt(bot, step.to, adapter) || isScaffoldingBlockAt(bot, step.from, adapter);
     if (!isScaffoldingDescent) {
       const fromCell = adapter.readAt(bot, step.from);
-      const ladderTargetPos =
-        fromCell.block !== null && fromCell.semantics.name === 'ladder' ? step.from : step.to;
+      const toCell = adapter.readAt(bot, step.to);
+      const fromIsLadder = fromCell.block !== null && fromCell.semantics.name === 'ladder';
+      const toIsLadder = toCell.block !== null && toCell.semantics.name === 'ladder';
+      const onLadderTopLip =
+        toIsLadder &&
+        pos.y >= step.from.y - 0.05 &&
+        (!fromIsLadder || onGround || Math.abs(vel.y) < 0.005);
+      const ladderTargetPos = onLadderTopLip
+        ? step.to
+        : fromIsLadder
+          ? step.from
+          : step.to;
       const safeXZ = resolveLadderSafeCenterXZ(bot, ladderTargetPos, adapter);
+      if (onLadderTopLip) {
+        const dx = safeXZ.x - pos.x;
+        const dz = safeXZ.z - pos.z;
+        const horizErr = Math.hypot(dx, dz);
+        const needLipClear = Math.abs(dx) > 0.08 || Math.abs(dz) > 0.08;
+        const curYaw = readEntityNumber(bot.entity, 'yaw');
+        if (needLipClear && curYaw !== undefined && horizErr <= 0.45) {
+          const mapped = projectWorldVectorToControls(dx, dz, curYaw, false, 0.2);
+          controls.forward = mapped.forward;
+          controls.back = mapped.back;
+          controls.left = mapped.left;
+          controls.right = mapped.right;
+          controls.jump = false;
+          controls.sneak = false;
+          controls.sprint = false;
+          return { controls, lookTarget: null };
+        }
+        controls.forward = needLipClear;
+        controls.back = false;
+        controls.left = false;
+        controls.right = false;
+        controls.jump = false;
+        controls.sneak = false;
+        controls.sprint = false;
+        return {
+          controls,
+          lookTarget: needLipClear ? { x: safeXZ.x, y: pos.y + 1.62, z: safeXZ.z } : null,
+        };
+      }
       const inShaftColumn =
         Math.abs(pos.x - (step.to.x + 0.5)) <= 0.38 &&
         Math.abs(pos.z - (step.to.z + 0.5)) <= 0.38;

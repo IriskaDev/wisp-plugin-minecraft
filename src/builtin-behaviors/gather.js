@@ -217,7 +217,28 @@ async function collectDrops(api, maxItems, maxDist = 7) {
   const S = api.sense;
   if (!fn(S, 'findEntity')) return 0;
   let picked = 0;
-  const seenK = new Set(), seenH = new Set(), skip = (e, k, sc) => (e.handle && seenH.has(e.handle)) || (k && seenK.has(k)) || inDeathZ(sc, e.position);
+  const seenK = new Set(), failH = new Set(), triedH = new Set();
+  const skip = (e, k, sc) => (e.handle && (failH.has(e.handle) || triedH.has(e.handle))) || (!e.handle && k && seenK.has(k)) || inDeathZ(sc, e.position);
+  const checkStillPresent = async (handle) => {
+    if (!handle) return { still: false, entity: null };
+    if (fn(S, 'observe')) {
+      try {
+        const post = await S.observe({ radius: maxDist, includeBlocks: false });
+        if (api.aborted) return { still: false, entity: null };
+        const ent = arr(post?.entities) ? post.entities.find((e) => e?.handle === handle) : null;
+        return { still: Boolean(ent), entity: ent || null };
+      } catch {}
+    }
+    if (fn(S, 'findEntity')) {
+      try {
+        const fe = await S.findEntity({ kind: 'item', maxDistance: maxDist });
+        if (api.aborted) return { still: false, entity: null };
+        if (fe?.found && fe.handle === handle) return { still: true, entity: fe };
+        return { still: false, entity: null };
+      } catch {}
+    }
+    return { still: false, entity: null };
+  };
   for (let i = 0; i < maxItems && !api.aborted; i += 1) {
     const sc = await getSocial(api, Math.max(16, maxDist)); if (api.aborted) break;
     const sp0 = (await getV(api))?.position ?? null; if (api.aborted) break;
@@ -237,11 +258,33 @@ async function collectDrops(api, maxItems, maxDist = 7) {
       if (list.length > 0) { drop = list[0].e; dK = list[0].k; } else if (d0Ok) { drop = d0; dK = posK(d0.position); }
     } else if (d0Ok) { drop = d0; dK = posK(d0.position); }
     if (!drop?.position) break;
-    if (drop.handle) seenH.add(drop.handle);
-    if (!ok(await moveTo(api, normDrop(drop.position), 0.8, 5000, true))) { if (api.aborted) break; if (dK) seenK.add(dK); continue; }
+    if (!ok(await moveTo(api, normDrop(drop.position), 0.5, 4000, false, false, { strict: true, verticalTolerance: 1.5 }))) {
+      if (api.aborted) break;
+      if (drop.handle) failH.add(drop.handle); else if (dK) seenK.add(dK);
+      continue;
+    }
     if (api.aborted) break;
-    if (!drop.handle && dK) seenK.add(dK);
-    await api.sleep(160); picked += 1;
+    await api.sleep(200);
+    if (api.aborted) break;
+    let check = await checkStillPresent(drop.handle);
+    if (api.aborted) break;
+    if (check.still) {
+      const retryPos = normDrop(check.entity?.position ?? drop.position);
+      await moveTo(api, retryPos, 0.35, 2500, false, false, { strict: true, verticalTolerance: 1.5 });
+      if (api.aborted) break;
+      await api.sleep(260);
+      if (api.aborted) break;
+      check = await checkStillPresent(drop.handle);
+      if (api.aborted) break;
+    }
+    if (check.still) {
+      if (drop.handle) failH.add(drop.handle);
+      else if (dK) seenK.add(dK);
+      continue;
+    }
+    if (drop.handle) triedH.add(drop.handle);
+    else if (dK) seenK.add(dK);
+    picked += 1;
   }
   return picked;
 }
@@ -567,7 +610,15 @@ async function harvestTree(api, tree, o) {
       }
     }
   }
-  if (!api.aborted && aD && got > 0) { await api.sleep(350); if (!api.aborted) st.p += await collectDrops(api, Math.min(16, Math.max(6, got)), 9); }
+  if (!api.aborted && aD && got > 0 && fn(api.sense, 'findEntity')) {
+    const treeH = fin(tree.maxY) && fin(tree.minY) ? tree.maxY - tree.minY : got;
+    await api.sleep(treeH >= 5 ? 550 : 480);
+    if (!api.aborted) st.p += await collectDrops(api, Math.min(20, Math.max(8, got + 2)), 10);
+    if (treeH >= 5 && !api.aborted) {
+      await api.sleep(350);
+      if (!api.aborted) st.p += await collectDrops(api, 6, 10);
+    }
+  }
   return { got, sr, ab: Boolean(api.aborted), fails };
 }
 
@@ -677,7 +728,7 @@ export async function run(api, params) {
           if (fails >= 5) exR = mv?.reason ?? 'unreachable'; else { await api.sleep(pollMs); continue; }
         } else {
           mvF = 0; const dr = await A.dig({ position: tgt.position, blockName: tgt.name, autoEquipTool: true }); if (api.aborted) return ab();
-          if (ok(dr)) { st.g += 1; fails = 0; dryPolls = 0; roam.hops = 0; st.sawMY = false; sawProt = false; await note(api, 'gather_block'); if (aD) { await api.sleep(200); if (!api.aborted) st.p += await collectDrops(api, 1, 6); } }
+          if (ok(dr)) { st.g += 1; fails = 0; dryPolls = 0; roam.hops = 0; st.sawMY = false; sawProt = false; await note(api, 'gather_block'); if (aD && fn(S, 'findEntity')) { await api.sleep(380); if (!api.aborted) st.p += await collectDrops(api, 3, 6); } }
           else {
             if (dr?.reason === 'recovering') { await api.sleep(Math.max(pollMs, 300)); continue; }
             const dR = dr?.reason ?? 'dig_failed'; if (PROT.has(dR) || FOOT.has(dR)) addP(tgt.position); else addF(tgt.position, dR); fails += 1;
