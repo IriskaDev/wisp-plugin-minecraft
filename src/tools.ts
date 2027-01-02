@@ -41,7 +41,7 @@ import type {
   VisionDepthOverlayMode,
 } from './vision/index.js';
 
-/** 标准 15 个 `mc_*` 工具名称清单（顺序稳定）。 */
+/** 标准 16 个 `mc_*` 工具名称清单（顺序稳定）。 */
 export const MC_TOOL_NAMES = [
   'mc_observe',
   'mc_say',
@@ -55,6 +55,7 @@ export const MC_TOOL_NAMES = [
   'mc_select_behavior',
   'mc_set_reflex_policy',
   'mc_blueprint',
+  'mc_protected_zone',
   'mc_tactic',
   'mc_inspect_blocks',
   'mc_inventory',
@@ -1523,6 +1524,91 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
     },
   });
 
+  const mcProtectedZone = defineTool<Json, Json>({
+    name: 'mc_protected_zone',
+    description:
+      '管理同世界共享、跨重启持久化的硬保护区（list | add | remove）。当主人叮嘱某台机器/设施/范围不许碰、不许放块或垫脚时（如刷铁机、无限岩浆机），立即用 add（默认 kind:"no_touch"）落入底层硬保护区，自动拦截所有伙伴的挖掘、放置（含火把与垫脚块）、寻路垫脚及蓝图覆盖。',
+    mode: 'write',
+    loops: ['main'],
+    parameters: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['list', 'add', 'remove'],
+          description: '操作：list | add | remove',
+        },
+        id: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: '保护区唯一标识（add/remove 必填，如 "iron_farm"）',
+        },
+        label: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 120,
+          description: '可选中文说明（如 "主人刷铁机（草径圈禁碰禁垫块）"）',
+        },
+        kind: {
+          type: 'string',
+          enum: ['no_touch', 'player_base', 'custom_build', 'shelter'],
+          description: '默认 "no_touch"（连火把、垫脚块、工作台一律禁放）',
+        },
+        min: {
+          type: 'object',
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            z: { type: 'number' },
+          },
+          required: ['x', 'y', 'z'],
+          additionalProperties: false,
+          description: '包围盒最小角坐标（与 max 成对使用）',
+        },
+        max: {
+          type: 'object',
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            z: { type: 'number' },
+          },
+          required: ['x', 'y', 'z'],
+          additionalProperties: false,
+          description: '包围盒最大角坐标（与 min 成对使用）',
+        },
+        center: {
+          type: 'object',
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            z: { type: 'number' },
+          },
+          required: ['x', 'y', 'z'],
+          additionalProperties: false,
+          description: '可选：未传 min/max 时用中心点 + radius',
+        },
+        radius: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 48,
+          description: '围绕 center 的水平保护半径（默认 8）',
+        },
+        yMin: { type: 'integer', description: '可选最小 Y（center 模式默认 center.y-8）' },
+        yMax: { type: 'integer', description: '可选最大 Y（center 模式默认 center.y+12）' },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+    async execute(args) {
+      const a = (args !== null && typeof args === 'object' && !Array.isArray(args)
+        ? args
+        : {}) as Record<string, Json>;
+      const res = await runtime.handleProtectedZoneTool(a);
+      return asJson(res);
+    },
+  });
+
   const mcTactic = defineTool<Json, Json>({
     name: 'mc_tactic',
     description:
@@ -1675,6 +1761,7 @@ export function createMcTools(runtime: CharacterRuntime): readonly ToolDefinitio
     mcSelectBehavior,
     mcSetReflexPolicy,
     mcBlueprint,
+    mcProtectedZone,
     mcTactic,
     mcInspectBlocks,
     mcInventory,

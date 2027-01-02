@@ -323,29 +323,31 @@ export function parseSystemAlertMessage(rawMsg: string): ParsedSystemAlert | nul
     };
   }
 
-  const enDeath =
-    /^([A-Za-z0-9_]{1,16})\s+(was slain|died|fell|drowned|burned|blew up|tried to swim|suffocated|starved|withered|hit the ground|went up in flames|walked into|was shot|was killed|was struck|was squished|froze to death|experienced kinetic energy|was impaled|was pummeled|was poked|was roasted|was obliterated|was stung)/i.exec(
-      clean,
-    );
-  if (enDeath?.[1]) {
-    return {
-      kind: 'player_death',
-      actorName: enDeath[1],
-      summary: `玩家死亡播报：${clean}`,
-      wakeMain: true,
-    };
-  }
-  const cnDeath =
-    /^([A-Za-z0-9_\u4e00-\u9fa5]{1,16})\s*(?:被.*杀死|被.*射杀|被.*炸死|摔死了|坠落而死|溺水身亡|淹死了|试图在熔岩中游泳|在火焰中死亡|被烧死了|饿死了|窒息而死|冻死了)/.exec(
-      clean,
-    );
-  if (cnDeath?.[1]) {
-    return {
-      kind: 'player_death',
-      actorName: cnDeath[1],
-      summary: `玩家死亡播报：${clean}`,
-      wakeMain: true,
-    };
+  const enDeathVerb =
+    'was slain|died|fell|drowned|burned|blew up|tried to swim|suffocated|starved|withered|hit the ground|went up in flames|walked into|was shot|was killed|was struck|was squished|froze to death|experienced kinetic energy|was impaled|was pummeled|was poked|was roasted|was obliterated|was stung|was fireballed|was blown up|was pricked|discovered the floor was lava|went off with a bang|was squashed|was doomed to fall';
+  const deathSubjectEn = '([A-Za-z0-9_\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af·\\-]{1,24})';
+  const deathSubjectCn = '([A-Za-z0-9_\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af·\\-]{1,24}?)';
+  if (!clean.startsWith('<') && !clean.startsWith('[')) {
+    const enDeath = new RegExp(`^${deathSubjectEn}\\s+(?:${enDeathVerb})\\b`, 'i').exec(clean);
+    if (enDeath?.[1]) {
+      return {
+        kind: 'player_death',
+        actorName: enDeath[1],
+        summary: `玩家死亡播报：${clean}`,
+        wakeMain: true,
+      };
+    }
+    const cnDeath = new RegExp(
+      `^${deathSubjectCn}\\s*(?:被.*(?:杀死|杀害|射杀|射死|炸死|击杀|刺穿|砸死|压扁|击毙|火球砸死|闪电击中|蛰死|打死)|摔死了|从高处摔了下来|坠落而死|落地过猛|溺水身亡|淹死了|试图在熔岩中游泳|试图在岩浆中游泳|在火焰中死亡|浴火焚身|被烧死了|饿死了|在墙里窒息而亡|窒息而死|冻死了|凋零而死|枯萎而死|死于.*|死了|去世了)`,
+    ).exec(clean);
+    if (cnDeath?.[1]) {
+      return {
+        kind: 'player_death',
+        actorName: cnDeath[1],
+        summary: `玩家死亡播报：${clean}`,
+        wakeMain: true,
+      };
+    }
   }
 
   return null;

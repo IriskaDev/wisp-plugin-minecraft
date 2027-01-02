@@ -578,13 +578,13 @@ const tempDir = await mkdtemp(join(tmpdir(), 'wisp-mc-m1b-'));
 
 try {
   // ---- 1. Schema、工具数、默认 idleSlot=null 与 mc_set_idle 挂载/卸载 ----
-  await test('1. Config Schema 与 15 个工具合法；默认停驻且 idleSlot 为 null，mc_set_idle 可挂载无害小动作', async () => {
+  await test('1. Config Schema 与 16 个工具合法；默认停驻且 idleSlot 为 null，mc_set_idle 可挂载无害小动作', async () => {
     const diskSchema = JSON.parse(await readFile(join(REPO_ROOT, 'dist', 'config-schema.json'), 'utf8'));
     assert.deepEqual(diskSchema, configSchema);
     assert.equal(configSchema.properties.defaultMode, undefined);
     assert.equal(configSchema.properties.autonomyRadiusBlocks.default, null);
     assert.equal(compileSchema(configSchema).ok, true);
-    assert.equal(MC_TOOL_NAMES.length, 15);
+    assert.equal(MC_TOOL_NAMES.length, 16);
     assert.ok(MC_TOOL_NAMES.includes('mc_set_idle'));
     assert.equal(MC_TOOL_NAMES.includes('mc_set_mode'), false);
     assert.ok(MC_TOOL_NAMES.includes('mc_select_behavior'));
@@ -592,6 +592,7 @@ try {
     assert.ok(MC_TOOL_NAMES.includes('mc_tactic'));
     assert.ok(MC_TOOL_NAMES.includes('mc_inspect_blocks'));
     assert.ok(MC_TOOL_NAMES.includes('mc_inventory'));
+    assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
     assert.equal(pluginName, 'wisp-plugin-minecraft');
     assert.ok(inject.includes('play'));
 

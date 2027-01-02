@@ -2845,10 +2845,11 @@ async function main() {
       assert.ok(facadeBody.includes('='), `台阶屋檐应渲染 =: ${facadeBody}`);
       assert.ok(facade.eaveClimbHint && facade.eaveClimbHint.includes('Y='), `应给出屋檐攀登高度提示: ${facade.eaveClimbHint}`);
 
-      // 21b. 工具清单 15 个与 mc_inspect_blocks / mc_inventory Schema compileSchema + validateValue
-      assert.equal(MC_TOOL_NAMES.length, 15);
+      // 21b. 工具清单 16 个与 mc_inspect_blocks / mc_inventory Schema compileSchema + validateValue
+      assert.equal(MC_TOOL_NAMES.length, 16);
       assert.ok(MC_TOOL_NAMES.includes('mc_inspect_blocks'));
       assert.ok(MC_TOOL_NAMES.includes('mc_inventory'));
+      assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
       const fakeRt = {
         observe: async () => ({}),
         say: async () => ({}),
@@ -3013,6 +3014,27 @@ async function main() {
       const sysDeath = parseSystemAlertMessage('Steve tried to swim in lava');
       assert.equal(sysDeath?.kind, 'player_death');
       assert.equal(sysDeath?.actorName, 'Steve');
+
+      const petEnSlain = parseSystemAlertMessage('紫苏 was slain by Pillager');
+      assert.equal(petEnSlain?.kind, 'player_death');
+      assert.equal(petEnSlain?.actorName, '紫苏');
+      const petEnDrown = parseSystemAlertMessage('紫苏 drowned');
+      assert.equal(petEnDrown?.kind, 'player_death');
+      assert.equal(petEnDrown?.actorName, '紫苏');
+      const petEnFall = parseSystemAlertMessage('白芷 fell from a high place');
+      assert.equal(petEnFall?.kind, 'player_death');
+      assert.equal(petEnFall?.actorName, '白芷');
+      const petCnShot = parseSystemAlertMessage('紫苏被掠夺者射死了');
+      assert.equal(petCnShot?.kind, 'player_death');
+      assert.equal(petCnShot?.actorName, '紫苏');
+      const petCnDrown = parseSystemAlertMessage('紫苏淹死了');
+      assert.equal(petCnDrown?.kind, 'player_death');
+      assert.equal(petCnDrown?.actorName, '紫苏');
+      const petCnFall = parseSystemAlertMessage('白芷从高处摔了下来');
+      assert.equal(petCnFall?.kind, 'player_death');
+      assert.equal(petCnFall?.actorName, '白芷');
+      assert.equal(parseSystemAlertMessage('<Jiminai> 紫苏 died'), null, '普通聊天不应误判死亡播报');
+      assert.equal(parseSystemAlertMessage('[Server] 紫苏 drowned'), null, '方括号播报不应误判');
 
       const buf = new RecentDynamicEventsBuffer();
       assert.equal(buf.push({ key: 'k1', category: 'weather', summary: '开始下雨了', nowMs: 1000, throttleMs: 5000 }), true);

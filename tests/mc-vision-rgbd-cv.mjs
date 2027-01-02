@@ -317,8 +317,9 @@ await test('3. Pluggable CompanionCameraFrameSource receives HTTP RGB-D frames a
 // ---------------------------------------------------------------------------
 // 4. MC_VISION_TOOL_NAMES Contract, Baseline Preservation & attachImages Wiring
 // ---------------------------------------------------------------------------
-await test('4. MC_TOOL_NAMES stays 15, MC_VISION_TOOL_NAMES wires attachImages on demand', async () => {
-  assert.equal(MC_TOOL_NAMES.length, 15, 'Baseline 15 MC tools must stay untouched');
+await test('4. MC_TOOL_NAMES stays 16, MC_VISION_TOOL_NAMES wires attachImages on demand', async () => {
+  assert.equal(MC_TOOL_NAMES.length, 16, 'Baseline 16 MC tools must stay untouched');
+  assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
   assert.deepEqual([...MC_VISION_TOOL_NAMES], [
     'mc_vision_look',
     'mc_vision_cv',

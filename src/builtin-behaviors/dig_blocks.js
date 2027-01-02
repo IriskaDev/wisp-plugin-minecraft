@@ -800,9 +800,11 @@ export async function run(api, params) {
       }
     }
     let moveBlocked = false;
+    let reachedSurface = false;
     const slope = isTunnel ? 0 : (isDown ? -1 : 1);
     for (let i = 1; i <= stepCount; i += 1) {
       if (api.aborted) return abSt();
+      const dugBeforeStep = dug;
       const vn = await readV(api);
       if ((isDown || isTunnel) && isWaterHaz(vn)) { lRsn = 'water_hazard'; lDetail = ''; break; }
       const [sx, sz, stepY] = [fx + dx * i, fz + dz * i, fy + slope * i];
@@ -862,6 +864,29 @@ export async function run(api, params) {
             sup1?.found === true &&
             (sup1?.boundingBox === 'empty' || isPassableStepSupport(sup1?.name));
           if (needSup1) {
+            const stepDug = dug - dugBeforeStep;
+            if (stepDug === 0) {
+              // 若本级一格未挖且前脚正上方已透天（0..5 格均已加载且可通过、0..10 格无实心顶盖），说明已凿穿地表，停止继续往半空垫楼梯。
+              const prevX = sx - dx;
+              const prevZ = sz - dz;
+              let loadedAirPrefix = 0;
+              let hitSolidRoof = false;
+              for (let k = 0; k <= 10; k += 1) {
+                const skyBlk = await S.inspectBlock({ position: { x: prevX, y: stepY + k, z: prevZ } });
+                if (api.aborted) return abSt();
+                if (skyBlk?.found !== true) break;
+                const passable = skyBlk.boundingBox === 'empty' || isPassableStepSupport(skyBlk.name);
+                if (!passable) {
+                  hitSolidRoof = true;
+                  break;
+                }
+                if (k === loadedAirPrefix) loadedAirPrefix += 1;
+              }
+              if (!hitSolidRoof && loadedAirPrefix >= 6) {
+                reachedSurface = true;
+                break;
+              }
+            }
             const filler = await pickStairStepFiller(S);
             if (api.aborted) return abSt();
             if (filler !== null) {
@@ -871,11 +896,23 @@ export async function run(api, params) {
                 sup2?.found === true &&
                 (sup2?.boundingBox === 'empty' || isPassableStepSupport(sup2?.name))
               ) {
-                await A.place({ itemName: filler, position: { x: sx, y: stepY - 2, z: sz } });
+                const p2 = await A.place({ itemName: filler, position: { x: sx, y: stepY - 2, z: sz } });
                 if (api.aborted) return abSt();
+                if (p2 && p2.ok === false && p2.reason === 'protected_zone') {
+                  lRsn = 'protected_zone';
+                  lDetail = typeof p2.detail === 'string' ? p2.detail : '';
+                  moveBlocked = true;
+                  break;
+                }
               }
-              await A.place({ itemName: filler, position: { x: sx, y: stepY - 1, z: sz } });
+              const p1 = await A.place({ itemName: filler, position: { x: sx, y: stepY - 1, z: sz } });
               if (api.aborted) return abSt();
+              if (p1 && p1.ok === false && p1.reason === 'protected_zone') {
+                lRsn = 'protected_zone';
+                lDetail = typeof p1.detail === 'string' ? p1.detail : '';
+                moveBlocked = true;
+                break;
+              }
             }
           }
         } catch {
@@ -909,7 +946,9 @@ export async function run(api, params) {
     const stepProg = curProg();
     const sOk = isTunnel
       ? (!moveBlocked && lRsn === '' && fails.length === 0 && (stepProg > 0 || dug > 0 || clr > 0))
-      : ((!moveBlocked && fails.length === 0 && (stepProg > 0 || dug > 0 || clr > 0)) || (stepProg >= 1 && dug > 0));
+      : lRsn === 'protected_zone'
+        ? false
+        : ((reachedSurface && (stepProg > 0 || dug > 0 || clr > 0)) || (!moveBlocked && fails.length === 0 && (stepProg > 0 || dug > 0 || clr > 0)) || (stepProg >= 1 && dug > 0));
     const resolvedExposedOres =
       exposedOres.length > 0
         ? exposedOres
@@ -917,7 +956,7 @@ export async function run(api, params) {
     return {
       ok: sOk, outcome: sOk ? 'success' : 'failure', status: exposedOres.length > 0 ? 'ore_exposed' : sOk ? 'dug' : (dug > 0 || stepProg > 0) ? 'partial' : 'dig_failed',
       ...(resolvedExposedOres.length > 0 ? { exposedOres: resolvedExposedOres } : {}),
-      ...(sOk && dug === 0 && fails.length === 0 && exposedOres.length === 0 ? { reason: isTunnel ? 'tunnel_already_clear' : 'stairs_already_clear' } : {}),
+      ...(reachedSurface ? { reason: 'reached_surface' } : (sOk && dug === 0 && fails.length === 0 && exposedOres.length === 0 ? { reason: isTunnel ? 'tunnel_already_clear' : 'stairs_already_clear' } : {})),
       ...(!sOk ? { reason: lRsn || (isTunnel ? 'tunnel_blocked' : isDown ? 'stairs_down_blocked' : 'stairs_blocked'), ...(lDetail !== '' ? { detail: lDetail } : {}) } : {}),
       dugCount: dug, alreadyClearCount: clr, [progKey]: stepProg, ...((isDown || isTunnel) ? { torchesPlaced: trch } : {}), totalRequested: tReq, dropsPicked: drps, ...remDrops, failedPositions: fails,
     };

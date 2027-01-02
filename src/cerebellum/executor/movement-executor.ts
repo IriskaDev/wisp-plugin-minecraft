@@ -1075,10 +1075,10 @@ function isSelfClearOfFenceGateCoreXZ(pos: Vec3Like, gatePos: BlockPos): boolean
   return clearX || clearZ;
 }
 
-function hasOtherPlayerNearGate(
+function shouldHoldGateOpenForOtherPlayer(
   bot: McBotLike,
   gatePos: BlockPos,
-  maxHorizDist: number,
+  openedFromPos: Vec3Like,
 ): boolean {
   const rawEntities = Reflect.get(bot as object, 'entities');
   if (rawEntities === null || rawEntities === undefined || typeof rawEntities !== 'object') {
@@ -1098,6 +1098,8 @@ function hasOtherPlayerNearGate(
 
   const gateCenterX = gatePos.x + 0.5;
   const gateCenterZ = gatePos.z + 0.5;
+  const originDx = openedFromPos.x - gateCenterX;
+  const originDz = openedFromPos.z - gateCenterZ;
   for (const rawEnt of Object.values(rawEntities as Record<string, unknown>)) {
     if (rawEnt === null || rawEnt === undefined || typeof rawEnt !== 'object') continue;
     if (bot.entity !== null && rawEnt === bot.entity) continue;
@@ -1126,10 +1128,14 @@ function hasOtherPlayerNearGate(
     ) {
       continue;
     }
-    if (
-      Math.abs(py - gatePos.y) <= 2.2 &&
-      Math.hypot(px - gateCenterX, pz - gateCenterZ) <= maxHorizDist
-    ) {
+    if (Math.abs(py - gatePos.y) > 1.8) continue;
+    const hDist = Math.hypot(px - gateCenterX, pz - gateCenterZ);
+    // 1. 他人正跨在门口核心区域
+    if (hDist <= 0.9) {
+      return true;
+    }
+    // 2. 他人仍在出发侧或紧贴门框侧边且距门口较近（即将穿过或刚在门边停留）；已走到目标侧且离开门框核心的人不拦关门
+    if (hDist <= 2.0 && (px - gateCenterX) * originDx + (pz - gateCenterZ) * originDz >= -0.05) {
       return true;
     }
   }
@@ -1830,6 +1836,34 @@ export class MovementExecutor implements MovementExecutorLike {
       });
     };
 
+    const observeNearbySelfOpenedGates = (center: BlockPos, fromPos: Vec3Like): void => {
+      if (typeof bot.blockAt !== 'function' || typeof actions.isSelfOpenedGate !== 'function') return;
+      const bx = Math.floor(center.x);
+      const by = Math.floor(center.y);
+      const bz = Math.floor(center.z);
+      const offsets: readonly (readonly [number, number])[] = [
+        [0, 0],
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+      for (const [ox, oz] of offsets) {
+        for (const oy of [-1, 0, 1] as const) {
+          const cell: BlockPos = { x: bx + ox, y: by + oy, z: bz + oz };
+          if (actions.isSelfOpenedGate(cell) !== true) continue;
+          const read = this.#adapter.readAt(bot, cell);
+          if (
+            read.block !== null &&
+            isFenceGateBlockName(read.semantics.name) &&
+            read.semantics.doorOpen === true
+          ) {
+            trackFenceGateForClose(cell, true, fromPos, ox === 0 && oz === 0);
+          }
+        }
+      }
+    };
+
     const observeTraversedFenceGate = (step: PlannedMove): void => {
       if (typeof bot.blockAt !== 'function') return;
       const fromCenter: Vec3Like = {
@@ -1848,7 +1882,15 @@ export class MovementExecutor implements MovementExecutorLike {
           trackFenceGateForClose(cell, selfOpened, fromCenter, true);
         }
       }
+      observeNearbySelfOpenedGates(step.from, fromCenter);
     };
+
+    if (prevPos !== null) {
+      observeNearbySelfOpenedGates(
+        { x: Math.floor(prevPos.x), y: Math.floor(prevPos.y), z: Math.floor(prevPos.z) },
+        prevPos,
+      );
+    }
 
     const flushPendingGateCloses = async (opts: {
       readonly isFinalFlush: boolean;
@@ -1894,20 +1936,26 @@ export class MovementExecutor implements MovementExecutorLike {
           continue;
         }
 
-        pendingGateCloses.splice(i, 1);
         const liveRead = this.#adapter.readAt(bot, entry.pos);
         if (
           liveRead.block === null ||
           !isFenceGateBlockName(liveRead.semantics.name) ||
           liveRead.semantics.doorOpen !== true
         ) {
+          pendingGateCloses.splice(i, 1);
           continue;
         }
 
-        const playerKeepOpenRadius = entry.openedBySelf ? 0.75 : 2.5;
-        if (hasOtherPlayerNearGate(bot, entry.pos, playerKeepOpenRadius)) {
+        if (shouldHoldGateOpenForOtherPlayer(bot, entry.pos, entry.openedFromPos)) {
+          if (opts.isFinalFlush) {
+            pendingGateCloses.splice(i, 1);
+          } else {
+            i += 1;
+          }
           continue;
         }
+
+        pendingGateCloses.splice(i, 1);
 
         if (!clearedControls) {
           clearAllControls(bot);

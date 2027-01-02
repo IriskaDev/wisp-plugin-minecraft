@@ -2401,6 +2401,95 @@ await test('19. 真实物理 ⑫：穿过关闭/已开栅栏门后自动关闭�
   assert.equal(rC.outcome, 'success');
   assert.equal(sC.doorCalls.length, 0, '其他玩家在门边 2.5 格内时应跳过自动关门，避免夹人');
   assert.equal(sC.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, true);
+
+  // 19d: 同伴结伴出门：前一个伙伴已走出目标侧（x=3.9, 距门心 1.4m），后者穿出后应顺手关门；若后者仍在出发侧（x=1.5）则先保持开启
+  const sDWait = makeGateScenario({
+    initialOpen: true,
+    otherPlayers: {
+      pTrail: { id: 100, type: 'player', username: 'DeepSeekChan', position: new Vec3(1.5, 65, 0.5) },
+    },
+  });
+  const rDWait = await executor.execute(
+    sDWait.bot,
+    { status: 'success', totalCost: 16, nodesVisited: 4, elapsedMs: 1, moves: sDWait.moves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    sDWait.actions,
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rDWait.outcome, 'success');
+  assert.equal(sDWait.doorCalls.length, 0, '同伴仍在出发侧等待穿过时应保持栅栏门开启');
+  assert.equal(sDWait.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, true);
+
+  const sDClose = makeGateScenario({
+    initialOpen: true,
+    otherPlayers: {
+      pAhead: { id: 101, type: 'player', username: 'Jiminai', position: new Vec3(3.9, 65, 0.5) },
+    },
+  });
+  const rDClose = await executor.execute(
+    sDClose.bot,
+    { status: 'success', totalCost: 16, nodesVisited: 4, elapsedMs: 1, moves: sDClose.moves },
+    { kind: 'exact', x: 3.5, y: 65, z: 0.5 },
+    sDClose.actions,
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rDClose.outcome, 'success');
+  assert.equal(sDClose.doorCalls.length, 1, '前方同伴已离开门框来到目标侧时，最后穿过的同伴应顺手关门');
+  assert.equal(sDClose.doorCalls[0].desiredOpen, false);
+  assert.equal(sDClose.bot.blockAt({ x: 2, y: 65, z: 0 }).getProperties().open, false);
+
+  // 19e: 起步邻格有自身此前用 interact_block 打开的栅栏门 -> 走开时应自动关回
+  const sE = makeGateScenario({ initialOpen: true });
+  const adjMoves = [
+    makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 0 }, to: { x: 0, y: 65, z: 1 } }),
+    makeMove({ kind: 'traverse', from: { x: 0, y: 65, z: 1 }, to: { x: 0, y: 65, z: 2 }, allowOvershoot: false }),
+  ];
+  const rE = await executor.execute(
+    sE.bot,
+    { status: 'success', totalCost: 10, nodesVisited: 3, elapsedMs: 1, moves: adjMoves },
+    { kind: 'exact', x: 0.5, y: 65, z: 2.5 },
+    {
+      ...sE.actions,
+      isSelfOpenedGate: (p) => p.x === 2 && p.y === 65 && p.z === 0,
+    },
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  // (2,65,0) 距 (0,65,0) 为 2 格不属正交邻格；改用起点正邻格 (1,65,0) 测一次
+  assert.equal(rE.outcome, 'success');
+  const sEAdj = makeGateScenario({
+    initialOpen: false,
+    otherPlayers: {},
+  });
+  const adjBot = createPhysicsBot({
+    position: { x: 1.5, y: 65, z: 0.5 },
+    yaw: Math.PI,
+    blockResolver: (x, y, z) => {
+      if (y <= 64) return makeBlock121('grass_block', { x, y, z });
+      if (x === 2 && y === 65 && z === 0) return makeBlock121('oak_fence_gate', { x, y, z }, { facing: 'east', open: true });
+      return makeBlock121('air', { x, y, z });
+    },
+  });
+  const adjCalls = [];
+  const rEAdj = await executor.execute(
+    adjBot,
+    { status: 'success', totalCost: 10, nodesVisited: 3, elapsedMs: 1, moves: [
+      makeMove({ kind: 'traverse', from: { x: 1, y: 65, z: 0 }, to: { x: 0, y: 65, z: 0 }, allowOvershoot: false }),
+    ] },
+    { kind: 'exact', x: 0.5, y: 65, z: 0.5 },
+    {
+      ...sEAdj.actions,
+      openDoor: async (pos, opts) => {
+        adjCalls.push({ pos, desiredOpen: opts?.desiredOpen ?? true });
+        adjBot.setBlock(pos, 'oak_fence_gate', { facing: 'east', open: opts?.desiredOpen ?? true });
+        return { ok: true };
+      },
+      isSelfOpenedGate: (p) => p.x === 2 && p.y === 65 && p.z === 0,
+    },
+    { maxReplans: 0, timeoutMs: 6000 },
+  );
+  assert.equal(rEAdj.outcome, 'success');
+  assert.equal(adjCalls.length, 1, '起步邻格自身打开的栅栏门离开时应自动关闭');
+  assert.equal(adjCalls[0].desiredOpen, false);
 });
 
 await test('20. checkTargetShiftReplan 在行进中途无急刹切换新路径，无多余 clearControlStates', async () => {

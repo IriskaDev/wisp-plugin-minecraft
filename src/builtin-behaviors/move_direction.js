@@ -30,6 +30,11 @@ export const meta = {
       default: false,
       description: '可选：是否允许在遇阻时挖开障碍方块（默认 false，常规移动不顺手挖方块；仅确需破障开路时显式传 true）',
     },
+    allowPlace: {
+      type: 'boolean',
+      default: false,
+      description: '可选：是否允许在遇断层/沟壑时使用廉价方块搭桥或垫脚通行（默认 false，常规移动不随手垫方块；仅确需搭桥/垫脚通行时显式传 true）',
+    },
   },
 };
 
@@ -375,7 +380,7 @@ export async function run(api, params) {
       (mv?.reason === 'no_path' || mv?.reason === 'path_timeout' || mv?.reason === 'timeout' || mv?.outcome === 'timeout');
     if (retryableBlock && (!vNow?.position || hopMoved < minProgress)) {
       const floatingWater = vNow?.inWater === true && vNow?.onGround !== true;
-      const useAssistedPlace = (explicitAllowPlace === true || !floatingWater) && explicitAllowPlace !== false;
+      const useAssistedPlace = explicitAllowPlace === true;
       const assistedArgs = {
         ...baseMoveArgs,
         verticalTolerance: 4,

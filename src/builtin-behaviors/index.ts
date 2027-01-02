@@ -529,7 +529,7 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
       },
       allowPlace: {
         type: 'boolean',
-        description: '是否允许在遇断层/沟壑时使用廉价方块搭桥或垫脚通行（兼容 allowPillar）',
+        description: '是否允许在遇断层/沟壑时使用廉价方块搭桥或垫脚通行（默认 false，常规寻路不随手垫方块；仅确需搭桥/垫脚通行时显式传 true，兼容 allowPillar）',
       },
       allowParkour: {
         type: 'boolean',
@@ -1240,6 +1240,11 @@ export const BUILTIN_BEHAVIOR_METAS: Readonly<Record<BuiltinBehaviorName, Behavi
         type: 'boolean',
         default: false,
         description: '可选：是否允许在遇阻时挖开障碍方块（默认 false，常规移动不顺手挖方块；仅确需破障开路时显式传 true）',
+      },
+      allowPlace: {
+        type: 'boolean',
+        default: false,
+        description: '可选：是否允许在遇断层/沟壑时使用廉价方块搭桥或垫脚通行（默认 false，常规移动不随手垫方块；仅确需搭桥/垫脚通行时显式传 true）',
       },
     },
   },

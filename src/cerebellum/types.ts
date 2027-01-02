@@ -155,7 +155,7 @@ export interface DigSafetyContext {
   readonly ignoreDanger?: boolean;
 }
 
-export type ProtectedZoneKind = 'shelter' | 'player_base' | 'custom_build';
+export type ProtectedZoneKind = 'shelter' | 'player_base' | 'custom_build' | 'no_touch';
 
 export interface ProtectedZone {
   readonly id: string;

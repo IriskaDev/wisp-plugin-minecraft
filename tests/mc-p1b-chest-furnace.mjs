@@ -3331,10 +3331,11 @@ export async function run(api) {
     assert.equal(BUILTIN_MODE_NAMES.length, 0);
     assert.ok(BUILTIN_TASK_NAMES.length >= 15);
     assert.ok(BUILTIN_BEHAVIOR_NAMES.length >= 23);
-    assert.equal(MC_TOOL_NAMES.length, 15);
+    assert.equal(MC_TOOL_NAMES.length, 16);
     assert.ok(MC_TOOL_NAMES.includes('mc_tactic'));
     assert.ok(MC_TOOL_NAMES.includes('mc_inspect_blocks'));
     assert.ok(MC_TOOL_NAMES.includes('mc_inventory'));
+    assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
 
     const validator = new StaticValidator();
     const loaded = loadBuiltinBehaviors();

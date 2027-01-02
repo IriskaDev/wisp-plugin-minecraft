@@ -10,6 +10,9 @@
  */
 
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const DIST_DIR = new URL('../dist/', import.meta.url);
 
@@ -26,6 +29,7 @@ const {
   createFallbackBlockSemanticsAdapter,
 } = await importDist('cerebellum/safety/index.js');
 const { scanNaturalTreeCluster } = await importDist('cerebellum/safety/building-protection.js');
+const { ProtectedZoneStore } = await importDist('runtime/protected-zone-store.js');
 
 const results = [];
 
@@ -1144,6 +1148,42 @@ await test('批 2B：收窄 functional_anchor 物理依附、剔除自然方块�
     { position: { x: -12, y: 65, z: 12 } },
   );
   assert.equal(mangroveRes.found, true, '涉水红树下方隔水至 mud 应识别为自然树');
+});
+
+await test('ProtectedZoneStore 持久化重载与 no_touch 保护区注册移除', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-pz-'));
+  try {
+    const store1 = new ProtectedZoneStore({ dataDir: dir, now: () => 1700000000000 });
+    await store1.upsertZone('84038f000c:overworld', {
+      id: 'iron_farm',
+      kind: 'no_touch',
+      label: '刷铁机',
+      min: { x: 882, y: 80, z: -31 },
+      max: { x: 861, y: 58, z: -53 },
+      createdBy: 'Jiminai',
+    });
+
+    // 重新实例化模拟重启加载
+    const store2 = new ProtectedZoneStore({ dataDir: dir });
+    const list = store2.listZones('84038f000c:overworld');
+    assert.equal(list.length, 1);
+    assert.equal(list[0].kind, 'no_touch');
+    assert.deepEqual(list[0].min, { x: 861, y: 58, z: -53 });
+    assert.deepEqual(list[0].max, { x: 882, y: 80, z: -31 });
+
+    // 注册到 ProtectedZoneRegistry 后必须拦截挖块
+    const reg = new ProtectedZoneRegistry();
+    reg.registerZone(list[0]);
+    assert.equal(reg.findZoneContaining({ x: 879, y: 70, z: -50 })?.kind, 'no_touch');
+    assert.equal(reg.isProtected({ x: 850, y: 70, z: -50 }), false);
+
+    // 移除后持久化同步
+    assert.equal(await store2.removeZone('84038f000c:overworld', 'iron_farm'), true);
+    const store3 = new ProtectedZoneStore({ dataDir: dir });
+    assert.equal(store3.listZones('84038f000c:overworld').length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

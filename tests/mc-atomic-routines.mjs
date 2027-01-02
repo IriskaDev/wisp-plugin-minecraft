@@ -924,7 +924,7 @@ await test('9. place_blocks 防活埋(would_entomb_self)/悬空门(door_requires
 await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚底自掘深坑', async () => {
   const runner = new WorkerScriptRunner();
 
-  // 10a. move_direction 默认不隐式开启 allowDig；显式传 allowDig:true 时依次尝试步行->allowPlace->allowPlace+allowDig
+  // 10a. move_direction 默认不隐式开启 allowDig 或 allowPlace；显式传 allowDig:true 时按需开启 allowDig
   {
     const posDefault = { x: 0.5, y: 64, z: 0.5 };
     const defaultCalls = [];
@@ -946,8 +946,9 @@ await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚�
       },
       { timeoutMs: 4000 },
     ).done;
-    assert.ok(defaultCalls.length >= 2, `默认应至少尝试步行->allowPlace，实际 calls=${JSON.stringify(defaultCalls)}`);
+    assert.ok(defaultCalls.length >= 2, `默认应至少尝试步行及放宽垂差重试，实际 calls=${JSON.stringify(defaultCalls)}`);
     assert.equal(defaultCalls.some((c) => c.allowDig === true), false, `默认未传 allowDig 时严禁隐式开启 allowDig: ${JSON.stringify(defaultCalls)}`);
+    assert.equal(defaultCalls.some((c) => c.allowPlace === true), false, `默认未传 allowPlace 时严禁隐式开启 allowPlace: ${JSON.stringify(defaultCalls)}`);
   }
 
   let pos = { x: 0.5, y: 64, z: 0.5 };
@@ -963,7 +964,7 @@ await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚�
       actions: {
         moveNear: async (args) => {
           moveCalls.push({ allowPlace: args.allowPlace, allowDig: args.allowDig, verticalTolerance: args.verticalTolerance });
-          if (args.allowPlace === true && args.allowDig === true) {
+          if (args.verticalTolerance === 4 && args.allowDig === true) {
             pos = { x: 8.5, y: 68, z: 0.5 };
             return { ok: true, outcome: 'success' };
           }
@@ -977,7 +978,7 @@ await test('10. move_direction 小脑搭块/挖台阶降级 + dig_blocks 防脚�
   assert.equal(moveClimbRes.output.ok, true);
   assert.ok(moveCalls.length >= 2, `显式 allowDig:true 时应尝试 allowDig 脱困，实际 calls=${JSON.stringify(moveCalls)}`);
   assert.equal(moveCalls[0].allowDig, true);
-  assert.equal(moveCalls[1].allowPlace, true);
+  assert.equal(moveCalls[1].allowPlace, undefined, '未显式传 allowPlace 时不得在重试中隐式垫方块');
   assert.equal(moveCalls[1].allowDig, true);
 
   // 10b. dig_blocks 按 blockName 挖掘时优先传 minDy:0 找侧壁，绝不直接挖脚正下方
@@ -1990,10 +1991,11 @@ await test('16. place_utility 移除默认覆盖尊重 type/kind/item', async ()
 // 17. Runtime Action Queue (多步无停顿连续执行/追加/失败停) + WatchEvents 实时与 Tick 中断拉起
 // -------------------------------------------------------------------------
 await test('17. CharacterRuntime 行动队列连续执行 + append + stopOnFailure + 关注事件中断拉起 + 工具契约', async () => {
-  assert.equal(MC_TOOL_NAMES.length, 15, 'MC_TOOL_NAMES 数量必须为 15 个');
+  assert.equal(MC_TOOL_NAMES.length, 16, 'MC_TOOL_NAMES 数量必须为 16 个');
   assert.equal(MC_TOOL_NAMES.includes('mc_tactic'), true, 'MC_TOOL_NAMES 必须包含 mc_tactic');
   assert.equal(MC_TOOL_NAMES.includes('mc_inspect_blocks'), true, 'MC_TOOL_NAMES 必须包含 mc_inspect_blocks');
   assert.equal(MC_TOOL_NAMES.includes('mc_inventory'), true, 'MC_TOOL_NAMES 必须包含 mc_inventory');
+  assert.equal(MC_TOOL_NAMES.includes('mc_protected_zone'), true, 'MC_TOOL_NAMES 必须包含 mc_protected_zone');
   assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 42, 'BUILTIN_BEHAVIOR_NAMES 数量必须为 42 个');
 
   const dir = await mkdtemp(join(tmpdir(), 'wisp-mc32-queue-'));
@@ -2053,7 +2055,7 @@ await test('17. CharacterRuntime 行动队列连续执行 + append + stopOnFailu
     );
 
     const tools = createMcTools(rt);
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 16);
     const runTool = tools.find((t) => t.name === 'mc_run_behavior');
     assert.ok(runTool);
 
@@ -4386,10 +4388,11 @@ await test('28. fight_hostile 远程突进、20s 远程压制警告、小脑 wra
     assert.equal(resetRes.ok, true);
     await assert.rejects(access(join(dir, 'entities', 'ent-store28', 'mc-behaviors', 'look_around.patch.json')), /ENOENT/);
 
-    // 28d. MC_TOOL_NAMES 为 15 个 main 工具（含 mc_tactic / mc_inspect_blocks / mc_inventory）；MC_REFLECTION_TOOL_NAMES 为 3 个 mc_tactic_* 工具且通过 compileSchema 隔离到 reflection
-    assert.equal(MC_TOOL_NAMES.length, 15);
+    // 28d. MC_TOOL_NAMES 为 16 个 main 工具（含 mc_tactic / mc_inspect_blocks / mc_inventory / mc_protected_zone）；MC_REFLECTION_TOOL_NAMES 为 3 个 mc_tactic_* 工具且通过 compileSchema 隔离到 reflection
+    assert.equal(MC_TOOL_NAMES.length, 16);
     assert.ok(MC_TOOL_NAMES.includes('mc_inspect_blocks'));
     assert.ok(MC_TOOL_NAMES.includes('mc_inventory'));
+    assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
     assert.equal(MC_REFLECTION_TOOL_NAMES.length, 3);
     assert.deepEqual([...MC_REFLECTION_TOOL_NAMES], ['mc_tactic_list', 'mc_tactic_test', 'mc_tactic_propose']);
     assert.equal(MC_TOOL_NAMES.includes('mc_inspect_behavior'), false, 'mc_inspect_behavior 必须已退场');
@@ -13021,7 +13024,7 @@ await test('62. goto_position 半空终点贴地、move_direction/goto 脚手架
   assert.equal(roofRes.output?.ok, true);
   assert.equal(roofCalls[0].position.y, 75, '真实二楼/山顶有落脚点时不得误下压 Y');
 
-  // 62c. goto_position 回退 allowPlace 传递 maxScaffoldBlocks=3，显式 allowPlace=true 传递 maxScaffoldBlocks=6；move_direction 重试传递 maxScaffoldBlocks=3；scout 显式 allowPlace=false
+  // 62c. goto_position 与 move_direction 默认不隐式开启 allowPlace；显式 allowPlace=true 仍传递 maxScaffoldBlocks=6；scout 显式 allowPlace=false
   const gotoCapCalls = [];
   let pPosC = { x: 0.5, y: 64, z: 0.5 };
   let passIdx = 0;
@@ -13046,8 +13049,7 @@ await test('62. goto_position 半空终点贴地、move_direction/goto 脚手架
   ).done;
   assert.ok(gotoCapCalls.length >= 2);
   assert.equal(gotoCapCalls[0].allowPlace, undefined);
-  assert.equal(gotoCapCalls[1].allowPlace, true);
-  assert.equal(gotoCapCalls[1].maxScaffoldBlocks, 3, 'goto_position 无路回退搭块上限必须 <= 3');
+  assert.equal(gotoCapCalls[1].allowPlace, undefined, 'goto_position 默认无路重试不得隐式开启 allowPlace 垫方块');
 
   const explicitPlaceCalls = [];
   let pPosD = { x: 0.5, y: 64, z: 0.5 };
@@ -13084,7 +13086,7 @@ await test('62. goto_position 半空终点贴地、move_direction/goto 脚手架
       actions: {
         moveNear: async (args) => {
           dirCapCalls.push(args);
-          if (args.allowPlace !== true) return { ok: false, outcome: 'failure', reason: 'no_path' };
+          if (args.verticalTolerance !== 4) return { ok: false, outcome: 'failure', reason: 'no_path' };
           dPosE = { x: 6.5, y: 64, z: 0.5 };
           return { ok: true, outcome: 'success' };
         },
@@ -13093,8 +13095,7 @@ await test('62. goto_position 半空终点贴地、move_direction/goto 脚手架
     { timeoutMs: 3000 },
   ).done;
   assert.ok(dirCapCalls.length >= 2);
-  assert.equal(dirCapCalls[1].allowPlace, true);
-  assert.equal(dirCapCalls[1].maxScaffoldBlocks, 3, 'move_direction 重试搭块上限必须为 3');
+  assert.equal(dirCapCalls.some((c) => c.allowPlace === true), false, 'move_direction 默认重试不得隐式开启 allowPlace 垫方块');
 
   const scoutMoveCalls = [];
   await runner.start(
@@ -13560,6 +13561,102 @@ await test('64. interactEntity 原语与 interact_entity 内置行为：驯狼/�
   assert.equal(feedRes.output?.ok, true, `批量喂牛应成功: ${JSON.stringify(feedRes)}`);
   assert.equal(feedRes.output?.interactedCount, 2);
   assert.equal(feedRes.output?.itemsConsumed, 2);
+});
+
+await test('66. dig_blocks stairs_up 凿穿地表露天时立即停步（reached_surface、零空中垫块）且遇 protected_zone 失败中止', async () => {
+  const runner = new WorkerScriptRunner();
+  const builtins = new Map(loadBuiltinBehaviors().map((b) => [b.name, b]));
+  const digCode = builtins.get('dig_blocks').code;
+
+  // 66a. 已破土到露天：第 1 级挖了 1 格泥土爬到地表，第 2 级零挖掘且上方透天 0..10 全空气 -> reached_surface 零空中垫块
+  const surfaceWorld = new Map([
+    ['0,68,0', 'stone'],
+    ['0,69,0', 'dirt'],
+    ['1,69,0', 'dirt'],
+  ]);
+  const surfacePlaced = [];
+  let sPos = { x: 0.5, y: 69, z: 0.5 };
+  const surfaceRes = await runner.start(
+    digCode,
+    { pattern: 'stairs_up', direction: 'east', steps: 4, collectDrops: false, placeTorches: false },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: sPos, inWater: false, oxygenLevel: 20 }),
+        inspectBlock: async ({ position }) => {
+          const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+          const name = surfaceWorld.get(k) ?? 'air';
+          return { found: true, name, boundingBox: name === 'air' ? 'empty' : 'block' };
+        },
+        inventory: async () => ({ items: [{ name: 'cobbled_deepslate', count: 16 }] }),
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        dig: async ({ position }) => {
+          const k = `${position.x},${position.y},${position.z}`;
+          const before = surfaceWorld.get(k) ?? 'air';
+          if (before === 'air') return { ok: false, outcome: 'failure', reason: 'target_is_air' };
+          surfaceWorld.set(k, 'air');
+          return { ok: true, outcome: 'success', before, after: 'air' };
+        },
+        place: async ({ position, itemName }) => {
+          surfacePlaced.push({ position, itemName });
+          return { ok: true, outcome: 'success' };
+        },
+        moveNear: async ({ position }) => {
+          sPos = { x: position.x, y: position.y, z: position.z };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 8000 },
+  ).done;
+  assert.equal(surfaceRes.output?.ok, true, `stairs_up 透天停步应成功返回: ${JSON.stringify(surfaceRes.output)}`);
+  assert.equal(surfaceRes.output?.reason, 'reached_surface');
+  assert.equal(surfacePlaced.length, 0, `透天地表严禁往半空垫楼梯块，实测=${JSON.stringify(surfacePlaced)}`);
+
+  // 66b. 地下阶梯垫块遇 protected_zone -> 立即中止并返回 ok:false, reason:'protected_zone'
+  const pzWorld = new Map([
+    ['1,67,0', 'deepslate'],
+    ['1,66,0', 'deepslate'],
+    ['1,65,0', 'deepslate'],
+    ['1,64,0', 'air'],
+    ['1,63,0', 'air'],
+    ['0,70,0', 'stone'],
+  ]);
+  let pPosZ = { x: 0.5, y: 64, z: 0.5 };
+  const pzRes = await runner.start(
+    digCode,
+    { pattern: 'stairs_up', direction: 'east', steps: 2, collectDrops: false, placeTorches: false },
+    {
+      sense: {
+        vitals: async () => ({ health: 20, food: 20, position: pPosZ, inWater: false, oxygenLevel: 20 }),
+        inspectBlock: async ({ position }) => {
+          const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+          const name = pzWorld.get(k) ?? 'air';
+          return { found: true, name, boundingBox: name === 'air' ? 'empty' : 'block' };
+        },
+        inventory: async () => ({ items: [{ name: 'cobbled_deepslate', count: 16 }] }),
+        findEntity: async () => ({ found: false }),
+      },
+      actions: {
+        dig: async ({ position }) => {
+          const k = `${position.x},${position.y},${position.z}`;
+          const before = pzWorld.get(k) ?? 'air';
+          if (before === 'air') return { ok: false, outcome: 'failure', reason: 'target_is_air' };
+          pzWorld.set(k, 'air');
+          return { ok: true, outcome: 'success', before, after: 'air' };
+        },
+        place: async () => ({ ok: false, outcome: 'failure', reason: 'protected_zone', detail: 'iron_farm' }),
+        moveNear: async ({ position }) => {
+          pPosZ = { x: position.x, y: position.y, z: position.z };
+          return { ok: true, outcome: 'success' };
+        },
+      },
+    },
+    { timeoutMs: 8000 },
+  ).done;
+  assert.equal(pzRes.output?.ok, false, `stairs_up 遇 protected_zone 必须失败中止: ${JSON.stringify(pzRes.output)}`);
+  assert.equal(pzRes.output?.reason, 'protected_zone');
 });
 
 // -------------------------------------------------------------------------

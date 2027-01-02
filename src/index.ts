@@ -430,6 +430,15 @@ export {
 } from './runtime/self-placed-store.js';
 
 export {
+  ProtectedZoneStore,
+  PROTECTED_ZONE_FILE_NAME,
+  MAX_PROTECTED_ZONES_PER_WORLD,
+  MAX_PROTECTED_ZONE_SPAN,
+  type PersistedProtectedZone,
+  type ProtectedZoneStoreOptions,
+} from './runtime/protected-zone-store.js';
+
+export {
   classifyLiveBlock,
   sampleBlueprintTerrain,
   type BlueprintTerrainSnapshot,

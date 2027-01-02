@@ -426,6 +426,11 @@ import {
   type BlueprintVerifyOwnershipOptions,
   type BlueprintVerifyReport,
 } from './blueprint-store.js';
+import {
+  ProtectedZoneStore,
+  MAX_PROTECTED_ZONE_SPAN,
+  type PersistedProtectedZone,
+} from './protected-zone-store.js';
 import type { BlueprintKnownFacilityRef } from './blueprint-sandbox.js';
 import type {
   BlueprintCancelResult,
@@ -989,6 +994,8 @@ export interface CharacterRuntimeOptions {
   readonly blueprintStore?: BlueprintStore;
   readonly blueprintCoBuild?: BlueprintCoBuildCoordinator;
   readonly onWorldBlueprintsChanged?: (worldKey: string) => void;
+  readonly protectedZoneStore?: ProtectedZoneStore;
+  readonly onWorldProtectedZonesChanged?: (worldKey: string) => void;
   readonly selfPlacedStore?: SelfPlacedStore;
   readonly onRequestBlueprintDesign?: (req: BlueprintDesignRequestInput) => BlueprintDispatchAck;
   readonly getActiveBlueprintDesignId?: () => string | null;
@@ -2141,6 +2148,9 @@ export class CharacterRuntime {
   readonly #blueprintStore: BlueprintStore;
   readonly #blueprintCoBuild: BlueprintCoBuildCoordinator | null;
   readonly #onWorldBlueprintsChanged: ((worldKey: string) => void) | undefined;
+  readonly #protectedZoneStore: ProtectedZoneStore;
+  readonly #onWorldProtectedZonesChanged: ((worldKey: string) => void) | undefined;
+  readonly #persistedProtectedZoneIds = new Set<string>();
   readonly #selfPlacedStore: SelfPlacedStore;
   readonly #ownBlueprintBlockKeys = new Set<string>();
   readonly #ownBlueprintBlockSpecs = new Map<string, BlueprintBlockSpec>();
@@ -2546,6 +2556,13 @@ export class CharacterRuntime {
     this.#blueprintStore = options.blueprintStore ?? new BlueprintStore({ dataDir: resolvedRoutineDataDir });
     this.#blueprintCoBuild = options.blueprintCoBuild ?? null;
     this.#onWorldBlueprintsChanged = options.onWorldBlueprintsChanged;
+    this.#protectedZoneStore =
+      options.protectedZoneStore ??
+      new ProtectedZoneStore({
+        dataDir: resolvedRoutineDataDir,
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      });
+    this.#onWorldProtectedZonesChanged = options.onWorldProtectedZonesChanged;
     this.#selfPlacedStore = options.selfPlacedStore ?? new SelfPlacedStore({ dataDir: resolvedRoutineDataDir });
     if (resolvedRoutineDataDir !== null) {
       const entitiesRoot = resolve(resolvedRoutineDataDir, 'entities');
@@ -6755,6 +6772,16 @@ export class CharacterRuntime {
 
     const effectiveRaw =
       itemName ?? (typeof bot.heldItem?.name === 'string' ? bot.heldItem.name : null);
+    if (zone.kind === 'no_touch') {
+      return this.#recordAndRejectGuard('place', {
+        ok: false,
+        reason: 'protected_zone',
+        ...(effectiveRaw !== null ? { blockName: effectiveRaw } : {}),
+        detail: appendIgnoreDangerHint(
+          `目标坐标 (${intPos.x}, ${intPos.y}, ${intPos.z}) 位于严禁触碰保护区「${zone.label ?? zone.id}」(${zone.id}) 内，禁止放置任何方块（含火把与垫脚块）`,
+        ),
+      });
+    }
     const norm = normalizeMcBlockName(effectiveRaw);
     const isAllowedInteriorUtility =
       norm === 'torch' ||
@@ -6833,7 +6860,7 @@ export class CharacterRuntime {
     }
     const key = `${this.#currentDimension()}:${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
     if (open) {
-      this.#recentSelfOpenedFenceGates.set(key, now + 30_000);
+      this.#recentSelfOpenedFenceGates.set(key, now + 90_000);
     } else {
       this.#recentSelfOpenedFenceGates.delete(key);
     }
@@ -9718,7 +9745,7 @@ export class CharacterRuntime {
           `- 可用实时能力（mc_run_behavior / mc_list_behaviors）：${taskNames.join('、')}（以此实时能力清单为准；若与旧记忆或 ability_limits 笔记冲突，以实时能力为准。英文代号仅限工具传参，禁止在聊天中说出）`,
         );
         lines.push(
-          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,maxDropDown?})；move_direction({direction,steps?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；equip_item({itemName?,destination?,mode?:"equip"|"unequip"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
+          `- 常用行动参数速查：mc_observe({ includeGrid: true })/mc_inspect_blocks/mc_inventory/mc_tactic/mc_set_idle/mc_run_behavior/mc_blueprint({op})/mc_protected_zone({op})；dig_blocks({blockName|positions|from+to|pattern:"stairs_up"|"stairs_down"|"tunnel"|"straight_down"|"straight_up",direction,steps?})；place_blocks({blocks|positions|pattern,direction?,size?,itemName,signText?})；goto_position({position|x,y,z,allowDig?,allowPlace?,maxDropDown?})；move_direction({direction,steps?,allowPlace?,maxDropDown?})；smelt_item({mode,inputItem?,count?,fuelItem?})；use_anvil({mode,itemName,newName?,secondItem?})；craft_item({itemName?,count?,mode?})；equip_item({itemName?,destination?,mode?:"equip"|"unequip"})；store_or_fetch_chest({mode:"inspect"|"store"|"fetch"|"sort"|"organize",itemName?,count?})；drop_to_player({itemName,count?,targetName?})；ride_vehicle({mode:"auto"|"board"|"place_and_board"|"dismount"|"row"})；fish({count?})；sleep_in_bed({position?})；eat_food({itemName?})；collect_drops({itemName?})；place_utility({itemName,position?})；place_torches({count?})；interact_block({ position|x,y,z, desiredState:"open"|"closed"|"toggle",text?})；interact_entity({species|handle,itemName?,count?,untilTamed?})；build_blueprint({id})；snuggle_player({targetName?})。`,
         );
       }
       const activeCustom = availableBehaviors.filter((b) => b.source === 'custom');
@@ -9734,6 +9761,28 @@ export class CharacterRuntime {
     }
 
     const worldKeyNow = this.#currentWorldKey();
+    this.#syncProtectedZonesFromStore(worldKeyNow);
+    const activeNoTouchZones = this.#supervisor.protectedZones
+      .listZones()
+      .filter((z) => z.kind === 'no_touch');
+    if (activeNoTouchZones.length > 0) {
+      const selfNowForZones = this.#selfPosition();
+      const visibleZones = activeNoTouchZones
+        .filter((z) => {
+          if (activeNoTouchZones.length <= 8 || selfNowForZones === null) return true;
+          const cx = (z.min.x + z.max.x) / 2;
+          const cz = (z.min.z + z.max.z) / 2;
+          return Math.hypot(cx - selfNowForZones.x, cz - selfNowForZones.z) <= 96;
+        })
+        .slice(0, 8)
+        .map(
+          (z) =>
+            `${z.label ?? z.id}(${z.id}: x=${z.min.x}..${z.max.x},y=${z.min.y}..${z.max.y},z=${z.min.z}..${z.max.z})`,
+        );
+      if (visibleZones.length > 0) {
+        lines.push(`- 禁碰硬保护区：${visibleZones.join('；')}（严禁挖/放/插火把/垫脚块）`);
+      }
+    }
     const bpSpecs = await this.#blueprintStore.listSpecs(this.#storageEntityId, worldKeyNow).catch(() => []);
     if (this.#disposed || this.#bodyLostReported || !this.isLive()) return null;
     if (bpSpecs.length > 0) {
@@ -10594,11 +10643,9 @@ export class CharacterRuntime {
         if (this.#disposed || typeof rawMsg !== 'string') return;
         const text = rawMsg.trim();
         if (text === '' || text.startsWith('<')) return;
-        const m = /^([A-Za-z0-9_]{1,16})\s+(was slain|died|fell|drowned|burned|blew up|tried to swim|suffocated|starved|withered|hit the ground|went up in flames|walked into|was shot|was killed|was struck|was squished|froze to death|experienced kinetic energy|was impaled|was pummeled|was poked|was roasted|was obliterated|was stung)/i.exec(
-          text,
-        );
-        if (!m?.[1]) return;
-        const actorName = m[1];
+        const parsedDeath = parseSystemAlertMessage(text);
+        if (parsedDeath?.kind !== 'player_death' || !parsedDeath.actorName) return;
+        const actorName = parsedDeath.actorName;
         if (this.#isSelfSpeaker(actorName)) return;
         const lowered = actorName.toLowerCase();
         const now = this.#now();
@@ -11424,10 +11471,31 @@ export class CharacterRuntime {
       if (parsed === null) return;
       if (parsed.actorName && this.#isSelfSpeaker(parsed.actorName)) return;
       const nowMs = this.#now();
+      let displaySummary = parsed.summary;
+      if (parsed.kind === 'player_death' && parsed.actorName) {
+        const lowerActor = parsed.actorName.toLowerCase();
+        const livePlayers = this.#connection.bot?.players;
+        const inBotPlayers =
+          livePlayers !== undefined &&
+          livePlayers !== null &&
+          Object.keys(livePlayers).some((k) => k.toLowerCase() === lowerActor);
+        const inTrackedPlayers = this.#lastTrackedPlayerPositions.has(lowerActor);
+        let isUser = false;
+        try {
+          isUser = this.#isUserAccount?.(parsed.actorName) ?? false;
+        } catch {
+          isUser = false;
+        }
+        const isCompanion =
+          matchWorldCompanionByUsername(this.#readOtherWorldCompanions(), parsed.actorName) !== null;
+        if (!inBotPlayers && !inTrackedPlayers && !isUser && !isCompanion) {
+          displaySummary = `宠物/命名实体死亡播报：${text}（注意：若这是你驯服的宠物，它已经死亡）`;
+        }
+      }
       this.#recentDynamicEvents.push({
         key: `sys:${parsed.kind}:${parsed.actorName ?? ''}`,
         category: parsed.kind,
-        summary: parsed.summary,
+        summary: displaySummary,
         nowMs,
         throttleMs: parsed.kind === 'player_death' ? 5_000 : 12_000,
       });
@@ -11444,7 +11512,7 @@ export class CharacterRuntime {
         this.#emitObservation({
           kind: 'narrative',
           sourceActorId: parsed.actorName ?? null,
-          content: `[Minecraft 系统通知] ${parsed.summary}`,
+          content: `[Minecraft 系统通知] ${displaySummary}`,
           occurredAtMs: nowMs,
           meta: {
             channel: 'minecraft',
@@ -19414,12 +19482,14 @@ export class CharacterRuntime {
             const targetNorm = normalizeMcBlockName(targetBlk?.name);
             const selfPlaced = this.#supervisor.isSelfPlacedBlock(intPos, targetNorm);
             const zone = this.#supervisor.protectedZones.findZoneContaining(intPos);
-            if (!brainIgnoreDanger && zone !== null && !selfPlaced) {
+            if (!brainIgnoreDanger && zone !== null && (zone.kind === 'no_touch' || !selfPlaced)) {
               return this.#recordAndRejectGuard('useItemOnBlock', {
                 ok: false,
                 reason: 'protected_zone',
                 detail: appendIgnoreDangerHint(
-                  `目标坐标 (${intPos.x}, ${intPos.y}, ${intPos.z}) 位于受保护区域 ${zone.id} 内`,
+                  zone.kind === 'no_touch'
+                    ? `目标坐标 (${intPos.x}, ${intPos.y}, ${intPos.z}) 位于严禁触碰保护区「${zone.label ?? zone.id}」(${zone.id}) 内`
+                    : `目标坐标 (${intPos.x}, ${intPos.y}, ${intPos.z}) 位于受保护区域 ${zone.id} 内`,
                 ),
               });
             }
@@ -19459,13 +19529,15 @@ export class CharacterRuntime {
               if (
                 !brainIgnoreDanger &&
                 destZone !== null &&
-                !this.#supervisor.isSelfPlacedBlock(destPos)
+                (destZone.kind === 'no_touch' || !this.#supervisor.isSelfPlacedBlock(destPos))
               ) {
                 return this.#recordAndRejectGuard('useItemOnBlock', {
                   ok: false,
                   reason: 'protected_zone',
                   detail: appendIgnoreDangerHint(
-                    `目标邻格 (${destPos.x}, ${destPos.y}, ${destPos.z}) 位于受保护区域 ${destZone.id} 内`,
+                    destZone.kind === 'no_touch'
+                      ? `目标邻格 (${destPos.x}, ${destPos.y}, ${destPos.z}) 位于严禁触碰保护区「${destZone.label ?? destZone.id}」(${destZone.id}) 内`
+                      : `目标邻格 (${destPos.x}, ${destPos.y}, ${destPos.z}) 位于受保护区域 ${destZone.id} 内`,
                   ),
                 });
               }
@@ -24501,6 +24573,7 @@ export class CharacterRuntime {
         this.#blueprintCoBuild?.hydrateTeamPlacedBlocks(worldKey, comp.entityId, comp.entries.entries());
       }
       this.#applyOwnBlueprintSpecs(specs);
+      this.#syncProtectedZonesFromStore(worldKey);
       this.#blueprintCoBuild?.registerCompanion(worldKey, this.entityId, this.#username);
       this.#selfPlacedHydratedWorldKey = worldKey;
       this.#worldPerception.invalidateMacroCache();
@@ -25249,6 +25322,174 @@ export class CharacterRuntime {
       typeof worldKey === 'string' && worldKey.trim() !== '' ? worldKey.trim() : this.#currentWorldKey();
     if (targetWorldKey !== this.#currentWorldKey()) return;
     await this.#refreshOwnBlueprintKeys(targetWorldKey);
+  }
+
+  #syncProtectedZonesFromStore(worldKey?: string): void {
+    const wk =
+      typeof worldKey === 'string' && worldKey.trim() !== '' ? worldKey.trim() : this.#currentWorldKey();
+    this.#protectedZoneStore.reloadFromDisk();
+    const persisted = this.#protectedZoneStore.listZones(wk);
+    const nextIds = new Set(persisted.map((z) => z.id));
+    for (const staleId of this.#persistedProtectedZoneIds) {
+      if (!nextIds.has(staleId)) {
+        this.#supervisor.protectedZones.removeZone(staleId);
+      }
+    }
+    this.#persistedProtectedZoneIds.clear();
+    for (const z of persisted) {
+      this.#supervisor.protectedZones.registerZone(z);
+      this.#persistedProtectedZoneIds.add(z.id);
+    }
+  }
+
+  /** 同世界有其他伙伴增删硬保护区后，立即重载并同步至本地 `ProtectedZoneRegistry`。 */
+  notifyWorldProtectedZonesChanged(worldKey: string): void {
+    if (this.#disposed) return;
+    const targetWorldKey = worldKey.trim();
+    if (targetWorldKey === '' || targetWorldKey !== this.#currentWorldKey()) return;
+    this.#syncProtectedZonesFromStore(targetWorldKey);
+  }
+
+  /** 处理 `mc_protected_zone` 工具调用（按世界共享持久化 `ProtectedZoneStore`）。 */
+  async handleProtectedZoneTool(args: Record<string, ApiJson>): Promise<Record<string, ApiJson>> {
+    const worldKey = this.#currentWorldKey();
+    const op = typeof args['op'] === 'string' ? args['op'].trim().toLowerCase() : '';
+    if (op === 'list') {
+      this.#syncProtectedZonesFromStore(worldKey);
+      const zones = this.#protectedZoneStore.listZones(worldKey);
+      return {
+        ok: true,
+        worldKey,
+        count: zones.length,
+        zones: zones.map((z) => ({
+          id: z.id,
+          kind: z.kind,
+          ...(z.label !== undefined ? { label: z.label } : {}),
+          min: { x: z.min.x, y: z.min.y, z: z.min.z },
+          max: { x: z.max.x, y: z.max.y, z: z.max.z },
+          createdAtMs: z.createdAtMs,
+          ...(z.createdBy !== undefined ? { createdBy: z.createdBy } : {}),
+        })),
+      };
+    }
+
+    if (op === 'add') {
+      const rawId = typeof args['id'] === 'string' ? args['id'].trim() : '';
+      const id = rawId.replace(/[^A-Za-z0-9_\u4e00-\u9fff-]/g, '_').slice(0, 64);
+      if (id === '') {
+        return { ok: false, reason: 'invalid_id', detail: '请提供有效的保护区 id（例如 "iron_farm"）' };
+      }
+      const label =
+        typeof args['label'] === 'string' && args['label'].trim() !== ''
+          ? args['label'].trim().slice(0, 120)
+          : undefined;
+      const rawKind = typeof args['kind'] === 'string' ? args['kind'].trim() : '';
+      const kind =
+        rawKind === 'shelter' || rawKind === 'player_base' || rawKind === 'custom_build' || rawKind === 'no_touch'
+          ? rawKind
+          : 'no_touch';
+      const minObj = extractFinitePos(args['min']);
+      const maxObj = extractFinitePos(args['max']);
+      let min: BlockPos;
+      let max: BlockPos;
+      if (minObj !== null && maxObj !== null) {
+        min = {
+          x: Math.floor(Math.min(minObj.x, maxObj.x)),
+          y: Math.floor(Math.min(minObj.y, maxObj.y)),
+          z: Math.floor(Math.min(minObj.z, maxObj.z)),
+        };
+        max = {
+          x: Math.floor(Math.max(minObj.x, maxObj.x)),
+          y: Math.floor(Math.max(minObj.y, maxObj.y)),
+          z: Math.floor(Math.max(minObj.z, maxObj.z)),
+        };
+      } else {
+        const centerObj = extractFinitePos(args['center']);
+        if (centerObj === null) {
+          return {
+            ok: false,
+            reason: 'invalid_bounds',
+            detail: 'add 操作请提供 min+max 对角坐标，或 center+radius',
+          };
+        }
+        const radiusRaw = typeof args['radius'] === 'number' && Number.isFinite(args['radius']) ? args['radius'] : 8;
+        const radius = Math.max(0, Math.min(48, Math.floor(radiusRaw)));
+        const cy = Math.floor(centerObj.y);
+        const yMin =
+          typeof args['yMin'] === 'number' && Number.isFinite(args['yMin'])
+            ? Math.floor(args['yMin'])
+            : cy - 8;
+        const yMax =
+          typeof args['yMax'] === 'number' && Number.isFinite(args['yMax'])
+            ? Math.floor(args['yMax'])
+            : cy + 12;
+        min = {
+          x: Math.floor(centerObj.x) - radius,
+          y: Math.min(yMin, yMax),
+          z: Math.floor(centerObj.z) - radius,
+        };
+        max = {
+          x: Math.floor(centerObj.x) + radius,
+          y: Math.max(yMin, yMax),
+          z: Math.floor(centerObj.z) + radius,
+        };
+      }
+      if (
+        max.x - min.x > MAX_PROTECTED_ZONE_SPAN ||
+        max.z - min.z > MAX_PROTECTED_ZONE_SPAN ||
+        max.y - min.y > MAX_PROTECTED_ZONE_SPAN
+      ) {
+        return {
+          ok: false,
+          reason: 'zone_too_large',
+          detail: `保护区单轴跨度不得超过 ${MAX_PROTECTED_ZONE_SPAN} 格`,
+        };
+      }
+      try {
+        const saved: PersistedProtectedZone = await this.#protectedZoneStore.upsertZone(worldKey, {
+          id,
+          kind,
+          ...(label !== undefined ? { label } : {}),
+          min,
+          max,
+          createdBy: this.#username,
+        });
+        this.#syncProtectedZonesFromStore(worldKey);
+        this.#onWorldProtectedZonesChanged?.(worldKey);
+        return {
+          ok: true,
+          worldKey,
+          zone: {
+            id: saved.id,
+            kind: saved.kind,
+            ...(saved.label !== undefined ? { label: saved.label } : {}),
+            min: { x: saved.min.x, y: saved.min.y, z: saved.min.z },
+            max: { x: saved.max.x, y: saved.max.y, z: saved.max.z },
+            createdAtMs: saved.createdAtMs,
+            ...(saved.createdBy !== undefined ? { createdBy: saved.createdBy } : {}),
+          },
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: 'save_failed',
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    if (op === 'remove') {
+      const id = typeof args['id'] === 'string' ? args['id'].trim() : '';
+      if (id === '') {
+        return { ok: false, reason: 'invalid_id', detail: 'remove 操作请提供保护区 id' };
+      }
+      const removed = await this.#protectedZoneStore.removeZone(worldKey, id);
+      this.#syncProtectedZonesFromStore(worldKey);
+      this.#onWorldProtectedZonesChanged?.(worldKey);
+      return { ok: true, worldKey, id, removed };
+    }
+
+    return { ok: false, reason: 'invalid_op', detail: 'op 仅支持 list | add | remove' };
   }
 
   #applyOwnBlueprintSpecs(specs: readonly BlueprintSpec[]): void {

@@ -4667,15 +4667,16 @@ await test('4. build_temp_shelter.js L1/L2/L3(山壁洞与平地3x3带门火把�
 // =========================================================================
 // 5. 叙事中文化、37 内置校验、Playbook 码点预算 <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与核心 13 工具基线
 // =========================================================================
-await test('5. 叙事中文化无泄漏、35 内置脚本契约全过、PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与 15 工具基线', async () => {
+await test('5. 叙事中文化无泄漏、35 内置脚本契约全过、PlaybookIndex <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 与 16 工具基线', async () => {
   assert.equal(BUILTIN_MODE_NAMES.length, 0);
   assert.equal(BUILTIN_TASK_NAMES.length, 42);
   assert.equal(BUILTIN_BEHAVIOR_NAMES.length, 42);
-  assert.equal(MC_TOOL_NAMES.length, 15);
+  assert.equal(MC_TOOL_NAMES.length, 16);
   assert.ok(MC_TOOL_NAMES.includes('mc_set_idle'));
   assert.ok(MC_TOOL_NAMES.includes('mc_tactic'));
   assert.ok(MC_TOOL_NAMES.includes('mc_inspect_blocks'));
   assert.ok(MC_TOOL_NAMES.includes('mc_inventory'));
+  assert.ok(MC_TOOL_NAMES.includes('mc_protected_zone'));
   assert.ok(BUILTIN_TASK_NAMES.includes('eat_food'));
   assert.ok(BUILTIN_TASK_NAMES.includes('build_temp_shelter'));
   assert.ok(BUILTIN_TASK_NAMES.includes('build_blueprint'));

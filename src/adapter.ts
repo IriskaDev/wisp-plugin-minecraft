@@ -66,6 +66,7 @@ import {
 } from './runtime/character-runtime.js';
 import { HaltBarrierRegistry } from './runtime/halt-barrier.js';
 import { BlueprintStore } from './runtime/blueprint-store.js';
+import { ProtectedZoneStore } from './runtime/protected-zone-store.js';
 import { BlueprintCoBuildCoordinator } from './runtime/blueprint-cobuild.js';
 import {
   BEHAVIOR_IDENTIFIER_RE,
@@ -260,6 +261,7 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
   readonly #scriptRunner: WorkerScriptRunner;
   readonly #scriptStore: BehaviorScriptStore;
   readonly #blueprintStore: BlueprintStore;
+  readonly #protectedZoneStore: ProtectedZoneStore;
   readonly #blueprintCoBuild: BlueprintCoBuildCoordinator;
   readonly #visionService: MinecraftVisionService | null;
   readonly #bindings = new Map<string, ActiveEntityBinding>();
@@ -305,6 +307,10 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
     this.#blueprintStore = new BlueprintStore({
       dataDir,
       sharedByWorld: true,
+    });
+    this.#protectedZoneStore = new ProtectedZoneStore({
+      dataDir,
+      now: this.#config.now,
     });
     this.#blueprintCoBuild = new BlueprintCoBuildCoordinator({
       now: this.#config.now,
@@ -484,6 +490,10 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
       blueprintCoBuild: this.#blueprintCoBuild,
       onWorldBlueprintsChanged: (worldKey) => {
         this.#notifyWorldBlueprintsChanged(worldKey, scope.entityId);
+      },
+      protectedZoneStore: this.#protectedZoneStore,
+      onWorldProtectedZonesChanged: (worldKey) => {
+        this.#notifyWorldProtectedZonesChanged(worldKey, scope.entityId);
       },
       defaultViewDistance: this.#config.defaultViewDistance,
       speechMinIntervalMs: this.#config.speechMinIntervalMs,
@@ -846,6 +856,15 @@ export class McGameAdapter implements GameAdapter, McTacticReflectionHost, McBlu
       if (eid === sourceEntityId) continue;
       if (binding.runtime.currentWorldKey() !== worldKey) continue;
       void binding.runtime.refreshSharedBlueprints(worldKey).catch(() => {});
+    }
+  }
+
+  #notifyWorldProtectedZonesChanged(worldKey: string, sourceEntityId: string): void {
+    if (!worldKey) return;
+    for (const [eid, binding] of this.#bindings.entries()) {
+      if (eid === sourceEntityId) continue;
+      if (binding.runtime.currentWorldKey() !== worldKey) continue;
+      binding.runtime.notifyWorldProtectedZonesChanged(worldKey);
     }
   }
 
